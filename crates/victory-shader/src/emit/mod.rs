@@ -45,7 +45,7 @@
 //!   use title memory (below) root SRVs and UAVs are title memory instead;
 //!   elsewhere [`HostShader::root_srvs`] and [`HostShader::root_uavs`] now
 //!   hold only the host's own tables (`VIEW_STRIDES`).
-//! * **Vertex fetch** (added 2026-11-23). the title's mesh and
+//! * **Vertex fetch** (added 2026-11-23). The title's mesh and
 //!   vertex programs fetch vertices themselves with typed-format loads
 //!   (`tbuffer_load_format_*`): the format (8_8_8_8 unorm, 16_16 snorm,
 //!   2_10_10_10 unorm, 8_8_8_8 and 16_16_16_16 uint...) is in the

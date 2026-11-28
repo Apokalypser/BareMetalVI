@@ -8,7 +8,7 @@ pub mod pipelines;
 pub mod sgd5;
 pub mod shaderpack;
 
-/// A specific build of the the title executable we know how to run.
+/// A specific build of the title's executable we know how to run.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownBuild {
     /// Our own label, e.g. "1.0.0 retail".

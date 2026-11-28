@@ -202,7 +202,7 @@ pub(crate) fn log() {
 /// asked for in `kinds` (0x10000 flip, 0x1000 vblank, 0x100), `count` in as the room and out as
 /// the number written; the record's type is at +0, a "dropped" byte at +8, the token at +0x10
 /// and the event's time (nanoseconds, as the host's `QueryPerformanceCounter`) at +0x18.
-/// the title feeds these to its frame-timing ring, and its load waits for the ring's
+/// The title feeds these to its frame-timing ring, and its load waits for the ring's
 /// current slot to complete, which no statistics never did. Taken to be now: the event happened
 /// no later than this call, and the frame is over (the title asks about frames it presented).
 /// shortcut: every kind answers at once, with the time of the call.

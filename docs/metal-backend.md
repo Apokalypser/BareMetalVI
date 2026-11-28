@@ -150,7 +150,7 @@ undocumented LLVM dialect), and every shader path would be tested again.
 **Recommendation: A first, B later and narrowly.** The DXIL emitter is the product of a long effort and
 is tested; MSC takes it as it is. Prototype results:
 
-- The whole cached the title corpus converts except the compute shaders that ask for wave64 (next section:
+- The title's whole cached corpus converts except the compute shaders that ask for wave64 (next section:
   "Shader corpus"). Every converted library loads in Metal and builds its pipeline state.
 - An end-to-end shader (HLSL compiled to DXIL by dxc, `cs_6_0`, root signature `RootConstants(2),
   SRV(t0), UAV(u0)`) converted and ran over a `bytesNoCopy` buffer: root SRV and UAV are 64-bit GPU

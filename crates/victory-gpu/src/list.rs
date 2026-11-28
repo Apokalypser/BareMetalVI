@@ -289,7 +289,7 @@ fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
 
 /// Host lists [`restart`] left to a queue, back once they ran: the next
 /// ones it hands out (a host list and its allocators are not free to make;
-/// the title resets up to 21 lists a frame while they are held).
+/// The title resets up to 21 lists a frame while they are held).
 #[cfg(windows)]
 static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
 
@@ -1333,7 +1333,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     {
         // shortcut: the D3D12 host runs the counts as groups, so the threads
         // past them write where they should not (the native host's crash in
-        // the title's prologue); give it the native host's
+        // The title's prologue); give it the native host's
         // translation (`Options::thread_counts`) before relying on it.
         if threads {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1442,7 +1442,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 /// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
 /// owns until it is reset, which the CPU writes and the GPU reads at the
-/// same address; null on failure. the title's BVH builder puts
+/// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
@@ -2029,7 +2029,7 @@ extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, 
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
-/// offset)`. the title's signatures (title+0x2479466, 2026-11-24)
+/// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
 /// (12), mesh dispatch (12), and the console's single-pass dispatch, type
 /// 105 (stride 12: the three group counts; its flags live in the
@@ -2305,7 +2305,7 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
 /// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// the title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
+/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
 /// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
 /// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {

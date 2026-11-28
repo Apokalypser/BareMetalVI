@@ -1232,7 +1232,7 @@ pub(crate) mod tests {
         crate::watch::tests::free(memory);
     }
 
-    /// the title places its shader-visible heap in its own memory
+    /// The title places its shader-visible heap in its own memory
     /// and checks that the heap starts there.
     #[test]
     fn placed_heaps_start_at_the_title_memory() {
