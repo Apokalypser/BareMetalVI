@@ -82,8 +82,67 @@ struct Snap {
     rows: Vec<Option<Region>>,
     /// Views read in title memory at the readback (records that persist).
     views: Vec<(&'static str, Option<EntryView>)>,
-    /// The exposure image: its copy and DXGI format.
-    exposure: Option<(Rc<Texture>, u32, usize)>,
+    /// The exposure image: its copy.
+    exposure: Option<ImageCopy>,
+    /// The corner of the cache atlas ShadeVerify reads L_old from: its copy.
+    atlas: Option<ImageCopy>,
+}
+
+/// A copy of (the corner of) an image: the copy, its DXGI format, bytes a texel, width, height.
+struct ImageCopy {
+    tex: Rc<Texture>,
+    format: u32,
+    bytes: usize,
+    w: usize,
+    h: usize,
+}
+
+/// Copies up to `max` x `max` texels of mip 0, slice 0 of image view `e` on `l`, in queue order.
+fn copy_image(t: &mut MetalTitle, l: &mut MetalList, e: EntryView, max: u32) -> Option<ImageCopy> {
+    let EntryView::Image(key) = e else { return None };
+    // `key` may be a placed view's key, not a resource object: ask the host, never the object.
+    let src = t.texture_of(key)?;
+    let info = t.info_of(key)?.clone();
+    let mut d = info.desc()?;
+    d.mips = 1;
+    d.depth_or_layers = 1;
+    d.dim = baremetal_backend::resources::TexDim::D2;
+    let (w, h) = (info.width.clamp(1, max) as usize, info.height.clamp(1, max) as usize);
+    d.width = w;
+    d.height = h;
+    let bytes = d.format.block().1;
+    let copy = t.host.texture(&d).ok()?;
+    l.list.copy_texture_region(&src, 0, 0, [0; 3], [w, h, 1], &copy, 0, 0, [0; 3]);
+    Some(ImageCopy { tex: copy, format: info.format, bytes, w, h })
+}
+
+/// Reads back `c` as RGB texels, for the formats the trace knows (else `None`).
+fn texels(t: &MetalTitle, c: &ImageCopy) -> Option<Vec<[f32; 3]>> {
+    let mut px = vec![0u8; c.bytes * c.w * c.h];
+    let n = px.len();
+    t.host.backend.read_texture(&c.tex, 0, 0, &mut px, c.bytes * c.w, n);
+    let f = |b: &[u8]| f32::from_le_bytes(b[..4].try_into().unwrap());
+    let hf = |b: &[u8]| half(u16::from_le_bytes([b[0], b[1]]));
+    Some(match c.format {
+        // R32G32B32A32_FLOAT, R32G32B32_FLOAT
+        2 | 6 => px.chunks_exact(c.bytes).map(|b| [f(b), f(&b[4..]), f(&b[8..])]).collect(),
+        // R16G16B16A16_FLOAT
+        10 => px.chunks_exact(c.bytes).map(|b| [hf(b), hf(&b[2..]), hf(&b[4..])]).collect(),
+        // R11G11B10_FLOAT
+        26 => px
+            .chunks_exact(4)
+            .map(|b| {
+                let v = u32::from_le_bytes(b.try_into().unwrap());
+                // 5-bit exponent, no sign: a half with the mantissa widened to 10 bits.
+                let u = |x: u32, mbits: u32| half((((x >> mbits) & 0x1f) << 10 | (x & ((1 << mbits) - 1)) << (10 - mbits)) as u16);
+                [u(v & 0x7ff, 6), u((v >> 11) & 0x7ff, 6), u(v >> 22, 5)]
+            })
+            .collect(),
+        // R32_FLOAT, R16_FLOAT
+        41 => px.chunks_exact(4).map(|b| [f(b); 3]).collect(),
+        54 => px.chunks_exact(2).map(|b| [hf(b); 3]).collect(),
+        _ => return None,
+    })
 }
 
 struct State {
@@ -174,27 +233,11 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
     for (row, (what, v)) in copies.into_iter().enumerate() {
         rows.push(v.and_then(|v| copy_view(&mut l.list, &tex, row, what, v)));
     }
-    let exposure = exposure.and_then(|e| match e {
-        EntryView::Image(key) => {
-            // `key` may be a placed view's key, not a resource object: ask the host, never the object.
-            let src = t.texture_of(key)?;
-            let info = t.info_of(key)?.clone();
-            let mut d = info.desc()?;
-            d.mips = 1;
-            d.depth_or_layers = 1;
-            d.dim = baremetal_backend::resources::TexDim::D2;
-            let (w, h) = (info.width.clamp(1, 4) as usize, info.height.clamp(1, 4) as usize);
-            d.width = w;
-            d.height = h;
-            let bytes = d.format.block().1;
-            let copy = t.host.texture(&d).ok()?;
-            l.list.copy_texture_region(&src, 0, 0, [0; 3], [w, h, 1], &copy, 0, 0, [0; 3]);
-            Some((copy, info.format, bytes))
-        }
-        _ => None,
-    });
+    let exposure = exposure.and_then(|e| copy_image(t, l, e, 4));
+    // The atlas (L_old): mip 0, slice 0, up to 2048x2048.
+    let atlas = views.iter().find(|(w, _)| *w == "atlas").and_then(|(_, v)| v.clone()).and_then(|e| copy_image(t, l, e, 2048));
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    st.snaps.push(Snap { kind, frame, seq, tex, rows, views, exposure });
+    st.snaps.push(Snap { kind, frame, seq, tex, rows, views, exposure, atlas });
 }
 
 /// At each present: read back the snapshots the GPU is done with (two presents ago) and log them.
@@ -360,6 +403,7 @@ fn verify_line(s: &Snap, got: &[(&'static str, Vec<u32>)], before: Option<&[(&'s
     let (mut a_ff, mut b_ff, mut bit29, mut valid, mut no_rec) = (0, 0, 0, 0, 0);
     let (mut rays_b, mut rays_a) = ([0u32; 3], [0u32; 3]);
     let mut sample = Vec::new();
+    let mut valid_ab = Vec::new();
     for i in 0..n19 {
         // An item is two dwords (x, y).
         let (x, y) = if list_e >= 8 { (list.get(i * list_e as usize / 4).copied(), list.get(i * list_e as usize / 4 + 1).copied()) } else { (list.get(2 * i).copied(), list.get(2 * i + 1).copied()) };
@@ -381,6 +425,7 @@ fn verify_line(s: &Snap, got: &[(&'static str, Vec<u32>)], before: Option<&[(&'s
             continue;
         }
         valid += 1;
+        valid_ab.push((a, b));
         if let Some(v) = ray_view {
             let rb = rays(v, u64::from(b & 0x1_ffff));
             let ra = rays(v, u64::from(a & 0x1_ffff));
@@ -397,21 +442,44 @@ fn verify_line(s: &Snap, got: &[(&'static str, Vec<u32>)], before: Option<&[(&'s
     let shade = region(got, "shade").unwrap_or(&[]);
     let shade_e = element_of(s, "shade").max(4) as usize / 4;
     let shade_head: Vec<String> = (0..4).filter_map(|i| shade.get(i * shade_e)).map(|w| format!("{w:#x}")).collect();
-    let exposure = s.exposure.as_ref().map(|(tex, format, bytes)| {
-        let mut px = vec![0u8; bytes * 16];
-        let n = px.len();
-        t.host.backend.read_texture(tex, 0, 0, &mut px, bytes * 4, n);
-        let first = &px[..*bytes];
-        let v = match (*format, *bytes) {
-            // R32_FLOAT, R32G32B32A32_FLOAT, R32G32_FLOAT: the first channel.
-            (41 | 2 | 16, _) => format!("{}", f32::from_le_bytes(first[..4].try_into().unwrap())),
-            (54 | 10 | 34, _) => format!("{}", half(u16::from_le_bytes([first[0], first[1]]))),
-            _ => format!("{first:02x?}"),
+    let exposure_v = s.exposure.as_ref().and_then(|c| texels(t, c)).and_then(|v| v.first().map(|p| p[0]));
+    let exposure = s.exposure.as_ref().map(|c| format!("{}(f{})", exposure_v.map(|v| v.to_string()).unwrap_or_else(|| "?".into()), c.format));
+    // The atlas: luminance of the copied corner (mean, max, share of texels under 1e-4), and the
+    // mean as ShadeVerify weighs it (times cb4_17[8] and the exposure).
+    let atlas_px = s.atlas.as_ref().and_then(|c| texels(t, c));
+    // The scheduled probes' own tiles: ShadeVerify (0x180) places a record `r`'s 8x8 rays at
+    // x = (r & 0x7f) * 10 + 1, y = ((r >> 7) & 0x3ff) * 10 + 1. Per record (A, B): tiles inside the
+    // copy, tiles all under 1e-4, and the mean tile luminance.
+    let tiles = s.atlas.as_ref().zip(atlas_px.as_ref()).map(|(c, px)| {
+        let tile = |r: u32| -> Option<f32> {
+            let (x0, y0) = ((r & 0x7f) as usize * 10 + 1, ((r >> 7) & 0x3ff) as usize * 10 + 1);
+            if x0 + 8 > c.w || y0 + 8 > c.h {
+                return None;
+            }
+            let sum: f32 = (0..64).map(|k| px[(y0 + k / 8) * c.w + x0 + k % 8]).map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).sum();
+            Some(sum / 64.0)
         };
-        format!("{v}(f{format})")
+        let stat = |pick: fn(&(u32, u32)) -> u32| {
+            let m: Vec<f32> = valid_ab.iter().filter_map(|ab| tile(pick(ab))).collect();
+            let black = m.iter().filter(|&&l| l < 1e-4).count();
+            (m.len(), black, m.iter().sum::<f32>() / m.len().max(1) as f32)
+        };
+        format!("A(in,black,mean)={:?} B={:?}", stat(|ab| ab.0), stat(|ab| ab.1))
+    });
+    let atlas = s.atlas.as_ref().map(|c| match atlas_px.clone() {
+        Some(v) => {
+            let lum: Vec<f32> = v.iter().map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).filter(|l| l.is_finite()).collect();
+            let n = lum.len().max(1) as f32;
+            let mean = lum.iter().sum::<f32>() / n;
+            let max = lum.iter().cloned().fold(0.0f32, f32::max);
+            let dark = lum.iter().filter(|&&l| l < 1e-4).count() as f32 / n;
+            let weighed = exposure_v.map(|e| mean * scale * e);
+            format!("{}x{} f{} lum mean={mean:.4} max={max:.4} dark={dark:.2} mean*scale*exposure={weighed:?}", c.w, c.h, c.format)
+        }
+        None => format!("{}x{} f{} (format not decoded)", c.w, c.h, c.format),
     });
     format!(
-        "c19={:?} c18={:?} c18_before={c18_before:?} c13={:?} c14={:?} c15={:?} c20={:?} items={n19} no_record={no_rec} A_ff={a_ff} B_ff={b_ff} bit29={bit29} valid={valid} rays_by_B[zero,bit0,other]={rays_b:?} rays_by_A={rays_a:?} cb54={flags:#x}({}) cb21c={threshold} cb4_17_8={scale} cb14={} exposure={exposure:?} marked={marked} marked_before={marked_before:?} shade_head={shade_head:?} sample={sample:?}",
+        "c19={:?} c18={:?} c18_before={c18_before:?} c13={:?} c14={:?} c15={:?} c20={:?} items={n19} no_record={no_rec} A_ff={a_ff} B_ff={b_ff} bit29={bit29} valid={valid} rays_by_B[zero,bit0,other]={rays_b:?} rays_by_A={rays_a:?} cb54={flags:#x}({}) cb21c={threshold} cb4_17_8={scale} cb14={} exposure={exposure:?} atlas={atlas:?} tiles={tiles:?} marked={marked} marked_before={marked_before:?} shade_head={shade_head:?} sample={sample:?}",
         c(19),
         c(18),
         c(13),
