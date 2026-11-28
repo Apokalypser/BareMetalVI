@@ -136,7 +136,7 @@ fn shaders_the_host_cannot_run_are_refused_and_counted() {
     let garbage = host_shader(HwStage::Cs, b"DXBC but not really".to_vec());
     for s in [&paged, &paged, &garbage] {
         // The same refusal twice is two refusals of one reason.
-        assert!(matches!(t.compute_pipe(s, "x"), Pipe::Refused));
+        assert!(matches!(t.compute_pipe(s, "x"), Pipe::Refused(_)));
     }
     let ShaderStats { refused, pipelines, .. } = t.shaders.clone();
     assert_eq!(pipelines, 0);
@@ -151,7 +151,7 @@ fn shaders_the_host_cannot_run_are_refused_and_counted() {
     assert!(crate::native::shaders::unsupported(&vs, false).is_some_and(|why| why.contains("graphics pipeline")));
     assert!(crate::native::shaders::unsupported(&vs, true).is_none());
     let g = Graphics::default();
-    assert!(matches!(t.render_pipe(&vs, None, &g, "vs"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&vs, None, &g, "vs"), Pipe::Refused(_)));
     let paged = crate::native::shaders::gfx_page_table();
     assert_eq!(t.shaders.refused.iter().any(|(why, _)| why.contains("graphics pipeline")), !paged);
     assert_eq!(t.shaders.refused.iter().any(|(why, _)| why.contains("the layout lacks")), paged);
@@ -224,7 +224,7 @@ fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
     let mut no_layout = Graphics::default();
     // SAFETY: as above, only the formats.
     unsafe { no_layout.read(15, rts.as_ptr()) };
-    assert!(matches!(t.render_pipe(&vs, Some(&ps), &no_layout, "bare"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&vs, Some(&ps), &no_layout, "bare"), Pipe::Refused(_)));
     // A pixel stage with arguments of its own is converted with the host's layout of them: this
     // fixture (plain HLSL with a texture at t0, not translator output) is then refused, as its
     // texture is in no host layout.
@@ -235,7 +235,7 @@ fn render_pipelines_come_from_the_translated_shaders_and_the_streams_state() {
         root: baremetal_shader::RootType::Constants,
         dword: 0,
     });
-    assert!(matches!(t.render_pipe(&vs, Some(&args), &g, "args"), Pipe::Refused));
+    assert!(matches!(t.render_pipe(&vs, Some(&args), &g, "args"), Pipe::Refused(_)));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.starts_with("args") && why.contains("root signature")));
     assert!(t.shaders.refused.iter().any(|(why, _)| why.contains("layout lacks")));
 }
@@ -443,4 +443,47 @@ fn check_compute_gradient_mips(threads: [u32; 3], wave64: bool) {
             assert_eq!(f32::from_bits(bits), want, "lane {lane}, scales {x}, {y}");
         }
     }
+}
+
+/// Across a translator change, containers are re-translated into the new build's `translated`
+/// folder, while any shader whose translated DXIL is byte-identical hits the shared `metal`
+/// library and crash cache instead of re-converting (#19).
+#[test]
+fn byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_cache() {
+    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (build_a, build_b) = ([0xAA; 32], [0xBB; 32]);
+    let (_, trans_a, metal_a) = crate::shader_cache::native_cache_paths(dir.path(), &build_a);
+    let (_, trans_b, metal_b) = crate::shader_cache::native_cache_paths(dir.path(), &build_b);
+    assert_ne!(trans_a, trans_b);
+    assert_eq!(metal_a, metal_b);
+    std::fs::create_dir_all(&metal_a).unwrap();
+
+    let unchanged_dxil = read("tests/affine.dxil");
+    let changed_v1_dxil = read("tests/fixtures/tri_ps.dxil");
+    let changed_v2_dxil = read("tests/fixtures/heap_rw.dxil");
+
+    // Build A converts `unchanged` and `changed_v1` into the shared `metal` directory, and records
+    // a compiler crash on an unchanged crashing stage.
+    let (stage, lib) = msc.convert(&unchanged_dxil, None).unwrap();
+    let unchanged_key = baremetal_metal::disk::key(&[b"unchanged", &unchanged_dxil]);
+    baremetal_metal::disk::write(
+        &metal_a,
+        &unchanged_key,
+        &[&stage.to_le_bytes()[..], &lib].concat(),
+    );
+    let changed_v1_key = baremetal_metal::disk::key(&[b"changed", &changed_v1_dxil]);
+    baremetal_metal::disk::write(&metal_a, &changed_v1_key, b"v1");
+    baremetal_metal::disk::remember_crash_in(&metal_a, &unchanged_dxil);
+
+    // Build B produces byte-identical DXIL for `unchanged`, and new DXIL for `changed`:
+    // `unchanged` hits the cached Metal library and crash record, while `changed_v2` misses both.
+    let hit = baremetal_metal::disk::read(&metal_b, &unchanged_key)
+        .expect("unchanged DXIL hits shared metal cache");
+    assert_eq!(&hit[4..], &lib[..]);
+    assert!(baremetal_metal::disk::crashed_in(&metal_b, &unchanged_dxil));
+
+    let changed_v2_key = baremetal_metal::disk::key(&[b"changed", &changed_v2_dxil]);
+    assert_eq!(baremetal_metal::disk::read(&metal_b, &changed_v2_key), None);
+    assert!(!baremetal_metal::disk::crashed_in(&metal_b, &changed_v2_dxil));
 }
