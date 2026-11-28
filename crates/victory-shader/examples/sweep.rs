@@ -49,7 +49,7 @@ fn main() {
     // A translation that panics is a line of the sweep, not a message for each on stderr.
     std::panic::set_hook(Box::new(|_| {}));
     // The native host's options (`victory-gpu`, `native::shaders::translate`).
-    let options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+    let options = Options { wave32_host: true, zero_copy_memory: true, paired_waves: std::env::var("VICTORY_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1"), ..Default::default() };
     let lines = sweep(dir, names, jobs, Duration::from_secs(limit), show, move |c| translate_with(c, options));
     let mut text = String::new();
     let mut counts = std::collections::BTreeMap::new();
@@ -205,7 +205,7 @@ mod tests {
     }
 
     fn host(c: &[u8]) -> Result<HostShader, ShaderError> {
-        translate_with(c, Options { wave32_host: true, zero_copy_memory: true, ..Default::default() })
+        translate_with(c, Options { wave32_host: true, zero_copy_memory: true, paired_waves: std::env::var("VICTORY_PAIRED_WAVES").is_ok_and(|v| v.trim() == "1"), ..Default::default() })
     }
 
     fn fields(line: &str) -> Vec<&str> {
