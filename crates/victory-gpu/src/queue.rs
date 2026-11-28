@@ -436,7 +436,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// The queue's later work waits until the fence reaches `value`.
 ///
 /// shortcut: the fence is not kept alive while the queue waits for it;
-/// the title makes no queue wait for a fence.
+/// The title makes no queue wait for a fence.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -666,11 +666,8 @@ fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
     best
 }
 
-/// Shows the first resource of one plane in our window (the largest
-/// plane unless `VICTORY_PRESENT_PLANE` picks another).
-///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// Shows each native picture plane in order, with later planes blended over earlier ones,
+/// unless `VICTORY_PRESENT_PLANE` selects a single plane. Windows keeps its own compositor.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -765,7 +762,7 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
-    // On the native host: the first resource of the shown plane goes to the app's layer.
+    // The native display path scales the picture and UI planes into the app's layer.
     #[cfg(target_os = "macos")]
     {
         let found = plane_resources(planes, plane_parameters);
@@ -835,7 +832,7 @@ const PAGE: u64 = 64 << 10;
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
-/// batches' addresses. the title streams textures into pool pages
+/// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once.
 ///
@@ -1065,7 +1062,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
-    /// the title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
+    /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
         let null = std::ptr::null();
