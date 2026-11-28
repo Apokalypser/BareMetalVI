@@ -1064,7 +1064,11 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                 out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
                 write_dump(&dir, &format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format), &out);
-                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, "target dumped");
+                let all = rgb.iter().flatten();
+                let (nan, inf, huge, neg) = all.fold((0usize, 0usize, 0usize, 0usize), |(a, b, c, d), v| {
+                    (a + usize::from(v.is_nan()), b + usize::from(v.is_infinite()), c + usize::from(v.is_finite() && v.abs() > 60000.0), d + usize::from(*v < 0.0))
+                });
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, nan, inf, huge, neg, "target dumped");
                 continue;
             }
             // 16- and 32-bit single-channel targets (depth and shadow maps among them): no image,
