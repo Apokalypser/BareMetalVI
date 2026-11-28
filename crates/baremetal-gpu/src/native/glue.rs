@@ -1499,14 +1499,25 @@ fn frame_spent_by_crash() -> bool {
 static BUDGET: Mutex<crate::prewarm::FrameBudget> = Mutex::new(crate::prewarm::FrameBudget::new());
 static PUT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Pipelines put off so far, for translations and for compiles: a change across a `pipe` call
+/// says its draw was put off (made later), not refused.
+fn put_off_asks(t: &MetalTitle) -> u64 {
+    PUT_OFF.load(Ordering::Relaxed) + t.shaders.put_off
+}
+
+/// Draws and mesh dispatches dropped because their pipeline was put off, also in `no_pipeline`
+/// and `mesh_refused_no_pipeline`.
+static PUT_OFF_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Runs a translation `what` names on a thread of its own, once at a time per name, for a
 /// pipeline put off past the frame's budget ([`guess`]).
 fn put_off(what: String, translate: impl FnOnce() + Send + 'static) {
     static RUNNING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    // Every ask is counted (as in `pipe`), so `put_off_asks` sees a draw put off behind one running.
+    let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(what.clone()) {
         return;
     }
-    let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
         tracing::info!(put_off = n, "pipelines put off for their translations so far");
     }
@@ -1842,6 +1853,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let mesh_split_drawn = MESH_SPLIT_DRAWN.load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
     let bvh_builder_skipped = BVH_BUILDER_SKIPPED.load(Ordering::Relaxed);
+    let put_off = PUT_OFF_DRAWS.load(Ordering::Relaxed);
     let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, twin_copies], metal_mb) = with_title(|t| {
         let h = &t.host;
         (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64, h.twin_copies()], baremetal_backend::backend::ComputeBackend::allocated_bytes(&h.backend) >> 20)
@@ -1852,7 +1864,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let footprint_mb = baremetal_platform::mem::footprint() >> 20;
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -2233,6 +2245,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         use super::title::MeshRefusal;
         let start = std::time::Instant::now();
         let targets = l.targets.clone();
+        let asks = put_off_asks(t);
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
@@ -2270,6 +2283,10 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 MeshRefusal::NoPipeline
             }
             Pipe::MeshRefused(r) => r,
+            Pipe::Refused if put_off_asks(t) != asks => {
+                PUT_OFF_DRAWS.fetch_add(n.into(), Ordering::Relaxed);
+                MeshRefusal::NoPipeline
+            }
             Pipe::Skipped => {
                 warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
                 MeshRefusal::NoPipeline
@@ -3535,6 +3552,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
     // vertex program and complete its outputs; the backend expands their draw arguments.
     let rect = l.topology == 17;
     let targets = l.targets.clone();
+    let asks = put_off_asks(t);
     let (made, strip) = match pipe(t, l.pipeline, &targets, rect) {
         Pipe::Guess(g) => (guess(t, l, &g, rect), rect),
         Pipe::Skipped => {
@@ -3550,6 +3568,12 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
         }
     };
     let Pipe::Render(pso, binding) = made else {
+        if put_off_asks(t) != asks {
+            PUT_OFF_DRAWS.fetch_add(1, Ordering::Relaxed);
+            dropped("a draw put off until its pipeline is translated and compiled");
+            trace_drop(l);
+            return None;
+        }
         dropped("a draw without a host render pipeline (refused or not translated)");
         trace_drop(l);
         if tracing_targets() {

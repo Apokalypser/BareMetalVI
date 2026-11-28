@@ -1005,7 +1005,12 @@ periodic "native draws so far" line. The kinds are: a draw or dispatch with no
 host pipeline (refused or not translated), a topology the host does not draw,
 an indexed rectangle list, an undecoded guessed mesh pipeline, refused mesh dispatches,
 texture copies and resolves, and unsupported indirect executions (one warning
-per signature). A texture in a format the host cannot realize warns once per
+per signature). A draw or mesh dispatch whose pipeline was put off (its translation or
+Metal compile not done within the frame's budget; a later draw makes it) is
+told apart from one refused: it warns "a draw put off until its pipeline is
+translated and compiled" and the line's `put_off` counts those draws (also in
+`no_pipeline` and `mesh_refused_no_pipeline`), so `no_pipeline - put_off` is
+what refusals cost. A texture in a format the host cannot realize warns once per
 format value, with its size and flags. No switch is needed; `RUST_LOG` filters
 them as usual.
 
