@@ -1493,11 +1493,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
             ages.extend(kept);
             let mut aged: Vec<(&str, &str, u64)> = aged.into_iter().map(|((k, b), n)| (k, b, n)).collect();
             aged.sort_unstable();
+            // Followed views whose title pages changed under the record since it was mirrored: the
+            // record is the same, so a record compare (and `BAREMETAL_HEAP_CATCHUP`) cannot see
+            // them; `follow_title_pages` should have mirrored them again before this submission.
+            let views: Vec<(usize, u64, u64, Option<u64>)> = h.title_views.borrow().iter().map(|(i, &(a, l, s))| (i, a, l, s)).collect();
+            let (mut followed, mut moved) = (0u64, 0u64);
+            let mut moved_first: Vec<String> = Vec::new();
+            let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+            for (index, addr, len, was) in views {
+                followed += 1;
+                let now = *walked.entry((addr, len)).or_insert_with(|| self.alias_signature(addr, len));
+                if now != was {
+                    moved += 1;
+                    if moved_first.len() < 6 {
+                        moved_first.push(format!("{index}:{addr:#x}+{len:#x}:{}", if now.is_none() { "gap" } else if was.is_none() { "was-gap" } else { "remapped" }));
+                    }
+                }
+            }
             let pending = h.pending_mirror.borrow().len();
             let total: u64 = stale.values().sum();
             let mut by: Vec<(&str, u64)> = stale.into_iter().collect();
             by.sort_unstable();
-            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, ?aged, pending, ?first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
+            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, ?aged, pending, ?first, followed, moved, ?moved_first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
         }
     }
 
