@@ -1420,6 +1420,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.memory.signature(base, end - base)
     }
 
+    /// `BAREMETAL_HEAP_CATCHUP=1` (an experiment, off by default; #14): before each submission,
+    /// every resource-heap entry the host has mirrored whose record in title memory differs now is
+    /// mirrored again, over the whole heap. A bound table's entries are checked at each submission
+    /// that binds them, but a shader that loads views from the heap by index (the G-buffer mesh
+    /// programs do) reads entries no table binds, and the title rewrites records with plain stores
+    /// no call reports, so such an entry keeps its old view on the GPU. Records that decode to no
+    /// view (cleared slots) are left as they are. Logs every 64th submission what it mirrored.
+    fn catch_up_heap(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| env_set!("BAREMETAL_HEAP_CATCHUP")) {
+            return;
+        }
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        let (mut stale, mut mirrored, mut failed) = (0u64, 0u64, 0u64);
+        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        for h in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
+            let step = Self::step(h.kind);
+            let loads = self.records_readable(h);
+            let changed: Vec<usize> = h
+                .mirrored
+                .borrow()
+                .iter()
+                .filter_map(|(index, stamp)| {
+                    let handle = h.start + index as u64 * step;
+                    let now = if loads {
+                        // SAFETY: `records_readable` covers the heap's whole range.
+                        unsafe { record_loaded(handle) }
+                    } else {
+                        record_read(handle).0
+                    };
+                    (now != stamp.record && crate::descriptor::view_record(now).is_some()).then_some(index)
+                })
+                .collect();
+            for index in changed {
+                stale += 1;
+                match self.mirror(h.start + index as u64 * step) {
+                    Ok(_) => mirrored += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % 64 == 0 {
+            tracing::info!(frame = crate::frame::current(), stale, mirrored, failed, ms = started.elapsed().as_millis() as u64, "heap catch-up: entries whose record changed since mirrored, mirrored again");
+        }
+    }
+
     /// `BAREMETAL_TRACE_STALE_HEAP=1` (off by default): at most every 2 s, at the end of a
     /// submission (after it mirrored its tables), compares the record the title holds now in every resource-heap entry the host
     /// has mirrored with the record it mirrored, over the whole heap (#14). A bound table's entries
@@ -4492,6 +4540,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.follow_title_pages();
         #[cfg(target_os = "macos")]
         drop(follow);
+        self.catch_up_heap();
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
