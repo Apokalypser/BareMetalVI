@@ -807,6 +807,13 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        // Local test: a buffer's size is its width (words 4-5); shortcut: a texture counts as 16 MiB.
+        #[cfg(target_os = "macos")]
+        crate::native::glue::cover_range(
+            "placed srv",
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            if resource[0] == 1 { u64::from(resource[4]) | u64::from(resource[5]) << 32 } else { 16 << 20 },
+        );
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -818,6 +825,13 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        // Local test: a buffer's size is its width (words 4-5); shortcut: a texture counts as 16 MiB.
+        #[cfg(target_os = "macos")]
+        crate::native::glue::cover_range(
+            "placed uav",
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            if resource[0] == 1 { u64::from(resource[4]) | u64::from(resource[5]) << 32 } else { 16 << 20 },
+        );
         record(handle, View::Placed(true, resource, desc));
     }
 }

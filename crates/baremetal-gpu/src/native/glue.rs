@@ -5141,7 +5141,10 @@ pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, 
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
     // A root view has no size: one starting up to 1 MiB before the bytes may reach them.
-    if let Some(at) = cover() && address <= at + 72 && at - address.min(at) < 0x10_0000 {
+    static SEEN: Mutex<Vec<(bool, u32, u64)>> = Mutex::new(Vec::new());
+    if let Some(at) = cover() && address <= at + 72 && at - address.min(at) < 0x10_0000
+        && { let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()); !seen.contains(&(compute, slot, address)) && { seen.push((compute, slot, address)); true } }
+    {
         tracing::warn!(compute, slot, address = format!("{address:#x}"), frame = PRESENTS.load(Ordering::Relaxed), "cover: root view near the traced bytes");
     }
     if super::list_local::enabled() {
