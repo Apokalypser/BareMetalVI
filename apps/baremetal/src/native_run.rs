@@ -457,12 +457,20 @@ pub fn run(
         .ok()
         .and_then(|v| {
             v.split_once(',')
-                .map(|(s, p)| (s.parse::<u64>().ok(), p.to_owned()))
+                .map(|(s, p)| (s.trim_start_matches('f').parse::<u64>().ok().map(|n| (n, s.starts_with('f'))), p.to_owned()))
         })
         .and_then(|(s, p)| Some((s?, p)))
     {
+        // Local test: `f<frames>` waits for that many frames presented instead of seconds.
+        let (secs, by_frames) = secs;
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
+            if by_frames {
+                while (baremetal_gpu::native::frames_presented() as u64) < secs {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+            }
             tracing::warn!(
                 frames = baremetal_gpu::native::frames_presented(),
                 shaders = ?baremetal_gpu::native::shader_stats(),
