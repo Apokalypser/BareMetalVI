@@ -916,7 +916,17 @@ pub fn write_trap(c: &Context, r: &super::seh::context::ExceptionRecord) -> bool
         let page = it.next()?;
         Some((page & !0xfff, it.collect()))
     });
-    let Some((page, watched)) = spec else { return false };
+    let auto;
+    let (page, watched) = match spec {
+        Some(s) => (&s.0, &s.1),
+        None if std::env::var("BAREMETAL_TRAP_WRITES").is_ok_and(|v| v == "auto") => {
+            let at = baremetal_platform::TRAP_AT.load(std::sync::atomic::Ordering::Relaxed);
+            if at == 0 { return false; }
+            auto = (at & !0xfff, (0..9).map(|i| (at & !7) + i * 8).collect::<Vec<_>>());
+            (&auto.0, &auto.1)
+        }
+        None => return false,
+    };
     if r.code != 0xc000_0005 || r.information[0] != 1 || (r.information[1] as usize) & !0xfff != *page {
         return false;
     }
@@ -937,9 +947,11 @@ pub fn write_trap(c: &Context, r: &super::seh::context::ExceptionRecord) -> bool
 
 /// Starts the thread that closes the trapped page again.
 pub fn start_write_trap() {
+    let auto = std::env::var("BAREMETAL_TRAP_WRITES").is_ok_and(|v| v == "auto");
     let Some(page) = std::env::var("BAREMETAL_TRAP_WRITES")
         .ok()
         .and_then(|v| usize::from_str_radix(v.split(',').next()?.trim_start_matches("0x"), 16).ok())
+        .or(auto.then_some(0))
     else {
         return;
     };
@@ -949,7 +961,10 @@ pub fn start_write_trap() {
     std::thread::spawn(move || {
         loop {
             // SAFETY: the image's own data page.
-            unsafe { mprotect((page & !0xfff) as *mut _, 0x1000, 1) };
+            let page = if auto { baremetal_platform::TRAP_AT.load(std::sync::atomic::Ordering::Relaxed) } else { page };
+            if page != 0 {
+                unsafe { mprotect((page & !0xfff) as *mut _, 0x1000, 1) };
+            }
             std::thread::sleep(Duration::from_micros(300));
         }
     });

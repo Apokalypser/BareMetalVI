@@ -20,3 +20,7 @@ pub mod sync;
 pub mod thread;
 #[cfg(target_os = "macos")]
 pub mod watch;
+
+/// Local test: the address `BAREMETAL_TRAP_WRITES=auto` watches, set by the GPU host once it knows
+/// it (`BAREMETAL_TRACE_COVER=auto`); 0 until then.
+pub static TRAP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

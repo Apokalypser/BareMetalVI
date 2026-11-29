@@ -670,13 +670,40 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 /// Local test (`BAREMETAL_TRACE_COVER=<hex address>`): who could write the 72 bytes there. Logs
 /// buffers, textures and UAVs made over them, copies into them, root views near them, and each
 /// change of the bytes seen at a submission or present.
-pub(crate) fn cover() -> Option<u64> {
-    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| std::env::var("BAREMETAL_TRACE_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+/// `auto` takes the first traced draw's index buffer (`BAREMETAL_TRACE_ROOT_MEMORY`) and logs the
+/// buffers, textures and views made over it before then too.
+static COVER_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COVER_EARLY: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+fn cover_auto() -> bool {
+    static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AUTO.get_or_init(|| std::env::var("BAREMETAL_TRACE_COVER").is_ok_and(|v| v == "auto"))
 }
 
-pub(crate) fn cover_range(what: &str, start: u64, len: u64) {
-    let Some(at) = cover() else { return };
+pub(crate) fn cover() -> Option<u64> {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    AT.get_or_init(|| std::env::var("BAREMETAL_TRACE_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+        .or_else(|| Some(COVER_AT.load(Ordering::Relaxed)).filter(|&a| a != 0))
+}
+
+fn cover_set(at: u64) {
+    if !cover_auto() || COVER_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed).is_err() { return; }
+    baremetal_platform::TRAP_AT.store(at as usize, Ordering::Relaxed);
+    tracing::warn!(at = format!("{at:#x}"), frame = PRESENTS.load(Ordering::Relaxed), "cover: watching");
+    for (what, start, len, frame) in std::mem::take(&mut *COVER_EARLY.lock().unwrap_or_else(|e| e.into_inner())) {
+        if start < at + 72 && start.saturating_add(len) > at {
+            tracing::warn!(what, start = format!("{start:#x}"), len, frame, "cover: range over the traced bytes (made before)");
+        }
+    }
+}
+
+pub(crate) fn cover_range(what: &'static str, start: u64, len: u64) {
+    let Some(at) = cover() else {
+        if cover_auto() && what != "copy" {
+            COVER_EARLY.lock().unwrap_or_else(|e| e.into_inner()).push((what, start, len, PRESENTS.load(Ordering::Relaxed)));
+        }
+        return;
+    };
     if start < at + 72 && start.saturating_add(len) > at {
         tracing::warn!(what, start = format!("{start:#x}"), len, frame = PRESENTS.load(Ordering::Relaxed), "cover: range over the traced bytes");
     }
@@ -4646,6 +4673,9 @@ fn trace_draw_arguments(l: &MetalList, args: [i64; 5]) {
         let base = if indexed { base } else { 0 };
         let ib = l.list.index_buffer();
         let mut idx: Vec<u32> = Vec::new();
+        if let Some((at, _, _)) = ib.filter(|_| indexed) {
+            cover_set(at);
+        }
         if let Some((at, size, wide)) = ib.filter(|_| indexed) {
             let w = if wide { 4 } else { 2 };
             let mut b = vec![0u8; (36 * w).min(size as usize)];
