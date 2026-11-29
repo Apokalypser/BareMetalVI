@@ -68,10 +68,7 @@ fn program(gather: bool) -> NativeProgram {
         w.extend(image(0, 4, 0, 24, 0, 1)); // image_load, red
     }
     w.push(0xbf8c_3f70); // s_waitcnt vmcnt(0)
-    w.extend([0xe07c_1000, 0x8004_0408]); // buffer_store_dwordx4 v[4:7], v8, s[16:19], 0 offen
-    // Channel 3 again on its own: through this output view the x4 store's last dword does not
-    // land (as in `volume_tests`' ignored load test; not yet understood).
-    w.extend([0xe070_100c, 0x8004_0708]); // buffer_store_dword v7, v8, s[16:19], 0 offen offset:12
+    w.extend([0xe078_1000, 0x8004_0408]); // buffer_store_dwordx4 v[4:7], v8, s[16:19], 0 offen
     w.push(0xbf81_0000);
     let param = |root, user_data, sgprs, slot| RootParam {
         root,
