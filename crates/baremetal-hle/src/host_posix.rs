@@ -295,6 +295,9 @@ pub extern "system" fn VirtualAlloc(
 
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
     let _call = enter("VirtualFree");
+    if baremetal_platform::traced_in(address as usize, size.max(1)) {
+        tracing::warn!(at = format!("{:#x}", address as usize), size, kind = format!("{kind:#x}"), "cover: VirtualFree over the traced bytes");
+    }
     let ok = if kind & MEM_RELEASE != 0
         && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
     {

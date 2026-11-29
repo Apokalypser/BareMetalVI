@@ -1344,6 +1344,9 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        if baremetal_platform::traced_in(request.destination as usize, len) {
+            tracing::warn!(at = format!("{:#x}", request.destination as usize), len, "cover: DirectStorage destination over the traced bytes");
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         #[cfg(windows)]

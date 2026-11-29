@@ -24,3 +24,9 @@ pub mod watch;
 /// Local test: the address `BAREMETAL_TRAP_WRITES=auto` watches, set by the GPU host once it knows
 /// it (`BAREMETAL_TRACE_COVER=auto`); 0 until then.
 pub static TRAP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Local test: whether `[start, start + len)` reaches the 72 bytes at [`TRAP_AT`] (false until set).
+pub fn traced_in(start: usize, len: usize) -> bool {
+    let at = TRAP_AT.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && start < at + 72 && start.saturating_add(len) > at
+}

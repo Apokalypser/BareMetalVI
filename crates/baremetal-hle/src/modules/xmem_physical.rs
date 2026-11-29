@@ -361,6 +361,9 @@ fn shown_at(pages: &[usize]) -> Vec<usize> {
 /// view showing them (DirectStorage's page destinations).
 fn report_written(shown: &[usize]) {
     for &page in shown {
+        if baremetal_platform::traced_in(page, PAGE) {
+            tracing::warn!(page = format!("{page:#x}"), "cover: DirectStorage page destination over the traced bytes");
+        }
         #[cfg(test)]
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
         #[cfg(windows)]
@@ -757,6 +760,9 @@ pub(super) fn unbacked_ranges(base: usize, end: usize) -> Vec<(usize, usize)> {
 /// is unknown, and `BAREMETAL_TRACE_OWNERS` names such a decommit.
 #[cfg(target_os = "macos")]
 pub(crate) fn decommit(base: usize, len: usize) -> bool {
+    if baremetal_platform::traced_in(base, len) {
+        tracing::warn!(base = format!("{base:#x}"), len, "cover: decommit over the traced bytes");
+    }
     let decommit = |at: usize, len| {
         // SAFETY: the title decommits inside its own reservation.
         len == 0 || unsafe { mem::decommit(at as *mut u8, len) }.is_ok()
@@ -947,6 +953,9 @@ pub extern "system" fn XMemMapPhysicalPages(
 ) -> *mut c_void {
     let _call = enter("XMemMapPhysicalPages");
     let base = address as usize;
+    if baremetal_platform::traced_in(base, n * PAGE) {
+        tracing::warn!(base = format!("{base:#x}"), n, "cover: XMemMapPhysicalPages over the traced bytes");
+    }
     // A title reserves 64 KiB pages on 64 KiB boundaries (Windows insists).
     if !base.is_multiple_of(PAGE) {
         return std::ptr::null_mut();
@@ -1128,6 +1137,9 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _call = enter("map_alias");
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    if baremetal_platform::traced_in(to, len) || baremetal_platform::traced_in(from, len) {
+        tracing::warn!(to = format!("{to:#x}"), from = format!("{from:#x}"), len, "cover: map_alias over the traced bytes");
+    }
     let mut physical = physical();
     if from != 0
         && (0..len).step_by(PAGE).all(|k| {

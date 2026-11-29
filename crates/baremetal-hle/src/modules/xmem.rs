@@ -306,17 +306,27 @@ fn export(base: usize, name: &std::ffi::CStr) -> usize {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    match hooks()[0] {
+    let p = match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             unsafe { crate::title::call(hook, &[size as u64, attributes]) as usize as *mut c_void }
         }
+    };
+    if baremetal_platform::traced_in(p as usize, size) {
+        tracing::warn!(at = format!("{:#x}", p as usize), size, attributes = format!("{attributes:#x}"), "cover: XMemAlloc over the traced bytes");
     }
+    p
 }
 
 /// See [`XMemAlloc`].
 pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+    // No size here: a block starting up to 1 MiB before the bytes may hold them.
+    let a = address as usize;
+    let at = baremetal_platform::TRAP_AT.load(std::sync::atomic::Ordering::Relaxed);
+    if at != 0 && a <= at + 72 && at - a.min(at) < 0x10_0000 {
+        tracing::warn!(at = format!("{a:#x}"), attributes = format!("{attributes:#x}"), "cover: XMemFree near the traced bytes");
+    }
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
