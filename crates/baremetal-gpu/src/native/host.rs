@@ -3639,7 +3639,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     // A constant buffer view: its address, size and first dwords now (up to 512 bytes).
                     Some(View::Constant(a, size)) => {
-                        let mut w = vec![0u8; (size as usize).clamp(4, 512) & !3];
+                        let mut w = vec![0u8; (size as usize).clamp(4, pass_dump_bytes()) & !3];
                         let ok = a != 0 && super::safe_read(a as *const u8, &mut w);
                         let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
                         reads.push(format!("{slot}.{k}=cbv:{a:#x}+{size}:{}", if ok { words.join(",") } else { "unreadable".into() }));
@@ -3649,7 +3649,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let s = match res[0] {
                             1 => match super::descriptors::decode(&v, &self.resources.borrow()) {
                                 Some(super::descriptors::Decoded::Buffer { addr, size }) => {
-                                    let mut w = vec![0u8; (size as usize).clamp(4, 512) & !3];
+                                    let mut w = vec![0u8; (size as usize).clamp(4, pass_dump_bytes()) & !3];
                                     let ok = addr != 0 && super::safe_read(addr as *const u8, &mut w);
                                     let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
                                     format!("{slot}.{k}=placed:buf:{addr:#x}+{size}:desc{:?}:{}", if let View::Placed(_, _, d) = &v { &d[..10] } else { &[][..] }, if ok { words.join(",") } else { "unreadable".into() })
@@ -5007,3 +5007,12 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+// Local test only: `BAREMETAL_TRACE_PASSES_WIDE=<hash>` dumps up to 4096 bytes of each buffer and
+// constant view, and 128 entries per table, for the dispatches of that compute program.
+#[cfg(target_os = "macos")]
+thread_local! { pub(super) static PASS_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(target_os = "macos")]
+fn pass_dump_bytes() -> usize {
+    if PASS_WIDE.with(std::cell::Cell::get) { 4096 } else { 512 }
+}

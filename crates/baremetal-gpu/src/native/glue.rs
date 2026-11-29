@@ -2405,8 +2405,10 @@ fn pass_tex(k: usize) -> String {
 /// One piece of work, as it is recorded: its shaders, targets and the textures its tables name.
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
+    let wide = compute && std::env::var("BAREMETAL_TRACE_PASSES_WIDE").is_ok_and(|w| !w.is_empty() && sh.iter().any(|h| h.contains(w.as_str())));
+    super::host::PASS_WIDE.with(|c| c.set(wide));
     let (reads, writes, none, keys) = if compute {
-        t.host.pass_views(l.list.compute_args(), &[])
+        t.host.pass_views(l.list.compute_args(), if wide { &[(0, 128), (1, 128)] } else { &[] })
     } else {
         let (root, binding) = l.list.graphics_args();
         let mut limits: Vec<(u8, usize)> = Vec::new();
