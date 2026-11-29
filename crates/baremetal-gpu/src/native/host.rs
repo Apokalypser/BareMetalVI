@@ -3590,7 +3590,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         use crate::descriptor::View;
         let (mut reads, mut writes, mut none, mut keys) = (Vec::new(), Vec::new(), 0usize, Vec::new());
         let d = |r: usize, i: Option<super::textures::TextureInfo>| match i {
-            Some(i) => format!("{r:#x}:f{}:{}x{}@{:#x}", i.format, i.width, i.height, i.memory as usize),
+            Some(i) => format!("{r:#x}:f{}:{}x{}@{:#x}:{:?}x{}", i.format, i.width, i.height, i.memory as usize, i.dimension, i.depth_or_layers),
             None => format!("{r:#x}:buf"),
         };
         // A shader-resource view's minimum LOD clamp (in the resource's mips), and its component
