@@ -1426,8 +1426,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// are checked again at each submission that binds them; an entry a shader loads from the
     /// heap by index is not, so its mirror stays what it was until a device call or a table
     /// brings it back, and the GPU reads the old view. Logs the entries mirrored, those whose
-    /// record differs now (by the kind of the record the title holds), and those waiting for a
-    /// mirror (`pending`).
+    /// record differs now (by the kind of the record the title holds), how many audits each has
+    /// held that same record unmirrored (`aged`: 1+, 5+, 30+), and those waiting for a mirror
+    /// (`pending`); `first` names entries stale for 30 audits or more.
     fn audit_stale_mirrors(&self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| env_set!("BAREMETAL_TRACE_STALE_HEAP")) {
@@ -1449,6 +1450,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut mirrored = 0u64;
             let mut stale: HashMap<&'static str, u64> = HashMap::new();
             let mut first: Vec<String> = Vec::new();
+            // How long each stale entry has held the same new record (audits), by kind: a record
+            // the title wrote that no submission mirrored since, audit after audit.
+            static AGES: std::sync::Mutex<Option<HashMap<(u64, usize), ([u8; 12], u32)>>> = std::sync::Mutex::new(None);
+            let mut ages = AGES.lock().unwrap_or_else(|e| e.into_inner());
+            let ages = ages.get_or_insert_with(HashMap::new);
+            let mut kept: HashMap<(u64, usize), ([u8; 12], u32)> = HashMap::new();
+            let mut aged: HashMap<(&'static str, &'static str), u64> = HashMap::new();
             for (index, stamp) in h.mirrored.borrow().iter() {
                 mirrored += 1;
                 let handle = h.start + index as u64 * step;
@@ -1470,15 +1478,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(_) => "other",
                 };
                 *stale.entry(kind).or_default() += 1;
-                if first.len() < 8 {
-                    first.push(format!("{index}:{kind}"));
+                let age = match ages.get(&(h.start, index)) {
+                    Some(&(was, n)) if was == now => n + 1,
+                    _ => 1,
+                };
+                kept.insert((h.start, index), (now, age));
+                let bucket = if age >= 30 { "30+" } else if age >= 5 { "5+" } else { "1+" };
+                *aged.entry((kind, bucket)).or_default() += 1;
+                if age >= 30 && first.len() < 8 {
+                    first.push(format!("{index}:{kind}:{age}"));
                 }
             }
+            ages.retain(|k, _| k.0 != h.start);
+            ages.extend(kept);
+            let mut aged: Vec<(&str, &str, u64)> = aged.into_iter().map(|((k, b), n)| (k, b, n)).collect();
+            aged.sort_unstable();
             let pending = h.pending_mirror.borrow().len();
             let total: u64 = stale.values().sum();
             let mut by: Vec<(&str, u64)> = stale.into_iter().collect();
             by.sort_unstable();
-            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, pending, ?first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
+            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, ?aged, pending, ?first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
         }
     }
 
