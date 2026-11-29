@@ -132,10 +132,24 @@ pub fn mirror_failure_class(error: &str) -> &'static str {
 pub fn note_mirror_failure(program: &str, slot: u32, handle: u64, error: &str) {
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() < 64 && !seen.iter().any(|e| e == error) {
+    if seen.len() < 256 && !seen.iter().any(|e| e == error) {
         seen.push(error.to_string());
-        tracing::warn!(program, slot, handle = format!("{handle:#x}"), error, frame = crate::frame::current(), "silent: a table entry was not mirrored at submission");
+        // Whether this process has memory at the range's first and last byte: the title mapped
+        // it, though no pool the host knows holds it (or it is not memory at all).
+        let readable = title_range(error).map(|(at, len)| {
+            let mut b = [0u8; 1];
+            super::safe_read(at as *const u8, &mut b) && super::safe_read((at + len.max(1) - 1) as *const u8, &mut b)
+        });
+        tracing::warn!(program, slot, handle = format!("{handle:#x}"), error, ?readable, frame = crate::frame::current(), "silent: a table entry was not mirrored at submission");
     }
+}
+
+/// The `title address <hex>+<hex>` an error names, as (address, length).
+fn title_range(error: &str) -> Option<(u64, u64)> {
+    let rest = &error[error.find("title address 0x")? + "title address 0x".len()..];
+    let (at, rest) = rest.split_once("+0x")?;
+    let len: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+    Some((u64::from_str_radix(at, 16).ok()?, u64::from_str_radix(&len, 16).ok()?))
 }
 
 pub fn note(kind: &'static str, program: &str, slot: u32, address: u64, class: &'static str) {
@@ -170,6 +184,8 @@ mod tests {
         assert_eq!(mirror_failure_class("title address 0x5e250000+0x100 is not in a mapped pool"), "entry-unmapped");
         assert_eq!(mirror_failure_class("no texture view for format 98"), "entry-texture");
         assert_eq!(mirror_failure_class("a resource heap of 9 entries has no room"), "entry-other");
+        assert_eq!(title_range("title address 0x5e250000+0x15440 is not in a mapped pool"), Some((0x5e25_0000, 0x15440)));
+        assert_eq!(title_range("no texture view"), None);
     }
 
     #[test]
