@@ -151,6 +151,39 @@ In the prison-cell scene, objects drawn by G-buffer and character material passe
 - **Measured (420 s headless Series S runs to the prison cell, M5 Pro):** `covered` fell from `4,770` to `0`, `mir_stale` from `1,404` to `4`, and `111c1918f26146c4` / `a30d2697f0a0f0b7` draw traces went from `830 / 3,833` lines with a covered or stale source to `0 / 3,055` (`15.2 s` total scan time across `1,048,779` heap draws, `0` GPU errors).
 - **Tests:** `texture_tests::submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbufs`, `mirror_tests::register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them`, `mirror_tests::execute_remirrors_bindless_depth_srv_after_first_twin`.
 
+## Heap entries the title rewrites with plain stores (#14)
+
+Programs that load views from the resource heap by index (the G-buffer mesh programs
+`6eedbc0771df10ab` and `494c5beee0ff082b`) read entries no bound table covers. Those are mirrored
+only by a device call, a bound table, page following or #230's texture path, so a record the title
+rewrites with plain stores keeps its old view on the GPU. `BAREMETAL_TRACE_STALE_HEAP=1` counts
+them every 2 s (debug30157: about 10,000 real views stale for 10 s or more at the cell window).
+
+`BAREMETAL_HEAP_CATCHUP` (experiment, off by default) mirrors them again before each submission
+(`host/heap_catchup.rs`). Only records that are a view are mirrored: a cleared record keeps what
+the entry showed. An entry whose mirror is put off or fails is checked again once the resources or mappings change.
+
+- `1`: every entry of every resource heap is compared (debug30157's full scan, 5-7 ms a submission).
+- `pages`: only the entries in pages written since the last submission. The heaps' pages are kept
+  read-only by the write watch of `BAREMETAL_TRACE_DESCRIPTORS=sites` (`baremetal_platform::watch`).
+  The first store into a page faults, reopens the page and marks it in a bitmap. Each submission
+  takes the marked pages and makes them read-only again before reading them
+  (`watch::take_written`), so a store during the comparison is in the next one. A heap is
+  compared whole when it is new, when the title changed the mappings under it
+  (`PoolTable::changed_since`), or past the watch's 64 ranges.
+
+A `heap catch-up` line every 2 s gives the entries compared and mirrored, the pages taken, the heaps
+compared whole and the milliseconds a submission.
+
+Limits of `pages`, as for the sites trace: a system call that writes into a watched page fails with
+`EFAULT` instead of faulting, and an AVX2 masked store that crosses into a watched page may hang
+Rosetta (see `watch::fault_tracking` in the Wine host). Neither is known to happen to descriptor
+records, but the default waits for runs that show it.
+
+Tests: `mirror_tests::the_heap_catch_up_mirrors_records_rewritten_with_plain_stores`,
+`mirror_tests::the_entries_of_written_pages_are_those_that_begin_in_them` (`baremetal-gpu`),
+`watch_tests::a_take_reports_the_written_pages_and_closes_them` (`baremetal-loader`).
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `BAREMETAL_BVH_BUILDER=1`.

@@ -13,8 +13,8 @@
 //!   (more than its 64 ranges) is compared whole that submission.
 //!
 //! Entries whose record now is no view (cleared) keep what they showed, as with the full scan.
-//! An entry whose mirror is put off or fails is checked again at the next submissions until it
-//! is mirrored (at most `RETRY` held).
+//! An entry whose mirror is put off or fails is checked again once the resources or the mappings
+//! change, until it is mirrored (at most `RETRY` held).
 //!
 //! shortcut: a system call writing into a watched page fails instead of faulting (`read` into
 //! descriptor records), and an AVX2 masked store that crosses into a watched page may hang
@@ -31,8 +31,10 @@ pub(super) struct CatchUp {
     /// The ranges the watch holds for this, and the mapping generation they were compared at.
     watched: Vec<(usize, usize)>,
     generation: u64,
-    /// Entries (heap start, index) whose mirror did not take.
+    /// Entries (heap start, index) whose mirror did not take, and the resource epoch and
+    /// mapping generation it failed under: tried again only once either changes.
     retry: Vec<(u64, usize)>,
+    retry_at: (u64, u64),
     stats: Stats,
 }
 
@@ -115,7 +117,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             c.watched = ranges;
             c.generation = generation;
         }
-        let retry = std::mem::take(&mut self.catchup.borrow_mut().retry);
+        let now = (self.resources_epoch.get(), self.memory.generation());
+        let retry = {
+            let c = self.catchup.borrow();
+            if c.retry_at == now && mode == Mode::Pages { Vec::new() } else { c.retry.clone() }
+        };
+        let kept = retry.is_empty();
         let (mut checked, mut mirrored, mut again) = (0u64, 0u64, Vec::new());
         for (i, h) in heaps.iter().enumerate() {
             if !self.records_readable(h) {
@@ -138,10 +145,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored += m;
             again.extend(failed.into_iter().map(|index| (h.start, index)));
         }
-        again.truncate(RETRY);
         let mut c = self.catchup.borrow_mut();
+        if kept {
+            // Nothing they wait for changed: those not tried keep waiting.
+            again.extend(c.retry.iter().copied());
+            again.sort_unstable();
+            again.dedup();
+        }
+        again.truncate(RETRY);
         let retried = again.len();
         c.retry = again;
+        c.retry_at = (self.resources_epoch.get(), self.memory.generation());
         let s = &mut c.stats;
         let micros = started.elapsed().as_micros() as u64;
         s.submissions += 1;
