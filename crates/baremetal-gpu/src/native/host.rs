@@ -1429,6 +1429,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.memory.signature(base, end - base)
     }
 
+    /// `BAREMETAL_TRACE_POOL_BYTES=<hash>,...` (off by default; #14): for draws and dispatches of
+    /// those shaders, the root addresses their programs read title memory from through the page
+    /// table are checked page by page (64 KiB, up to 4 MiB from the address): the first 256 bytes
+    /// at the title address (what the title sees) against the same bytes in the pool page the
+    /// host's pool table names for it (what the GPU reads). Pages: `same`, `differ` (the table
+    /// names another pool page than the title has mapped there now), `missing` (the process has
+    /// memory there, the table names none: the GPU reads zeros) and `unmapped` (neither). Logs
+    /// the first 64 draws and every one with a `differ` or `missing` page (at most 512 lines).
+    fn check_pool_bytes(&self, name: &str, slot: u32, address: u64) {
+        static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let hashes = HASHES.get_or_init(|| {
+            std::env::var("BAREMETAL_TRACE_POOL_BYTES").map(|v| v.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect()).unwrap_or_default()
+        });
+        if hashes.is_empty() || !hashes.iter().any(|h| name.contains(h.as_str())) || address == 0 {
+            return;
+        }
+        static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        const PAGE: u64 = 1 << 16;
+        let (mut same, mut differ, mut missing, mut unmapped) = (0u32, 0u32, 0u32, 0u32);
+        let mut first_bad: Vec<String> = Vec::new();
+        let start = address & !(PAGE - 1);
+        for k in 0..64u64 {
+            let page = start + k * PAGE;
+            let at = if k == 0 { address } else { page };
+            let mut title = [0u8; 256];
+            let readable = super::safe_read(at as *const u8, &mut title);
+            match self.memory.mapping_at(at) {
+                Some(m) => {
+                    let pool_ptr = (m.base as u64 + m.offset + (at - m.at)) as *const u8;
+                    let mut pool = [0u8; 256];
+                    let pool_ok = super::safe_read(pool_ptr, &mut pool);
+                    if readable && pool_ok && title == pool {
+                        same += 1;
+                    } else {
+                        differ += 1;
+                        if first_bad.len() < 6 {
+                            first_bad.push(format!("+{:#x}:differ(title {readable}, pool {pool_ok})", at - address));
+                        }
+                    }
+                }
+                None if readable => {
+                    missing += 1;
+                    if first_bad.len() < 6 {
+                        first_bad.push(format!("+{:#x}:missing", at - address));
+                    }
+                }
+                None => unmapped += 1,
+            }
+        }
+        let bad = differ + missing > 0;
+        let n = LINES.load(std::sync::atomic::Ordering::Relaxed);
+        if n < 512 && (bad || n < 64) {
+            LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(program = name, slot, address = format!("{address:#x}"), frame = crate::frame::current(), same, differ, missing, unmapped, first_bad = ?first_bad, "pool bytes under a root address");
+        }
+    }
+
     /// Mirrors again, once per pool-table change and before the work that reads them, the heap
     /// buffer views over title memory whose pages changed since they were written: a view one
     /// pool run holds or a wrap whose mappings the title changed or removed, and a null view whose
@@ -3164,6 +3221,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword == 0 {
+                            self.check_pool_bytes(&b.name, u32::from(u.slot), *a);
+                        }
                         if u.dword == 0 && super::silent::on() {
                             super::silent::used("root-address", &b.name, u32::from(u.slot));
                             if self.memory.mapping_at(*a).is_none() {
