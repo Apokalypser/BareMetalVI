@@ -30,6 +30,7 @@ mod predicate;
 mod synchronized;
 mod paired;
 mod rect;
+mod builder;
 
 type Why = &'static str;
 
@@ -101,6 +102,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Heap handles made globally coherent.
+    #[cfg(test)]
+    pub coherent_handles: u32,
     /// Heap handles written.
     #[cfg(test)]
     pub heap_handles: u32,
@@ -156,6 +160,8 @@ pub(crate) struct Lowered {
 pub(crate) struct Parts<'a> {
     /// See [`Options::bvh_no_hit`](super::Options).
     pub bvh_no_hit: bool,
+    /// See [`Options::builder_coherent`](super::Options).
+    pub builder_coherent: bool,
     pub native: &'a NativeProgram,
     pub p: &'a Program,
     pub st: &'a Structured,
@@ -2579,6 +2585,8 @@ impl<'a> Lower<'a> {
             view_marks: self.s.view_writes.is_some(),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            coherent_handles: self.s.coherent_handles,
             #[cfg(test)]
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
             #[cfg(test)]
@@ -7517,6 +7525,12 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
+        // The structure builder's atomics between two fences, its coherent loads after one
+        // (`lower::builder`).
+        let fenced = self.builder_fenced(name);
+        if fenced || self.builder_coherent_load(inst) {
+            self.builder_fence();
+        }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
@@ -7536,6 +7550,9 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if fenced && r.is_ok() {
+            self.builder_fence();
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -9574,10 +9591,12 @@ impl<'a> Lower<'a> {
         // Block 0's first entry names the null pair: no copy holds the page.
         let null = self.raw_dword(map, first);
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        let (view, props) = if write {
+        // Views come in pairs: the raw SRV, then the raw UAV of one copy. The builder's
+        // coherent memory (`lower::builder`) takes the UAV, globally coherent, for every access.
+        let coherent = self.x.builder_coherent;
+        let (view, props) = if write || coherent {
             let one = k(self, 1);
-            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000, 0))
+            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000 | if coherent { 0x4000 } else { 0 }, 0))
         } else {
             (view, (11, 0))
         };
@@ -19895,6 +19914,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .map(|_| ())
@@ -19954,6 +19974,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_coherent: false,
             view_marks: false,
         })
     }
@@ -20329,6 +20350,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .unwrap();
@@ -22161,6 +22183,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .expect("lower")
@@ -22401,6 +22424,7 @@ mod tests {
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
+                builder_coherent: false,
             })
             .unwrap()
         };
@@ -22478,6 +22502,7 @@ mod tests {
             view_marks: false,
             atomic_locks: false,
         bvh_no_hit: false,
+        builder_coherent: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,

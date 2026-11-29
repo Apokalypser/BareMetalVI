@@ -38,6 +38,39 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
+/// `BAREMETAL_BUILDER_COHERENT=1`: the BVH builder's own programs are translated with coherent
+/// title memory, fenced atomics and fenced coherent loads (`Options::builder_coherent`; ported from
+/// bulbulogludemir's VIctory-Metal fork). Off by default, for A/B runs; part of the cache key.
+#[cfg(target_os = "macos")]
+fn builder_coherent() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = builder_requested(std::env::var_os("BAREMETAL_BUILDER_COHERENT").as_deref());
+        if on {
+            tracing::info!("BAREMETAL_BUILDER_COHERENT=1: the BVH builder's programs read and write title memory coherently");
+        }
+        on
+    })
+}
+
+/// `o` for `container`: with [`builder_coherent`], a builder program (found as the pipeline
+/// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_coherent`.
+fn builder_options(container: &[u8], o: Options) -> Options {
+    #[cfg(target_os = "macos")]
+    return coherent_builder(builder_coherent(), container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = container;
+        o
+    }
+}
+
+/// [`builder_options`] with the switch `on`.
+#[cfg(target_os = "macos")]
+pub(crate) fn coherent_builder(on: bool, container: &[u8], o: Options) -> Options {
+    Options { builder_coherent: on && crate::pipeline::is_builder_container(container), ..o }
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
@@ -96,7 +129,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    return crate::shader_cache::native_present(container, &format!("{:?}", builder_options(container, options())));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -158,6 +191,7 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
+    let o = builder_options(container, o);
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
@@ -188,7 +222,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", builder_options(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -205,7 +239,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", builder_options(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);

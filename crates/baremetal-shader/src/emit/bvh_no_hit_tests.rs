@@ -50,6 +50,7 @@ fn both_bvh_instructions_emit_no_node_reads_in_no_hit_mode() {
                 &bytes,
                 Options {
                     bvh_no_hit: true,
+                    builder_coherent: false,
                     ..options
                 },
             )
