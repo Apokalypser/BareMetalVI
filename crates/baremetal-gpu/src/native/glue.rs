@@ -4608,7 +4608,19 @@ fn trace_draw_arguments(l: &MetalList, args: [i64; 5]) {
     let n = SEEN.fetch_add(1, Ordering::Relaxed);
     if n < 400 {
         let [count, instances, first, base, first_instance] = args;
-        tracing::info!(draw = n, shaders = ?names, count, instances, first, base, first_instance, "draw arguments");
+        // Local test: which call, and for an indexed one the index buffer and its first 36 indices.
+        let indexed = base != i64::MIN;
+        let base = if indexed { base } else { 0 };
+        let ib = l.list.index_buffer();
+        let mut idx: Vec<u32> = Vec::new();
+        if let Some((at, size, wide)) = ib.filter(|_| indexed) {
+            let w = if wide { 4 } else { 2 };
+            let mut b = vec![0u8; (36 * w).min(size as usize)];
+            if super::safe_read((at + first as u64 * w as u64) as *const u8, &mut b) {
+                idx = b.chunks(w).map(|c| if wide { u32::from_le_bytes(c.try_into().unwrap()) } else { u16::from_le_bytes(c.try_into().unwrap()).into() }).collect();
+            }
+        }
+        tracing::info!(draw = n, shaders = ?names, indexed, count, instances, first, base, first_instance, ib = ?ib, idx = ?idx, "draw arguments");
     }
 }
 
@@ -4747,7 +4759,7 @@ fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
-        with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
+        with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), i64::MIN, first_instance.into()]));
     }
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
