@@ -1031,6 +1031,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
+        if baremetal_platform::traced_in(address as usize, PAGE) {
+            let p = if page.is_null() { 0 } else { unsafe { *page } };
+            tracing::warn!(at = format!("{:#x}", address as usize), page = format!("{p:#x}"), "cover: XMemMapPhysicalPagesScatter over the traced bytes");
+        }
         // shortcut: keep Windows scatter views separate, batch if the destination is known to
         // be one placeholder. Even contiguous addresses can be separate placeholders today.
         #[cfg(target_os = "macos")]
