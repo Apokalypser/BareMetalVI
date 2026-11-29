@@ -124,6 +124,24 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
+    // Local test only: `BAREMETAL_PATCH_BYTES=<find hex>:<replace hex>` swaps those bytes in any
+    // container that holds them exactly once (an experiment on one title program's code).
+    let patched;
+    let container = match std::env::var("BAREMETAL_PATCH_BYTES").ok().and_then(|v| {
+        let (f, r) = v.split_once(':')?;
+        let hex = |h: &str| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>();
+        Some((hex(f)?, hex(r)?))
+    }) {
+        Some((f, r)) if f.len() == r.len() && container.windows(f.len()).filter(|w| *w == f.as_slice()).count() == 1 => {
+            let at = container.windows(f.len()).position(|w| w == f.as_slice()).unwrap();
+            let mut c = container.to_vec();
+            c[at..at + f.len()].copy_from_slice(&r);
+            tracing::warn!(at, "BAREMETAL_PATCH_BYTES: patched a container");
+            patched = c;
+            patched.as_slice()
+        }
+        _ => container,
+    };
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())

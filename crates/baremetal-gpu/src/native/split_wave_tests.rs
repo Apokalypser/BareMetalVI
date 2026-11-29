@@ -4087,3 +4087,23 @@ fn a_mask_a_loop_lanes_leave_apart_writes_made_exec_after_it_is_the_waves() {
     let want: Vec<u32> = (0..32).map(|l| u32::from(l & 7 != 7)).collect();
     assert_eq!(got, want);
 }
+
+#[test]
+fn an_unsaved_cmpx_then_its_complement_writes_the_miss_lanes_only() {
+    // Lanes below 16 "hit" (v23 = 5.0), the rest "miss" (-1.0). `v_cmpx_neq_f32 -1.0, v23` keeps
+    // the hit lanes without saving exec; a skip over the hit body when none is left; the hit body
+    // writes 2.0; then `s_andn2_b32 exec_lo, -1, exec_lo` turns to the miss lanes, which write 0,
+    // and `s_mov_b32 exec_lo, -1` brings every lane back for the store.
+    let w = [
+        0x7E02_0D00, 0x7E2E_02FF, 0x40A0_0000, 0xD404_0013, 0x0202_02FF, 0x4180_0000, 0xD501_0017,
+        0x004E_2EF3, 0x7C3A_2EF3, 0xBF88_0005, 0xBE98_037E, 0x7E1A_02F4, 0x8A7E_7E18, 0x7E1A_02F2,
+        0xBEFE_0318, 0x8A7E_7EC1, 0x7E1A_0280, 0xBEFE_03C1, 0x3404_0082, 0xDC70_8000, 0x0002_0D02,
+        S_ENDPGM,
+    ];
+    let got = run32(&w, 0);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got[..16], [2.0f32.to_bits(); 16]);
+    assert_eq!(got[16..], [0; 16]);
+}
