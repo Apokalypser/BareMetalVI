@@ -666,8 +666,38 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+
+/// Local test (`BAREMETAL_TRACE_COVER=<hex address>`): who could write the 72 bytes there. Logs
+/// buffers, textures and UAVs made over them, copies into them, root views near them, and each
+/// change of the bytes seen at a submission or present.
+pub(crate) fn cover() -> Option<u64> {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("BAREMETAL_TRACE_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+}
+
+pub(crate) fn cover_range(what: &str, start: u64, len: u64) {
+    let Some(at) = cover() else { return };
+    if start < at + 72 && start.saturating_add(len) > at {
+        tracing::warn!(what, start = format!("{start:#x}"), len, frame = PRESENTS.load(Ordering::Relaxed), "cover: range over the traced bytes");
+    }
+}
+
+fn cover_check(when: &str) {
+    let Some(at) = cover() else { return };
+    static LAST: Mutex<Option<[u8; 72]>> = Mutex::new(None);
+    let mut now = [0u8; 72];
+    if !super::safe_read(at as *const u8, &mut now) { return; }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|l| l != now) {
+        let words: Vec<u16> = now.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        tracing::warn!(when, frame = PRESENTS.load(Ordering::Relaxed), ?words, "cover: bytes changed");
+        *last = Some(now);
+    }
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
+    cover_check("submit");
     frame_time::count(Metric::Submits, 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
@@ -1625,6 +1655,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    cover_check("present");
     flow_present();
     if tracing_record_writers() {
         trace_record_writers();
@@ -1689,6 +1720,7 @@ pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
 /// A buffer resource object `res` of `len` bytes at title address `addr`.
 /// `own`: its memory is the host's (committed, or in a heap), not title memory a pool holds.
 pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
+    cover_range(if own { "own buffer" } else { "buffer" }, addr, len);
     with_title_kind(Metric::HoldResource, |t| match own {
         true => t.host.register_own_buffer(res as usize, addr, len),
         false => t.host.register_buffer(res as usize, addr, len),
@@ -1723,6 +1755,7 @@ pub(crate) fn resource_released(res: This) {
 /// next submitted.
 pub(crate) fn texture_created(res: This) {
     if let Some(info) = crate::resource::texture_info(res) {
+        cover_range("texture", info.memory as u64, info.size as u64);
         with_title_kind(Metric::HoldResource, |t| t.texture_created(res as usize, info));
     }
 }
@@ -5077,6 +5110,10 @@ pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, 
 }
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
+    // A root view has no size: one starting up to 1 MiB before the bytes may reach them.
+    if let Some(at) = cover() && address <= at + 72 && at - address.min(at) < 0x10_0000 {
+        tracing::warn!(compute, slot, address = format!("{address:#x}"), frame = PRESENTS.load(Ordering::Relaxed), "cover: root view near the traced bytes");
+    }
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::set_root_view(l, compute, slot as usize, address));
         return;
@@ -5154,6 +5191,7 @@ pub(crate) fn copy_buffer(this: This, dst: (This, u64), src: (This, u64), len: u
 
 /// `CopyMemoryToMemoryX` and buffer copies: title addresses.
 pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
+    cover_range("copy", dst, len);
     if flow_capturing() {
         let seq = flow_seq(false, None);
         tracing::info!(seq, dst = format!("{dst:#x}"), src = format!("{src:#x}"), len, "flow: copy");

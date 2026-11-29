@@ -789,6 +789,10 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(target_os = "macos")]
+    if let Some((at, len)) = crate::resource::buffer_bytes(resource) {
+        crate::native::glue::cover_range("uav", at as u64, len);
+    }
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
