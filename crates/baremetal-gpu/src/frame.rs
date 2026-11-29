@@ -134,6 +134,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    #[cfg(target_os = "macos")]
+    if origin {
+        crate::native::glue::frame_lag_gate();
+    }
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]

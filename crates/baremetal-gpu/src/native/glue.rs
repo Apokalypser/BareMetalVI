@@ -343,6 +343,89 @@ fn note_lock(at: (&'static str, u32), wait: std::time::Duration, hold: std::time
     *stats = None;
 }
 
+/// `BAREMETAL_FRAME_LAG=1` (off by default; #14): at each `PresentX`, the host GPU's work mark is
+/// kept, and every 64 presents the log says how many of the last presents' work the GPU has not
+/// finished (now and at most). Frame pacing here is a clock (`crate::frame`), not the GPU, so the
+/// title can run ahead of it. `BAREMETAL_FRAME_LAG=<n>` (n >= 1) also holds each new frame's start
+/// until the GPU has finished the work submitted before the present `n` presents back (at most 5 s),
+/// as a console's flip would not come before the GPU had done the frame.
+// Guess: the console's flip event, which the title waits for before each present, comes only once
+// the GPU has finished the frame; an experiment to see whether the title paces its memory by it.
+fn frame_lag_setting() -> Option<u64> {
+    static SETTING: OnceLock<Option<u64>> = OnceLock::new();
+    *SETTING.get_or_init(|| {
+        let v = std::env::var("BAREMETAL_FRAME_LAG").ok()?;
+        let n: u64 = v.trim().parse().ok()?;
+        (n > 0).then_some(n)
+    })
+}
+
+static FRAME_MARKS: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// [`frame_lag_setting`]: a present's work mark, and the lag report.
+pub(crate) fn frame_lag_present(frame: u64) {
+    if frame_lag_setting().is_none() {
+        return;
+    }
+    let Some((mark, behind)) = with_title(|t| {
+        use baremetal_backend::backend::ComputeBackend as _;
+        let mark = t.host.backend.work_mark();
+        let marks = FRAME_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+        let behind = marks.iter().filter(|&&(_, m)| !t.host.backend.work_done(m)).count() as u64;
+        (mark, behind)
+    }) else {
+        return;
+    };
+    static MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let most = MOST.fetch_max(behind, Ordering::Relaxed).max(behind);
+    if let Some(mark) = mark {
+        let mut marks = FRAME_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+        marks.push_back((frame, mark));
+        while marks.len() > 64 {
+            marks.pop_front();
+        }
+    }
+    if frame % 64 == 0 {
+        tracing::info!(frame, behind, most, gate = frame_lag_setting().unwrap_or(0), "frame lag: presents whose GPU work has not finished");
+    }
+}
+
+/// [`frame_lag_setting`] `n`: holds the start of a frame until the GPU has finished the work
+/// before the present `n` back.
+pub(crate) fn frame_lag_gate() {
+    let Some(n) = frame_lag_setting() else { return };
+    if n <= 1 && std::env::var("BAREMETAL_FRAME_LAG").as_deref() == Ok("1") {
+        // `1` only reports.
+        return;
+    }
+    let mark = {
+        let marks = FRAME_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+        let len = marks.len() as u64;
+        if len < n {
+            return;
+        }
+        marks[(len - n) as usize].1
+    };
+    let started = std::time::Instant::now();
+    loop {
+        use baremetal_backend::backend::ComputeBackend as _;
+        if with_title(|t| t.host.backend.work_done(mark)).unwrap_or(true) {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = started.elapsed().as_millis() as u64;
+    let total = HELD.fetch_add(ms, Ordering::Relaxed) + ms;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+        tracing::info!(held_ms_total = total, last_ms = ms, "frame lag gate: frame starts held for the GPU");
+    }
+}
+
 /// Runs `f` on the native host, made on first use; `None` if there is no Metal device (the call
 /// is then ignored, as when there is no host GPU on Windows).
 #[track_caller]
