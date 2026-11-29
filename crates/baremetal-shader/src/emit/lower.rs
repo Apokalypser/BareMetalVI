@@ -125,6 +125,8 @@ pub(crate) struct Lowered {
     pub barriers: usize,
     #[cfg(test)]
     pub uav_fences: usize,
+    #[cfg(test)]
+    pub synced_uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -2617,9 +2619,11 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             wave_size: self.s.wave_size,
             #[cfg(test)]
-            barriers: self.s.m.written_calls("dx.op.barrier"),
+            barriers: self.s.m.group_sync_count(),
             #[cfg(test)]
             uav_fences: self.s.m.uav_fence_count(),
+            #[cfg(test)]
+            synced_uav_fences: self.s.m.synced_uav_fence_count(),
             #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
@@ -7456,12 +7460,16 @@ impl<'a> Lower<'a> {
 
     /// Synchronize the group and fence LDS. Console waits before an s_barrier
     /// also make UAV writes visible, so those barriers can request a UAV fence.
+    /// The UAV fence goes in calls of its own, before and after the rendezvous:
+    /// Apple's converter lowers a combined `1 | 2 | 8` to an execution-only
+    /// rendezvous after a device fence, so LDS reads after it were unordered (#323).
     fn group_barrier(&mut self, fence_uavs: bool) {
-        let mode = if fence_uavs { 1 | 2 | 8 } else { 1 | 8 };
-        let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
-        self.s
-            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let modes: &[u32] = if fence_uavs { &[2, 1 | 8, 2] } else { &[1 | 8] };
+        for &mode in modes {
+            let mode = self.s.m.i32(mode);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
     }
 
     // ---- instructions ----
@@ -22328,7 +22336,8 @@ mod tests {
             ).unwrap();
             assert_eq!(lowered.split_barriers, 1);
             assert_eq!(lowered.barriers, 2);
-            assert_eq!(lowered.uav_fences, 2);
+            assert_eq!(lowered.uav_fences, 4, "a fence before and after each barrier");
+            assert_eq!(lowered.synced_uav_fences, 0, "the rendezvous itself keeps the LDS fence");
         }
     }
 
@@ -22347,7 +22356,8 @@ mod tests {
             assert!(ordinary.synchronized && retry.synchronized);
             assert_eq!(ordinary.barriers, retry.barriers);
             assert!(ordinary.uav_fences > 1);
-            assert_eq!(retry.uav_fences, 1, "the explicit title barrier still fences UAVs");
+            assert_eq!(retry.uav_fences, 2, "the explicit title barrier still fences UAVs, before and after");
+            assert_eq!(ordinary.synced_uav_fences + retry.synced_uav_fences, 0);
         }).unwrap();
     }
 
