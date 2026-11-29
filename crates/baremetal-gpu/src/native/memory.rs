@@ -192,6 +192,17 @@ impl PoolTable {
         Some(use_mapping(pool, (pool.base + m.offset + (addr - at)) as *const u8, mapped_at))
     }
 
+    /// Local test (`BAREMETAL_TRACE_COVER`): every title address whose mapping shows pool `pool`
+    /// at byte `offset`.
+    pub fn shown_at(&self, pool: usize, offset: usize) -> Vec<usize> {
+        let g = self.lock();
+        g.maps
+            .iter()
+            .filter(|(_, m)| m.pool == pool && m.offset <= offset && offset < m.offset + m.len)
+            .map(|(&at, m)| at + (offset - m.offset))
+            .collect()
+    }
+
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.

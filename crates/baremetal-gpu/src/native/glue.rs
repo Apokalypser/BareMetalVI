@@ -709,15 +709,43 @@ pub(crate) fn cover_range(what: &'static str, start: u64, len: u64) {
     }
 }
 
+/// What the traced bytes were at the last check: through the title address, through the pool's
+/// own mapping of where they were first found, where the pool table resolves them now (pool id,
+/// pool-mapping address) and every title address showing that pool byte.
+#[derive(PartialEq)]
+struct CoverSeen {
+    title: Option<[u8; 72]>,
+    pool: Option<[u8; 72]>,
+    resolved: Option<(usize, usize)>,
+    shown: Vec<usize>,
+}
+
 fn cover_check(when: &str) {
     let Some(at) = cover() else { return };
-    static LAST: Mutex<Option<[u8; 72]>> = Mutex::new(None);
-    let mut now = [0u8; 72];
-    if !super::safe_read(at as *const u8, &mut now) { return; }
+    static FIRST: Mutex<Option<(usize, usize, usize)>> = Mutex::new(None);
+    static LAST: Mutex<Option<CoverSeen>> = Mutex::new(None);
+    let read = |p: usize| { let mut b = [0u8; 72]; super::safe_read(p as *const u8, &mut b).then_some(b) };
+    let Some(memory) = with_title_untraced(Metric::HoldResource, |t| t.host.memory()) else { return };
+    let resolved = memory.resolve(at, 72).map(|(pool, ptr)| (pool.id, ptr as usize, ptr as usize - pool.base));
+    let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_none() { *first = resolved; }
+    let Some((pool, ptr, offset)) = *first else { return };
+    let now = CoverSeen {
+        title: read(at as usize),
+        pool: read(ptr),
+        resolved: resolved.map(|(id, p, _)| (id, p)),
+        shown: memory.shown_at(pool, offset),
+    };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_none_or(|l| l != now) {
-        let words: Vec<u16> = now.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        tracing::warn!(when, frame = PRESENTS.load(Ordering::Relaxed), ?words, "cover: bytes changed");
+    if last.as_ref() != Some(&now) {
+        let words = |b: &Option<[u8; 72]>| b.map(|b| b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+        tracing::warn!(
+            when, frame = PRESENTS.load(Ordering::Relaxed), pool, pool_at = format!("{ptr:#x}"),
+            title = ?words(&now.title), pool_bytes = ?words(&now.pool),
+            resolved = ?now.resolved.map(|(id, p)| (id, format!("{p:#x}"))),
+            shown = ?now.shown.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
+            "cover: bytes changed"
+        );
         *last = Some(now);
     }
 }
@@ -5140,19 +5168,6 @@ pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, 
 }
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
-    // A root view has no size: one starting up to 1 MiB before the bytes may reach them.
-    // Once per address, slot and pipeline bound when it is set (usually the one that uses it).
-    static SEEN: Mutex<Vec<(bool, u32, u64, usize)>> = Mutex::new(Vec::new());
-    if let Some(at) = cover() && address <= at + 72 && at - address.min(at) < 0x10_0000 {
-        let pipeline = with_plain_list(this, |l| l.pipeline).unwrap_or(0);
-        let key = (compute, slot, address, pipeline);
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&key) {
-            seen.push(key);
-            let shaders = stage_hashes(pipeline);
-            tracing::warn!(compute, slot, address = format!("{address:#x}"), ?shaders, frame = PRESENTS.load(Ordering::Relaxed), "cover: root view near the traced bytes");
-        }
-    }
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::set_root_view(l, compute, slot as usize, address));
         return;
