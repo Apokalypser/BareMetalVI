@@ -126,21 +126,25 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
     // Local test only: `BAREMETAL_PATCH_BYTES=<find hex>:<replace hex>` swaps those bytes in any
     // container that holds them exactly once (an experiment on one title program's code).
+    // Several pairs may be given, separated by commas.
     let patched;
-    let container = match std::env::var("BAREMETAL_PATCH_BYTES").ok().and_then(|v| {
-        let (f, r) = v.split_once(':')?;
-        let hex = |h: &str| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>();
-        Some((hex(f)?, hex(r)?))
-    }) {
-        Some((f, r)) if f.len() == r.len() && container.windows(f.len()).filter(|w| *w == f.as_slice()).count() == 1 => {
-            let at = container.windows(f.len()).position(|w| w == f.as_slice()).unwrap();
+    let container = match std::env::var("BAREMETAL_PATCH_BYTES").ok() {
+        Some(v) => {
+            let hex = |h: &str| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>();
             let mut c = container.to_vec();
-            c[at..at + f.len()].copy_from_slice(&r);
-            tracing::warn!(at, "BAREMETAL_PATCH_BYTES: patched a container");
+            let mut any = false;
+            for (f, r) in v.split(',').filter_map(|p| p.split_once(':')).filter_map(|(f, r)| Some((hex(f)?, hex(r)?))) {
+                if f.len() == r.len() && c.windows(f.len()).filter(|w| *w == f.as_slice()).count() == 1 {
+                    let at = c.windows(f.len()).position(|w| w == f.as_slice()).unwrap();
+                    c[at..at + f.len()].copy_from_slice(&r);
+                    tracing::warn!(at, "BAREMETAL_PATCH_BYTES: patched a container");
+                    any = true;
+                }
+            }
             patched = c;
-            patched.as_slice()
+            if any { patched.as_slice() } else { container }
         }
-        _ => container,
+        None => container,
     };
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
