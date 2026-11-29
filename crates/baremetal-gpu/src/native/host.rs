@@ -3822,6 +3822,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        // `BAREMETAL_TRACE_PASSES_PEEK=<table>.<entry>:<slot>.<dword>` (#14): 256 bytes of title
+        // memory at that buffer view's address plus that root constant (a per-draw offset into a
+        // shared buffer), as `peek=<address>:<words>`.
+        static PEEK: std::sync::OnceLock<Option<(String, String, usize)>> = std::sync::OnceLock::new();
+        if let Some((entry, slot, dword)) = PEEK.get_or_init(|| {
+            let v = std::env::var("BAREMETAL_TRACE_PASSES_PEEK").ok()?;
+            let (e, c) = v.split_once(':')?;
+            let (s, d) = c.split_once('.')?;
+            Some((format!("{e}=placed:buf:0x"), format!("{s}=const:"), d.parse().ok()?))
+        }) {
+            let base = reads.iter().find_map(|r| {
+                let rest = r.strip_prefix(entry.as_str())?;
+                let (a, _) = rest.split_once('+')?;
+                u64::from_str_radix(a, 16).ok()
+            });
+            let offset = reads.iter().find_map(|r| {
+                let words = r.strip_prefix(slot.as_str())?;
+                u64::from_str_radix(words.split(',').nth(*dword)?, 16).ok()
+            });
+            if let (Some(base), Some(offset)) = (base, offset) {
+                let at = base + offset;
+                let mut w = [0u8; 256];
+                let ok = super::safe_read(at as *const u8, &mut w);
+                let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                reads.push(format!("peek={at:#x}:{}", if ok { words.join(",") } else { "unreadable".into() }));
+            }
+        }
         (reads, writes, none, keys)
     }
 
