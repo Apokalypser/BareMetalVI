@@ -708,6 +708,7 @@ mod watch_tests {
         assert!(watch::take_written(&[range]).is_empty());
         // SAFETY: inside the allocation; a fault reopens the page.
         unsafe { ((p + page + 8) as *mut u64).write_volatile(5) };
+        // SAFETY: as above.
         unsafe { ((p + page + 16) as *mut u64).write_volatile(6) };
         assert_eq!(protection(p + page), Protect::READ_WRITE);
         assert_eq!(watch::take_written(&[range]), [p + page]);
@@ -715,6 +716,7 @@ mod watch_tests {
         assert!(watch::take_written(&[range]).is_empty(), "taken once");
         // SAFETY: as above.
         unsafe { ((p + 2 * page) as *mut u64).write_volatile(7) };
+        // SAFETY: as above.
         unsafe { ((p + page) as *mut u64).write_volatile(8) };
         assert_eq!(watch::take_written(&[range]), [p + page, p + 2 * page]);
         // SAFETY: as above.
