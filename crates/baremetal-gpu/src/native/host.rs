@@ -1420,6 +1420,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.memory.signature(base, end - base)
     }
 
+    /// `BAREMETAL_TRACE_STALE_HEAP=1` (off by default): at most every 2 s, at the end of a
+    /// submission (after it mirrored its tables), compares the record the title holds now in every resource-heap entry the host
+    /// has mirrored with the record it mirrored, over the whole heap (#14). A bound table's entries
+    /// are checked again at each submission that binds them; an entry a shader loads from the
+    /// heap by index is not, so its mirror stays what it was until a device call or a table
+    /// brings it back, and the GPU reads the old view. Logs the entries mirrored, those whose
+    /// record differs now (by the kind of the record the title holds), and those waiting for a
+    /// mirror (`pending`).
+    fn audit_stale_mirrors(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| env_set!("BAREMETAL_TRACE_STALE_HEAP")) {
+            return;
+        }
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let started = std::time::Instant::now();
+        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        for h in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
+            let step = Self::step(h.kind);
+            let loads = self.records_readable(h);
+            let mut mirrored = 0u64;
+            let mut stale: HashMap<&'static str, u64> = HashMap::new();
+            let mut first: Vec<String> = Vec::new();
+            for (index, stamp) in h.mirrored.borrow().iter() {
+                mirrored += 1;
+                let handle = h.start + index as u64 * step;
+                let now = if loads {
+                    // SAFETY: `records_readable` covers the heap's whole range.
+                    unsafe { record_loaded(handle) }
+                } else {
+                    record_read(handle).0
+                };
+                if now == stamp.record {
+                    continue;
+                }
+                let kind = match crate::descriptor::view_record(now) {
+                    None => "none",
+                    Some(crate::descriptor::View::Constant(..)) => "cbv",
+                    Some(crate::descriptor::View::Shader(..)) => "srv",
+                    Some(crate::descriptor::View::Unordered(..)) => "uav",
+                    Some(crate::descriptor::View::Placed(..)) => "placed",
+                    Some(_) => "other",
+                };
+                *stale.entry(kind).or_default() += 1;
+                if first.len() < 8 {
+                    first.push(format!("{index}:{kind}"));
+                }
+            }
+            let pending = h.pending_mirror.borrow().len();
+            let total: u64 = stale.values().sum();
+            let mut by: Vec<(&str, u64)> = stale.into_iter().collect();
+            by.sort_unstable();
+            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, pending, ?first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
+        }
+    }
+
     /// Mirrors again, once per pool-table change and before the work that reads them, the heap
     /// buffer views over title memory whose pages changed since they were written: a view one
     /// pool run holds or a wrap whose mappings the title changed or removed, and a null view whose
@@ -4962,6 +5024,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
             }
         }
+        // After this submission mirrored its tables: what is still stale is not brought back by it.
+        self.audit_stale_mirrors();
         submitted.map_err(|e| e.to_string())
     }
 }
