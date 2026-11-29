@@ -1428,10 +1428,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// no call reports, so such an entry keeps its old view on the GPU. Records that decode to no
     /// view (cleared slots) are left as they are. Logs every 64th submission what it mirrored.
     fn catch_up_heap(&self) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| env_set!("BAREMETAL_HEAP_CATCHUP")) {
+        // `BAREMETAL_HEAP_CATCHUP=1` or `all`: every kind; or a list of kinds (`srv`, `uav`, `cbv`,
+        // `placed`) to see which carries a fault. `BAREMETAL_HEAP_CATCHUP_FRAME=1`: once a frame,
+        // at its first submission, instead of before every submission.
+        static KINDS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+        let Some(kinds) = KINDS.get_or_init(|| {
+            let v = std::env::var("BAREMETAL_HEAP_CATCHUP").ok()?;
+            let v = v.trim();
+            if v.is_empty() || v == "0" {
+                return None;
+            }
+            Some(if v == "1" || v == "all" { Vec::new() } else { v.split(',').map(|k| k.trim().to_string()).collect() })
+        }) else {
             return;
+        };
+        static PER_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PER_FRAME.get_or_init(|| env_set!("BAREMETAL_HEAP_CATCHUP_FRAME")) {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let frame = crate::frame::current();
+            if LAST.swap(frame, std::sync::atomic::Ordering::Relaxed) == frame {
+                return;
+            }
         }
+        let wanted = |record: [u8; 12]| -> bool {
+            let kind = match crate::descriptor::view_record(record) {
+                None => return false,
+                Some(crate::descriptor::View::Constant(..)) => "cbv",
+                Some(crate::descriptor::View::Shader(..)) => "srv",
+                Some(crate::descriptor::View::Unordered(..)) => "uav",
+                Some(crate::descriptor::View::Placed(..)) => "placed",
+                Some(_) => "other",
+            };
+            kinds.is_empty() || kinds.iter().any(|k| k == kind)
+        };
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let started = std::time::Instant::now();
         let (mut stale, mut mirrored, mut failed) = (0u64, 0u64, 0u64);
@@ -1451,7 +1480,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         record_read(handle).0
                     };
-                    (now != stamp.record && crate::descriptor::view_record(now).is_some()).then_some(index)
+                    (now != stamp.record && wanted(now)).then_some(index)
                 })
                 .collect();
             for index in changed {
