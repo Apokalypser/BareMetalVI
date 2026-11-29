@@ -693,6 +693,39 @@ mod watch_tests {
         unsafe { mem::release(p as *mut u8, 2 * page) }.unwrap();
     }
 
+    /// The heap catch-up's take (`BAREMETAL_HEAP_CATCHUP=pages`, #14): the pages a store opened,
+    /// once, closed again so that the next store is in the next take.
+    #[test]
+    fn a_take_reports_the_written_pages_and_closes_them() {
+        let _one = one();
+        super::install();
+        let page = mem::page_size();
+        // SAFETY: fresh memory of this test's.
+        let p = unsafe { mem::alloc(None, 3 * page, Protect::READ_WRITE) }.unwrap() as usize;
+        let range = (p, p + 3 * page);
+        watch::watch(&[range]);
+        let _ = watch::take_written(&[range]);
+        assert!(watch::take_written(&[range]).is_empty());
+        // SAFETY: inside the allocation; a fault reopens the page.
+        unsafe { ((p + page + 8) as *mut u64).write_volatile(5) };
+        unsafe { ((p + page + 16) as *mut u64).write_volatile(6) };
+        assert_eq!(protection(p + page), Protect::READ_WRITE);
+        assert_eq!(watch::take_written(&[range]), [p + page]);
+        assert_eq!(protection(p + page), Protect::READ, "closed by the take");
+        assert!(watch::take_written(&[range]).is_empty(), "taken once");
+        // SAFETY: as above.
+        unsafe { ((p + 2 * page) as *mut u64).write_volatile(7) };
+        unsafe { ((p + page) as *mut u64).write_volatile(8) };
+        assert_eq!(watch::take_written(&[range]), [p + page, p + 2 * page]);
+        // SAFETY: as above.
+        assert_eq!(unsafe { ((p + page) as *const u64).read_volatile() }, 8);
+        watch::watch(&[]);
+        assert!(watch::take_written(&[range]).is_empty(), "nothing held, nothing closed");
+        assert_eq!(protection(p + page), Protect::READ_WRITE);
+        // SAFETY: the allocation above.
+        unsafe { mem::release(p as *mut u8, 3 * page) }.unwrap();
+    }
+
     /// Stores into pages two alternating range sets share, while another thread swaps the sets
     /// as fast as it can: every fault must be the watch's. One that is not goes down the
     /// exception chain, which ends this test process (an update used to empty the published

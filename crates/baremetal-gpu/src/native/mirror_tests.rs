@@ -2587,3 +2587,45 @@ fn releasing_a_queued_twin_remirror_preserves_gone_entries_for_recreated_texture
     assert_eq!(heap.heap.borrow()[&5], (new_twin_id, u32::MAX));
     crate::descriptor::forget(key);
 }
+
+/// A record the title rewrites with a plain store (no device call, no bound table) keeps its old
+/// view on the GPU until the heap catch-up compares it (#14); a record cleared to no view keeps
+/// what it showed, and an entry nothing changed is not written again.
+#[test]
+fn the_heap_catch_up_mirrors_records_rewritten_with_plain_stores() {
+    use super::super::list::Records;
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.record_loads, h.fast_buffers) = (true, true, true);
+    h.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
+    let slots = vec![0u32; 8 * 4];
+    let start = slots.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    heap.records.set(Records::Owned);
+    let write = |index: u64, n: u64| crate::descriptor::record(start + index * 32, crate::descriptor::View::Constant(0x7000_0000 + n * 256, 256));
+    write(2, 1);
+    assert!(h.mirror(start + 64).unwrap());
+    assert_eq!(heap.heap.borrow()[&2], (0x3000_0100, 256));
+    let writes = h.backend.writes.get();
+    write(2, 2);
+    assert_eq!(heap.heap.borrow()[&2], (0x3000_0100, 256), "stale until compared");
+    assert_eq!(h.catch_up(&heap, &[0, 1, 2, 3]), (4, 1, vec![]));
+    assert_eq!(heap.heap.borrow()[&2], (0x3000_0200, 256));
+    assert_eq!(h.catch_up(&heap, &[0, 1, 2, 3]), (4, 0, vec![]), "nothing changed since");
+    assert_eq!(h.backend.writes.get(), writes + 1);
+    // SAFETY: entry 2's record, in `slots`.
+    unsafe { ((start + 64) as *mut [u8; 12]).write_volatile([0; 12]) };
+    assert_eq!(h.catch_up(&heap, &[2]), (1, 0, vec![]));
+    assert_eq!(heap.heap.borrow()[&2], (0x3000_0200, 256));
+    drop(slots);
+}
+
+#[test]
+fn the_entries_of_written_pages_are_those_that_begin_in_them() {
+    use super::heap_catchup::entries_in;
+    // A heap of 32-byte entries from 0x1_0040 to 0x1_3000, pages of 0x1000 bytes.
+    let range = (0x1_0040, 0x1_3000);
+    assert_eq!(entries_in(&[0x1_0000], 0x1000, range, 32), (0..126).collect::<Vec<_>>());
+    assert_eq!(entries_in(&[0x1_2000], 0x1000, range, 32), (254..382).collect::<Vec<_>>());
+    assert_eq!(entries_in(&[0xf000, 0x1_1000, 0x1_3000], 0x1000, range, 32), (126..254).collect::<Vec<_>>());
+    assert!(entries_in(&[], 0x1000, range, 32).is_empty());
+}

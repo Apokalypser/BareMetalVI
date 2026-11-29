@@ -217,6 +217,8 @@ fn read_both(
     }
 }
 
+/// The one writer of the tables and of what is read-only: [`watch`] and [`take_written`].
+static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The two tables, the one in use, and whether any page may be read-only.
 static TABLES: [Table; 2] = [Table::new(), Table::new()];
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -224,6 +226,15 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static IMAGE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 static SITES_SEEN: Sites<SITES> = Sites::new();
+/// The pages a fault opened since [`take_written`] last looked, one bit a page number modulo the
+/// bitmap's size: a bit two pages share only makes a take report both.
+static WRITTEN: [AtomicU64; WRITTEN_WORDS] = [const { AtomicU64::new(0) }; WRITTEN_WORDS];
+const WRITTEN_WORDS: usize = 1024;
+
+fn written_bit(at: usize, page: usize) -> (usize, u64) {
+    let n = (at / page) % (WRITTEN_WORDS * 64);
+    (n / 64, 1 << (n % 64))
+}
 
 /// The title image, whose instructions count as store sites (from the loader, at the start).
 pub fn set_image(base: usize, len: usize) {
@@ -259,14 +270,57 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
         }
     };
     // SAFETY: a page of a range the caller of `watch` owns; it only becomes writable again.
-    unsafe { set(at, page, READ_WRITE) }
+    let opened = unsafe { set(at, page, READ_WRITE) };
+    // Marked only once open: a take that closes the page again comes after this opening.
+    let (word, bit) = written_bit(at, page);
+    WRITTEN[word].fetch_or(bit, Ordering::Release);
+    opened
+}
+
+/// The pages of `ranges` (watched ones) that a write opened since the last take, made read-only
+/// again: each page's first byte, in order. A store after this call faults again and is in the
+/// next take, so whatever the caller reads of these pages after it is at least as new as the
+/// writes taken. Pages sharing a bit with a written one (the bitmap holds 65,536 page numbers)
+/// come out too. Only pages the watch holds now are closed and reported: a read-only page
+/// outside it would fault for someone else.
+pub fn take_written(ranges: &[(usize, usize)]) -> Vec<usize> {
+    let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let page = crate::mem::page_size();
+    let mut held = [(0, 0); RANGES];
+    let n = TABLES[CURRENT.load(Ordering::Relaxed)].read(&mut held).unwrap_or(0);
+    let held = |at: usize| held[..n].iter().any(|&(s, e)| at + page > s && at < e);
+    let taken: Vec<u64> = WRITTEN.iter().map(|w| w.swap(0, Ordering::Acquire)).collect();
+    let mut pages = Vec::new();
+    for &(s, e) in ranges {
+        let mut at = s & !(page - 1);
+        while at < e {
+            let (word, bit) = written_bit(at, page);
+            if taken[word] & bit != 0 && held(at) {
+                pages.push(at);
+            }
+            at += page;
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    // Closed again in runs, one call a run of neighbouring pages.
+    let mut i = 0;
+    while i < pages.len() {
+        let mut j = i + 1;
+        while j < pages.len() && pages[j] == pages[j - 1] + page {
+            j += 1;
+        }
+        // SAFETY: pages of watched ranges, read-only while watched; a write reopens them.
+        unsafe { set(pages[i], (j - i) * page, READ) };
+        i = j;
+    }
+    pages
 }
 
 /// Watches `ranges` (each `[start, end)`, read-write memory of the caller's) until the next call:
 /// publishes them, then makes their pages read-only. Pages no range covers any more are made
 /// writable again; an empty list ends the watch.
 pub fn watch(ranges: &[(usize, usize)]) {
-    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let page = crate::mem::page_size();
     PAGE.store(page, Ordering::Relaxed);

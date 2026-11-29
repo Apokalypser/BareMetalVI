@@ -110,6 +110,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod mirror_cache;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[path = "heap_catchup.rs"]
+mod heap_catchup;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -172,6 +174,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<HashMap<usize, (usize, usize)>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
+    /// `BAREMETAL_HEAP_CATCHUP` (#14): what the watch holds and the entries to check again.
+    catchup: RefCell<heap_catchup::CatchUp>,
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
@@ -588,6 +592,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
+            catchup: RefCell::default(),
             contract: RefCell::default(),
             spans: RefCell::default(),
             retired_spans: RefCell::default(),
@@ -4475,6 +4480,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(follow);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
+        // `BAREMETAL_HEAP_CATCHUP`: heap entries the title rewrote with plain stores (#14).
+        self.catch_up_heaps();
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console
