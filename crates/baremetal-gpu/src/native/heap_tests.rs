@@ -3550,3 +3550,68 @@ fn the_irradiance_cache_trace_copies_a_view_after_the_dispatch_that_writes_it() 
     assert!(!view_words(&raw, 0, &unreached).1, "row 0 keeps the fill");
     drop(records);
 }
+
+/// A compute program storing three channels (`dmask:0x7`) to texel (0, 0) of an RGBA16F image:
+/// (1, 2, 4), from v[6:8]. The title's sun map programs store so (an RGBA16F target of
+/// `image_store v[6:8] dmask:0x7`).
+const CS_STORE_RGB: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF40C_0405, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[10:11], 0x20
+    0x7E00_0280, // v_mov_b32 v0, 0
+    0x7E02_0280, // v_mov_b32 v1, 0
+    0x7E0C_02F2, // v_mov_b32 v6, 1.0
+    0x7E0E_02F4, // v_mov_b32 v7, 2.0
+    0x7E10_02F6, // v_mov_b32 v8, 4.0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF020_1708, 0x0004_0600, // image_store v[6:8], v[0:1], s[16:23] dmask:0x7 dim:2D unorm
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_three_channel_store_to_a_half_float_image_writes_its_three_channels() {
+    // As in `a_size_query_of_a_writable_image_reads_its_size`: a raw buffer UAV first, the image
+    // 8 dwords on.
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut image = [0u8; 32];
+    image[0] = 0x41;
+    image[8] = 8;
+    image[4..6].copy_from_slice(&[3, 3]);
+    image[16] = 1;
+    image[20..23].copy_from_slice(&[8, 4, 1]);
+    let c = crate::pipeline::test_compute_container(CS_STORE_RGB, &[uav, image], 7);
+    let cs = shaders::translate(&c).unwrap();
+    let Some(mut t) = title() else { return };
+    let records = vec![0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut desc = TextureDesc::d2(Format::Rgba16Float, 1, 1);
+    desc.unordered_access = true;
+    let tex = t.host.texture(&desc).unwrap();
+    t.host.backend.upload_texture(&tex, 0, 0, &[0; 8], 8, 0);
+    let key = 0x4EA9_0200;
+    t.host.register_texture(key, &tex);
+    // DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_UAV_DIMENSION_TEXTURE2D, mip 0.
+    let mut uav_desc = [0u32; 10];
+    (uav_desc[0], uav_desc[1]) = (10, 4);
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav_desc, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "rgb store") else { panic!("{:?}", t.shaders) };
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut p = [0u8; 8];
+    t.host.backend.read_texture(&tex, 0, 0, &mut p, 8, 0);
+    let h = |i: usize| u16::from_le_bytes([p[2 * i], p[2 * i + 1]]);
+    // 1.0, 2.0 and 4.0 as halves.
+    assert_eq!([h(0), h(1), h(2)], [0x3C00, 0x4000, 0x4400], "{p:02x?}");
+    drop(records);
+}
