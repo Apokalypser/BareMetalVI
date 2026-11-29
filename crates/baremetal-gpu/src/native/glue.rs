@@ -3114,9 +3114,12 @@ fn builder_held() -> bool {
 /// keep what they held). Returns what to use for pipeline `key`: `made`, or `Refused` if put off.
 fn builder_made(key: usize, made: Pipe<Metal>, put_off: bool, how: &str) -> Pipe<Metal> {
     static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static TRACE: OnceLock<bool> = OnceLock::new();
     if !put_off && matches!(made, Pipe::Compute(_)) {
         let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
+        if *TRACE.get_or_init(|| std::env::var("BAREMETAL_TRACE_BVH").is_ok_and(|v| v == "1")) {
+            tracing::info!(made = n, pipeline = format_args!("{key:#x}"), hashes = ?stage_hashes(key), how, "BVH_TRACE: builder pipeline made");
+        } else if n.is_power_of_two() {
             tracing::info!(made = n, how, "BVH builder pipelines made at their first dispatch (never put off)");
         }
         return made;

@@ -3498,6 +3498,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Temporary diagnostic (`BAREMETAL_TRACE_BVH=1`): logs compute dispatches with root views in
+    /// `0xd00000000..0xe00000000`, deduplicated by `(pipeline, slot, addr >> 20)` (cap 500).
+    fn trace_bvh_roots(root: &[Option<Root<B>>], binding: Option<&Binding>, groups: &[usize; 3], threads: &[u32; 3]) {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*TRACE.get_or_init(|| std::env::var("BAREMETAL_TRACE_BVH").is_ok_and(|v| v == "1")) {
+            return;
+        }
+        let Some(b) = binding else { return };
+        thread_local! {
+            static SEEN: RefCell<std::collections::HashSet<(Rc<str>, usize, u64)>> = RefCell::default();
+        }
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::View(a)) = r else { continue };
+            if !(0xd00000000..0xe00000000).contains(a) {
+                continue;
+            }
+            if !SEEN.with_borrow_mut(|s| s.len() < 500 && s.insert((b.name.clone(), slot, *a >> 20))) {
+                continue;
+            }
+            tracing::info!(pipeline = &*b.name, slot, addr = format!("{a:#x}"), ?groups, ?threads, "BVH_TRACE: dispatch root view in 0xd...");
+        }
+    }
+
     /// The root parameters and binding [`Self::trace_draw`] logs, for any one draw.
     pub(super) fn trace_args(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         let read = |at: u64, n: usize| {
@@ -4144,6 +4167,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
+                Self::trace_bvh_roots(root, pso.binding.as_ref(), groups, threads);
                 self.remirror_tables(root, pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
