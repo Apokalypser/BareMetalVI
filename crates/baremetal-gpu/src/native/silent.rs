@@ -109,10 +109,42 @@ fn with(f: impl FnOnce(&mut Stats)) {
             tracing::warn!("{line}");
         }
         *since = Instant::now();
+        check_pending();
     }
 }
 
-/// Counts one substitution of `kind` for `program`'s root parameter `slot` at `address`.
+/// Ranges of entries that failed to mirror because no memory was there, kept to see whether the
+/// title maps them later (it may map pages after it submits work that reads them, before the GPU
+/// runs it) or never (a stale record the shader may not read): (address, length, frame, program).
+static PENDING: Mutex<Vec<(u64, u64, u64, String)>> = Mutex::new(Vec::new());
+
+/// How many failed ranges [`PENDING`] follows at once.
+const PENDING_MAX: usize = 1024;
+
+fn readable(at: u64, len: u64) -> bool {
+    let mut b = [0u8; 1];
+    super::safe_read(at as *const u8, &mut b) && super::safe_read((at + len.max(1) - 1) as *const u8, &mut b)
+}
+
+/// Logs each followed range that became memory since it failed, with the frames it took, and
+/// drops it; a range still unmapped after 600 frames is logged as never mapped and dropped.
+fn check_pending() {
+    let now = crate::frame::current();
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(at, len, frame, program)| {
+        let late = now.saturating_sub(*frame);
+        if readable(*at, *len) {
+            tracing::warn!(at = format!("{at:#x}"), len, program = program.as_str(), failed_at = frame, frames_later = late, "silent: a range a table entry failed on is mapped now");
+            false
+        } else if late > 600 {
+            tracing::warn!(at = format!("{at:#x}"), len, program = program.as_str(), failed_at = frame, "silent: a range a table entry failed on was not mapped within 600 frames");
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// The class of a table entry that failed to mirror at a submission, from the mirror's error:
 /// `entry-unmapped` (its memory is in no mapped pool, so the entry is the null view and reads
 /// zeros), `entry-texture` (a texture view the host could not make) or `entry-other`.
@@ -130,16 +162,21 @@ pub fn mirror_failure_class(error: &str) -> &'static str {
 /// submission once (the first 64), with the frame, so the reason a `table-view` key counts is
 /// in the log and not only at debug level.
 pub fn note_mirror_failure(program: &str, slot: u32, handle: u64, error: &str) {
+    if let Some((at, len)) = title_range(error)
+        && !readable(at, len)
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() < PENDING_MAX && !pending.iter().any(|p| p.0 == at && p.1 == len) {
+            pending.push((at, len, crate::frame::current(), program.to_string()));
+        }
+    }
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() < 256 && !seen.iter().any(|e| e == error) {
         seen.push(error.to_string());
         // Whether this process has memory at the range's first and last byte: the title mapped
         // it, though no pool the host knows holds it (or it is not memory at all).
-        let readable = title_range(error).map(|(at, len)| {
-            let mut b = [0u8; 1];
-            super::safe_read(at as *const u8, &mut b) && super::safe_read((at + len.max(1) - 1) as *const u8, &mut b)
-        });
+        let readable = title_range(error).map(|(at, len)| readable(at, len));
         tracing::warn!(program, slot, handle = format!("{handle:#x}"), error, ?readable, frame = crate::frame::current(), "silent: a table entry was not mirrored at submission");
     }
 }
@@ -152,6 +189,7 @@ fn title_range(error: &str) -> Option<(u64, u64)> {
     Some((u64::from_str_radix(at, 16).ok()?, u64::from_str_radix(&len, 16).ok()?))
 }
 
+/// Counts one substitution of `kind` for `program`'s root parameter `slot` at `address`.
 pub fn note(kind: &'static str, program: &str, slot: u32, address: u64, class: &'static str) {
     with(|s| s.add((kind, program.to_string(), slot, class), address));
 }
