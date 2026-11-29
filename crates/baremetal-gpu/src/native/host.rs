@@ -2898,9 +2898,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if trace { causes.failed += 1; }
                         complete = false;
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
-                        // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
+                        // A buffer view over memory no pool maps is the null view now (zeros);
+                        // other failures keep the entry's old view for this submission
+                        // (`BAREMETAL_TRACE_SILENT`, classed by the error).
                         if super::silent::on() {
-                            super::silent::note("table-view", program, slot as u32, handle, "entry");
+                            super::silent::note("table-view", program, slot as u32, handle, super::silent::mirror_failure_class(&e));
+                            super::silent::note_mirror_failure(program, slot as u32, handle, &e);
                         }
                     }
                 }

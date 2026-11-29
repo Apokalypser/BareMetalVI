@@ -113,6 +113,31 @@ fn with(f: impl FnOnce(&mut Stats)) {
 }
 
 /// Counts one substitution of `kind` for `program`'s root parameter `slot` at `address`.
+/// The class of a table entry that failed to mirror at a submission, from the mirror's error:
+/// `entry-unmapped` (its memory is in no mapped pool, so the entry is the null view and reads
+/// zeros), `entry-texture` (a texture view the host could not make) or `entry-other`.
+pub fn mirror_failure_class(error: &str) -> &'static str {
+    if error.contains("not in a mapped pool") || error.contains("not mapped") {
+        "entry-unmapped"
+    } else if error.contains("texture") {
+        "entry-texture"
+    } else {
+        "entry-other"
+    }
+}
+
+/// With the switch on, logs each distinct error of a table entry that failed to mirror at a
+/// submission once (the first 64), with the frame, so the reason a `table-view` key counts is
+/// in the log and not only at debug level.
+pub fn note_mirror_failure(program: &str, slot: u32, handle: u64, error: &str) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.iter().any(|e| e == error) {
+        seen.push(error.to_string());
+        tracing::warn!(program, slot, handle = format!("{handle:#x}"), error, frame = crate::frame::current(), "silent: a table entry was not mirrored at submission");
+    }
+}
+
 pub fn note(kind: &'static str, program: &str, slot: u32, address: u64, class: &'static str) {
     with(|s| s.add((kind, program.to_string(), slot, class), address));
 }
@@ -139,6 +164,13 @@ pub fn flush() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_failures_are_classed_by_their_error() {
+        assert_eq!(mirror_failure_class("title address 0x5e250000+0x100 is not in a mapped pool"), "entry-unmapped");
+        assert_eq!(mirror_failure_class("no texture view for format 98"), "entry-texture");
+        assert_eq!(mirror_failure_class("a resource heap of 9 entries has no room"), "entry-other");
+    }
 
     #[test]
     fn addresses_are_classed_and_counts_are_reported_most_frequent_first() {
