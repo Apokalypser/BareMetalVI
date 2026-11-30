@@ -413,13 +413,13 @@ fn trace_missing(kind: usize, slot: usize, args: [usize; 6]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static COUNTS: [[AtomicU32; MAX_SLOTS]; KINDS.len()] =
         [const { [const { AtomicU32::new(0) }; MAX_SLOTS] }; KINDS.len()];
-    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_MISSING").is_some()) {
+    if !*ON.get_or_init(|| baremetal_core::switches::TRACE_MISSING.is_set()) {
         return;
     }
-    if COUNTS[kind][slot].fetch_add(1, Ordering::Relaxed) >= std::env::var("BAREMETAL_TRACE_MISSING_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(12) {
+    if COUNTS[kind][slot].fetch_add(1, Ordering::Relaxed) >= baremetal_core::switches::TRACE_MISSING_CALLS.var().ok().and_then(|v| v.parse().ok()).unwrap_or(12) {
         return;
     }
-    let len = std::env::var("BAREMETAL_TRACE_MISSING").ok().and_then(|v| v.parse().ok()).unwrap_or(0x40);
+    let len = baremetal_core::switches::TRACE_MISSING.var().ok().and_then(|v| v.parse().ok()).unwrap_or(0x40);
     let mut text = String::new();
     for (i, a) in args.iter().enumerate().skip(1) {
         text += &format!(" a{i}={a:#x}");

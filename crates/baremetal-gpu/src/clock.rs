@@ -24,12 +24,12 @@ static CLOCK: LazyLock<Clock> = LazyLock::new(|| Clock {
     utc_at_start: SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default(),
-    rate: std::env::var("BAREMETAL_CLOCK_SLOW")
+    rate: baremetal_core::switches::CLOCK_SLOW.var()
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|rate| rate.is_finite() && *rate > 0.0)
         .unwrap_or(1.0),
-    after: std::env::var("BAREMETAL_CLOCK_SLOW_AFTER")
+    after: baremetal_core::switches::CLOCK_SLOW_AFTER.var()
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s > 0.0)

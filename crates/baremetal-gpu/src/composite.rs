@@ -19,7 +19,7 @@ use windows::core::{Result, s};
 /// Whether `BAREMETAL_PRESENT_COMPOSITE=1` asks for the pass.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_PRESENT_COMPOSITE"))
+    *ON.get_or_init(|| baremetal_core::switches::PRESENT_COMPOSITE.on())
 }
 
 const SOURCE: &str = r#"

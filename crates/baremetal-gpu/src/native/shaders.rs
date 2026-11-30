@@ -26,7 +26,7 @@ use baremetal_shader::emit::{HostShader, Options};
 pub(crate) fn builder_runs() -> bool {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RUNS.get_or_init(|| {
-        let runs = baremetal_core::env_on("BAREMETAL_BVH_BUILDER");
+        let runs = baremetal_core::switches::BVH_BUILDER.on();
         if !runs {
             tracing::info!("ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs it)");
         }
@@ -45,13 +45,13 @@ pub fn options() -> Options {
         wave32_host: true,
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
-        no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
-        no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
-        no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
+        no_if_convert: baremetal_core::switches::NO_IF_CONVERT.on(),
+        no_sync_loops: baremetal_core::switches::NO_SYNC_LOOPS.on(),
+        no_comm_waves: baremetal_core::switches::NO_COMM_WAVES.on(),
         // Lockstep in the paired form as the retry for compute groups of several console waves
         // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
         // the options, so of the shader cache key.
-        paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
+        paired_waves: paired_waves(baremetal_core::switches::PAIRED_WAVES.var().ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
         ..Options::default()
@@ -65,7 +65,7 @@ pub fn options() -> Options {
 fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
     static FORM: std::sync::OnceLock<baremetal_shader::emit::BarrierFence> = std::sync::OnceLock::new();
     *FORM.get_or_init(|| {
-        let value = std::env::var("BAREMETAL_BARRIER_FENCE").ok();
+        let value = baremetal_core::switches::BARRIER_FENCE.var().ok();
         baremetal_shader::emit::BarrierFence::from_switch(value.as_deref()).unwrap_or_else(|e| {
             tracing::warn!("BAREMETAL_BARRIER_FENCE: {e}; the translator's own barriers are kept");
             Default::default()
@@ -83,7 +83,7 @@ pub fn paired_waves(value: Option<&str>) -> bool {
 /// the shader cache key.
 fn atomic_locks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| locks_wanted(std::env::var("BAREMETAL_ATOMIC_LOCKS").ok().as_deref(), gpu_image_atomics_64()))
+    *ON.get_or_init(|| locks_wanted(baremetal_core::switches::ATOMIC_LOCKS.var().ok().as_deref(), gpu_image_atomics_64()))
 }
 
 /// [`atomic_locks`] for a switch value and whether the GPU has the atomics.
@@ -240,7 +240,7 @@ pub fn integer_targets(color: &[Format]) -> u8 {
 /// are). `BAREMETAL_GFX_PAGE_TABLE=0` refuses such a pipeline as before; for comparing pictures.
 pub fn gfx_page_table() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_GFX_PAGE_TABLE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| baremetal_core::switches::GFX_PAGE_TABLE.on())
 }
 
 /// Whether a described pipeline's rectangle list with stage-in vertex attributes is drawn (as
@@ -248,7 +248,7 @@ pub fn gfx_page_table() -> bool {
 /// pictures.
 pub fn rect_stage_in() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_RECT_STAGE_IN").as_deref() != Ok("0"))
+    *ON.get_or_init(|| baremetal_core::switches::RECT_STAGE_IN.on())
 }
 
 /// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
@@ -306,14 +306,14 @@ pub(crate) fn metal_mesh_bytes(dxil: &[u8]) -> Option<u32> {
 /// refused as before; for comparing pictures.
 pub fn mesh_fit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_MESH_FIT").as_deref() != Ok("0"))
+    *ON.get_or_init(|| baremetal_core::switches::MESH_FIT.on())
 }
 
 /// Default on for the native Metal host. The override only bypasses this
 /// size guard; it does not add the missing native mesh dispatch support.
 fn refuse_over_limit_mesh() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_MESH_OVER_LIMIT").as_deref() != Ok("1"))
+    *ON.get_or_init(|| baremetal_core::switches::MESH_OVER_LIMIT.var().as_deref() != Ok("1"))
 }
 
 /// Counts of what the shader path did, and why it refused what it did.
@@ -459,7 +459,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     Err(e) => {
                         failed += 1;
                         // Read at each failure: they are few (`failed=` of the warm-up line).
-                        if baremetal_core::env_on("BAREMETAL_TRACE_WARM_FAILS") {
+                        if baremetal_core::switches::TRACE_WARM_FAILS.on() {
                             tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
                         }
                         false
@@ -615,7 +615,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // blend source; the converter must be told, or Metal refuses the pipeline.
         let targets = ps.map_or_else(Vec::new, |p| state::pixel_targets(&p.dxil));
         let dual_source = state::dual_source(color.len(), &targets, &color_state);
-        if env_set!("BAREMETAL_TRACE_PIPES") {
+        if baremetal_core::switch_on!(baremetal_core::switches::TRACE_PIPES) {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, rect_strip, page_table = vs.memory || ps.is_some_and(|p| p.memory), "guessed pipeline state");
         }
         let ps_full = ps.map(|ps| Binding { name: name.into(), ..Binding::of(ps) });
@@ -738,7 +738,7 @@ mod builder_tests {
     // environment mutation races the prewarm workers or other tests.
     #[test]
     fn builder_switch_and_traversal_options_agree() {
-        let runs = builder_requested(std::env::var_os("BAREMETAL_BVH_BUILDER").as_deref());
+        let runs = builder_requested(baremetal_core::switches::BVH_BUILDER.var_os().as_deref());
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
     }

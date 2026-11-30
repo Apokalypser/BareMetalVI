@@ -312,7 +312,7 @@ impl Graphics {
             }
         }
         // Debugging: the blend alone, the rest guessed as before.
-        if env_set!("BAREMETAL_GUESS_BLEND_ONLY") {
+        if baremetal_core::switch_on!(baremetal_core::switches::GUESS_BLEND_ONLY) {
             return g;
         }
         // The registers before the blend ones (same offsets in every image): PA_SU_SC_MODE_CNTL,
@@ -571,7 +571,7 @@ impl Graphics {
 
     pub fn depth_test(&self) -> Option<(bool, Compare)> {
         // Debugging: no depth test at all.
-        if self.guess.is_some() && env_set!("BAREMETAL_DEBUG_NO_DEPTH") {
+        if self.guess.is_some() && baremetal_core::switch_on!(baremetal_core::switches::DEBUG_NO_DEPTH) {
             return None;
         }
         self.depth_enable

@@ -23,7 +23,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 /// Whether `BAREMETAL_TRACE_FREED` names uses of freed title memory.
 fn tracing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("BAREMETAL_TRACE_FREED"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_FREED.on())
 }
 
 /// The allocator took `[addr, addr + len)` back.

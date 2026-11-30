@@ -62,7 +62,7 @@ fn window() -> Option<&'static RangeInclusive<u64>> {
     static WINDOW: OnceLock<Option<RangeInclusive<u64>>> = OnceLock::new();
     WINDOW
         .get_or_init(|| {
-            let value = std::env::var("BAREMETAL_TRACE_PIPELINE_SKIPS").ok()?;
+            let value = baremetal_core::switches::TRACE_PIPELINE_SKIPS.var().ok()?;
             let window = parse_window(&value);
             if window.is_none() {
                 tracing::warn!(

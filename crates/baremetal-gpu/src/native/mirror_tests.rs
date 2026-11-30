@@ -1851,7 +1851,7 @@ fn covered_clear_keeps_gpu_written_and_unordered_copies() {
 #[test]
 fn covered_clear_reads_the_environment_switch() {
     let title = crate::native::title::Title::new(Recording::default(), Default::default());
-    assert_eq!(title.covered_clear, std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"), "on unless turned off");
+    assert_eq!(title.covered_clear, baremetal_core::switches::COVERED_CLEAR.on(), "on unless turned off");
 }
 
 /// Compare raw and lazily promoted entries, auxiliary tables and host tracking after a miss

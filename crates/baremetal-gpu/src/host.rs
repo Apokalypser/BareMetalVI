@@ -180,7 +180,7 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("BAREMETAL_D3D12_DEBUG");
+        let debug = cfg!(feature = "diagnostics") && baremetal_core::switches::D3D12_DEBUG.on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -191,7 +191,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if crate::switch::on("BAREMETAL_D3D12_GBV")
+            if baremetal_core::switches::D3D12_GBV.on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
@@ -220,7 +220,7 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("BAREMETAL_D3D12_WARP") {
+        if cfg!(feature = "diagnostics") && baremetal_core::switches::D3D12_WARP.on() {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
@@ -877,7 +877,7 @@ type States =
 /// builds).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("BAREMETAL_D3D12_DRED"))
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && baremetal_core::switches::D3D12_DRED.on())
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -886,7 +886,7 @@ pub(crate) fn dred_on() -> bool {
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("BAREMETAL_GPU_TIMING"))
+    *ON.get_or_init(|| baremetal_core::switches::GPU_TIMING.on())
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -3535,7 +3535,7 @@ impl Host {
     fn copies_in_video_memory(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            if !crate::switch::on("BAREMETAL_COPIES_IN_VIDEO_MEMORY") {
+            if !baremetal_core::switches::COPIES_IN_VIDEO_MEMORY.on() {
                 return false;
             }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -3670,7 +3670,7 @@ fn traced(what: &str) {
 pub(crate) fn traced_shaders() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_SHADERS").unwrap_or_default();
+        let v = baremetal_core::switches::TRACE_SHADERS.var().unwrap_or_default();
         v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect()
     })
 }

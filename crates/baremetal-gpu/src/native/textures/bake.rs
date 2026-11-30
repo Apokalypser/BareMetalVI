@@ -845,7 +845,7 @@ pub(crate) fn tracing_heap_draws() -> bool {
 fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {
     static SPEC: std::sync::OnceLock<Option<(Vec<String>, bool)>> = std::sync::OnceLock::new();
     SPEC.get_or_init(|| {
-        let raw = std::env::var("BAREMETAL_TRACE_HEAP_DRAWS").ok()?;
+        let raw = baremetal_core::switches::TRACE_HEAP_DRAWS.var().ok()?;
         let mut scan_all = false;
         let mut hashes = Vec::new();
         for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {

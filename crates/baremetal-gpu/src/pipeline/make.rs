@@ -145,7 +145,7 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     use std::io::Write;
     static LOG: Mutex<Option<(std::fs::File, HashSet<String>)>> = Mutex::new(None);
     static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
-    let Some(path) = PATH.get_or_init(|| std::env::var_os("BAREMETAL_PIPELINE_LOG")) else {
+    let Some(path) = PATH.get_or_init(|| baremetal_core::switches::PIPELINE_LOG.var_os()) else {
         return;
     };
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());

@@ -243,7 +243,7 @@ pub fn format(dxgi: u32) -> Option<Format> {
 /// format falls back to its texture's own format (a stencil view once read depth that way).
 pub(super) fn tracing_formats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FORMATS").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_FORMATS.on())
 }
 
 /// Typed buffer views (no stride, not raw) that got no `texture_buffer` because their format

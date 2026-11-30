@@ -678,22 +678,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         NativeHost {
             backend,
-            cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
+            cache_mirrors: baremetal_core::switches::MIRROR_CACHE.on(),
             mirror_cache: RefCell::default(),
-            mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
+            mirror_cache_limit: baremetal_core::switches::MIRROR_CACHE_LIMIT.var().ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
             #[cfg(target_os = "macos")]
             cache_working: RefCell::default(),
-            dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
-            record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
+            dense_entries: baremetal_core::switches::DENSE_ENTRIES.on(),
+            record_loads: baremetal_core::switches::RECORD_LOADS.on(),
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
-            fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
-            follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
-            follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
-            table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
+            fast_buffers: baremetal_core::switches::BUFFER_FAST.on(),
+            follow_pool_views: baremetal_core::switches::FOLLOW_POOL_VIEWS.on(),
+            follow_changed: baremetal_core::switches::FOLLOW_CHANGED.on(),
+            table_clean: baremetal_core::switches::TABLE_CLEAN.on(),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -914,7 +914,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn twin_plane(&self, resource: usize, depth: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<(Rc<B::Texture>, Format)> {
         use crate::descriptor::View;
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DEPTH_TWINS").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| baremetal_core::switches::DEPTH_TWINS.on()) {
             return None;
         }
         let (unordered, d): (bool, &[u32]) = match view {
@@ -4014,7 +4014,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn trace_draw(&self, root: &[Option<Root<B>>], binding: Option<&Binding>, dispatch: bool) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-        if !env_set!("BAREMETAL_TRACE_TARGETS") || N[usize::from(dispatch)].fetch_add(1, Ordering::Relaxed) >= 6 {
+        if !baremetal_core::switch_on!(baremetal_core::switches::TRACE_TARGETS) || N[usize::from(dispatch)].fetch_add(1, Ordering::Relaxed) >= 6 {
             return;
         }
         self.trace_args(root, binding);
@@ -4030,7 +4030,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         use baremetal_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
         static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let Some(limit) = *LIMIT.get_or_init(|| {
-            let v = std::env::var("BAREMETAL_TRACE_ROOT_SPAN").ok()?;
+            let v = baremetal_core::switches::TRACE_ROOT_SPAN.var().ok()?;
             Some(v.parse().ok().filter(|&n| n > 1).unwrap_or(1 << 20))
         }) else {
             return;
@@ -4429,7 +4429,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // format, only the draws into render targets of that title format, boot passes included.
         static OPTIONS: std::sync::OnceLock<Option<(std::path::PathBuf, u64, Option<u32>)>> = std::sync::OnceLock::new();
         let Some((dir, after, only)) = OPTIONS.get_or_init(|| {
-            let v = std::env::var_os("BAREMETAL_TRACE_CONTENT")?.to_string_lossy().into_owned();
+            let v = baremetal_core::switches::TRACE_CONTENT.var_os()?.to_string_lossy().into_owned();
             let mut parts = v.split(',');
             let dir = std::path::PathBuf::from(parts.next().unwrap_or_default());
             let after: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -4657,7 +4657,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if !out.is_empty() {
                 // `BAREMETAL_TRACE_TWIN=1`: each copy, and the kind of command it is for.
-                if env_set!("BAREMETAL_TRACE_TWIN") {
+                if baremetal_core::switch_on!(baremetal_core::switches::TRACE_TWIN) {
                     let kind = match c {
                         Cmd::Dispatch { .. } => "dispatch",
                         Cmd::Draw { .. } => "draw",
@@ -4732,7 +4732,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.count = Some((b, at, *index));
                 }
                 tracing::debug!(?groups, "dispatch");
-                if env_set!("BAREMETAL_TRACE_TARGETS") {
+                if baremetal_core::switch_on!(baremetal_core::switches::TRACE_TARGETS) {
                     static G: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if G.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
                         tracing::info!(?groups, threads = ?pso.threads, "dispatch");
@@ -4932,7 +4932,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into
         // prep (everything before encoding: page following and per-command preparation) and
         // encode+commit (#461).
-        let timing = env_set!("BAREMETAL_SUBMIT_TIMING");
+        let timing = baremetal_core::switch_on!(baremetal_core::switches::SUBMIT_TIMING);
         let t0 = timing.then(std::time::Instant::now);
         #[cfg(target_os = "macos")]
         let follow = Timer::new(Metric::Follow);
@@ -4952,7 +4952,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // accesses to pool buffers. `BAREMETAL_TRACE_TARGETS=1` warns at the first drop of each kind.
         // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
         // compute pass ends where the program changes, so the timing ranks programs, not passes.
-        let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
+        let by_program = baremetal_core::switch_on!(baremetal_core::switches::PASS_TIMING_BY_PROGRAM);
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
             (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
@@ -4970,7 +4970,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y),
             _ => false,
         };
-        let trace = env_set!("BAREMETAL_TRACE_TARGETS");
+        let trace = baremetal_core::switch_on!(baremetal_core::switches::TRACE_TARGETS);
         let mut cmds: Vec<&Cmd<B>> = Vec::new();
         let mut preps = Vec::new();
         let mut heap_ranges: Vec<HeapRange> = Vec::new();
@@ -5726,7 +5726,7 @@ fn placed_info_of(_: u64, _: &[u32; 14]) -> Option<super::textures::TextureInfo>
 /// named for that many frames (diagnostics; [`NativeHost::heap_set_report`]).
 pub(crate) fn heap_set_trace() -> Option<u32> {
     static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("BAREMETAL_TRACE_HEAP_SET").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
+    *N.get_or_init(|| baremetal_core::switches::TRACE_HEAP_SET.var().ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
 }
 
 fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {

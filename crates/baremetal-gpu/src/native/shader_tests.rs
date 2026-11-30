@@ -19,7 +19,7 @@ fn read(path: &str) -> Vec<u8> {
 
 fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && !baremetal_core::switches::MSC_DYLIB.is_set()
     {
         eprintln!("skipped: Metal Shader Converter not installed");
         return None;
@@ -56,7 +56,7 @@ fn the_host_translates_for_32_lane_waves() {
     // Everything else is what D3D12 gets by default, except the workarounds `wave32_host` implies,
     // and locks for 64-bit image atomics on a GPU without them (#117).
     assert!(!o.view_marks && !o.bias_as_gradients);
-    if std::env::var_os("BAREMETAL_ATOMIC_LOCKS").is_none() {
+    if !baremetal_core::switches::ATOMIC_LOCKS.is_set() {
         assert_eq!(o.atomic_locks, !baremetal_metal::metal::image_atomics_64());
     }
     assert!(shaders::translate(b"not a container").is_err());

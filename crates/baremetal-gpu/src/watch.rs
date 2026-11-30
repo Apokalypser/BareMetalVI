@@ -55,7 +55,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub fn fault_tracking() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         decide(
-            std::env::var("BAREMETAL_FAULT_TRACKING").ok().as_deref(),
+            baremetal_core::switches::FAULT_TRACKING.var().ok().as_deref(),
             cfg!(test) || !rosetta(),
         )
     });
@@ -1160,7 +1160,7 @@ pub(crate) mod tests {
         assert!(!decide(None, false));
         assert!(!decide(Some("yes"), false));
         // Tests keep tracking on, under Rosetta too.
-        assert!(fault_tracking() || std::env::var("BAREMETAL_FAULT_TRACKING").as_deref() == Ok("0"));
+        assert!(fault_tracking() || baremetal_core::switches::FAULT_TRACKING.var().as_deref() == Ok("0"));
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),

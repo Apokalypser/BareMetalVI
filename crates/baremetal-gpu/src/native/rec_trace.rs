@@ -40,7 +40,7 @@ pub(super) fn is_enabled() -> bool {
 fn filter() -> Option<&'static Vec<String>> {
     static F: OnceLock<Option<Vec<String>>> = OnceLock::new();
     F.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_RECORDS").ok().filter(|v| !v.is_empty() && v != "0")?;
+        let v = baremetal_core::switches::TRACE_RECORDS.var().ok().filter(|v| !v.is_empty() && v != "0")?;
         Some(if v == "1" { Vec::new() } else { v.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect() })
     })
     .as_ref()

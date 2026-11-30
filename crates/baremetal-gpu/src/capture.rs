@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("BAREMETAL_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| baremetal_core::switches::CAPTURE.var_os().map(PathBuf::from))
         .as_ref()
 }
 
@@ -22,14 +22,14 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 /// first, whose number depends on how fast the title loaded).
 pub(crate) fn listed(n: u64) -> bool {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| numbers("BAREMETAL_CAPTURE_FRAMES")).contains(&n)
+    LIST.get_or_init(|| numbers(baremetal_core::switches::CAPTURE_FRAMES)).contains(&n)
         || WORLD
             .get()
             .is_some_and(|&w| world_offsets().iter().any(|&k| w + k == n))
 }
 
-fn numbers(var: &str) -> Vec<u64> {
-    let list = std::env::var(var).unwrap_or_default();
+fn numbers(switch: baremetal_core::switches::Switch) -> Vec<u64> {
+    let list = switch.var().unwrap_or_default();
     list.split(',')
         .filter_map(|f| f.trim().parse().ok())
         .collect()
@@ -37,7 +37,7 @@ fn numbers(var: &str) -> Vec<u64> {
 
 fn world_offsets() -> &'static [u64] {
     static OFFSETS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    OFFSETS.get_or_init(|| numbers("BAREMETAL_CAPTURE_WORLD"))
+    OFFSETS.get_or_init(|| numbers(baremetal_core::switches::CAPTURE_WORLD))
 }
 
 /// The first frame that ran 500 draws on the host.
@@ -254,7 +254,7 @@ pub(crate) fn binding(pipeline: &str) {
 
 pub(crate) fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| folder().is_some() && crate::switch::on("BAREMETAL_DUMP_TARGETS"))
+    *ON.get_or_init(|| folder().is_some() && baremetal_core::switches::DUMP_TARGETS.var_os().is_some_and(|v| v != "0"))
 }
 
 /// `BAREMETAL_DUMP_WRITERS`' hashes not dumped yet.
@@ -279,7 +279,7 @@ pub(crate) fn note_target(list: &crate::host::HostList, resource: crate::object:
     if !listed(crate::queue::presented() + 1) {
         let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         let writers = writers.get_or_insert_with(|| {
-            let list = std::env::var("BAREMETAL_DUMP_WRITERS").unwrap_or_default();
+            let list = baremetal_core::switches::DUMP_WRITERS.var().unwrap_or_default();
             list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()
         });
         if by.is_empty() || !writers.iter().any(|h| by.contains(h.as_str())) {
@@ -397,7 +397,7 @@ pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
 fn peek(when: &str) {
     static LIST: std::sync::OnceLock<Vec<(u64, usize)>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
-        std::env::var("BAREMETAL_PEEK")
+        baremetal_core::switches::PEEK.var()
             .unwrap_or_default()
             .split(',')
             .filter_map(|e| {

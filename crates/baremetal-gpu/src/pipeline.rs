@@ -143,12 +143,12 @@ fn prewarm(shader: &Arc<Shader>) {
     static DONE: AtomicUsize = AtomicUsize::new(0);
     static DXIL: AtomicUsize = AtomicUsize::new(0);
     let on = *POOL.get_or_init(|| {
-        if std::env::var_os("BAREMETAL_NO_SHADER_PREWARM").is_some_and(|v| !v.is_empty() && v != "0") {
+        if baremetal_core::switches::NO_SHADER_PREWARM.on() {
             return false;
         }
         let cores = std::thread::available_parallelism().map_or(8, usize::from);
         // `BAREMETAL_PREWARM_WORKERS=<n>`: the pool's size instead of all cores but two.
-        let n = std::env::var("BAREMETAL_PREWARM_WORKERS")
+        let n = baremetal_core::switches::PREWARM_WORKERS.var()
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
@@ -244,8 +244,8 @@ impl Shader {
                 // For `baremetal translate --cache`, once the translator has changed.
                 crate::native::shaders::keep(&container);
                 let made = crate::native::shaders::translate(&container).map(Arc::new);
-                if (made.is_err() || std::env::var_os("BAREMETAL_DUMP_ALL_SHADERS").is_some())
-                    && let Some(dir) = std::env::var_os("BAREMETAL_DUMP_REFUSED")
+                if (made.is_err() || baremetal_core::switches::DUMP_ALL_SHADERS.on())
+                    && let Some(dir) = baremetal_core::switches::DUMP_REFUSED.var_os()
                 {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
                 }
@@ -697,7 +697,7 @@ pub(crate) fn bound(this: This) {
     }
     let p = pipeline(this);
     #[cfg(target_os = "macos")]
-    if std::env::var_os("BAREMETAL_TRACE_BIND").is_some() {
+    if baremetal_core::switches::TRACE_BIND.on() {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
         let n = BINDS[usize::from(p.graphics.is_some())].fetch_add(1, Relaxed) + 1;
@@ -710,7 +710,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     #[cfg(target_os = "macos")]
-    if std::env::var_os("BAREMETAL_TRACE_BIND").is_some() {
+    if baremetal_core::switches::TRACE_BIND.on() {
         tracing::info!(pipeline = ?this, frame, with_state = p.graphics.is_some(), shaders = p.shaders.len(), "bound for the first time");
     }
     for shader in &p.shaders {
@@ -780,7 +780,7 @@ pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("BAREMETAL_SKIP_PIPELINES").unwrap_or_default();
+        let value = baremetal_core::switches::SKIP_PIPELINES.var().unwrap_or_default();
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
@@ -987,7 +987,7 @@ pub(crate) extern "system" fn create_compute(
 /// (0x2b0), whose containers describe every stage.
 pub(crate) fn console_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| baremetal_core::switches::CONSOLE_PIPELINES.on())
 }
 
 /// `BAREMETAL_CONSOLE_COMPUTE=1`: answer device method 0x218 (a compute pipeline from a console
@@ -996,7 +996,7 @@ pub(crate) fn console_pipelines() -> bool {
 /// screen-probe tracing (#54, #1). Graphics stay on stream pipelines.
 pub(crate) fn console_compute() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| console_pipelines() || baremetal_core::env_on("BAREMETAL_CONSOLE_COMPUTE"))
+    *ON.get_or_init(|| console_pipelines() || baremetal_core::switches::CONSOLE_COMPUTE.on())
 }
 
 /// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and
@@ -1031,7 +1031,7 @@ pub(crate) extern "system" fn create_unread_1c8(
     // `BAREMETAL_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
-    if !desc.is_null() && std::env::var_os("BAREMETAL_GUESS_GRAPHICS").is_some() {
+    if !desc.is_null() && baremetal_core::switches::GUESS_GRAPHICS.on() {
         // SAFETY: the title passes a description of this layout.
         match unsafe { graphics_containers(desc.add(8)) } {
             Ok(stages) => {
@@ -1043,7 +1043,7 @@ pub(crate) extern "system" fn create_unread_1c8(
                         Vec::new()
                     } else {
                         let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
-                        if let Some(dir) = std::env::var_os("BAREMETAL_DUMP_DESC_DIR") {
+                        if let Some(dir) = baremetal_core::switches::DUMP_DESC_DIR.var_os() {
                             let names: Vec<&str> = stages.iter().map(|s| &s.hash[..8]).collect();
                             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("regs_{}_{ptr:x}.bin", names.join("_"))), bytes);
                         }
@@ -1241,7 +1241,7 @@ fn dump_description(slot: usize, desc: *const u8) {
         for (i, w) in words.chunks(4).enumerate() {
             eprintln!("  +{:#05x} {:016x} {:016x} {:016x} {:016x}", i * 32, w[0], w[1], w[2], w[3]);
         }
-        if std::env::var_os("BAREMETAL_DUMP_STATE").is_some() && n < 6 {
+        if baremetal_core::switches::DUMP_STATE.on() && n < 6 {
             // The block of host pointers at the end of each stage slot: what each points at.
             for w in [0x110usize, 0x118, 0x128, 0x130] {
                 let p = words[(8 + w) / 8];
@@ -1259,7 +1259,7 @@ fn dump_description(slot: usize, desc: *const u8) {
             let (p, len) = (words[i], words[i + 1]);
             if (0x1_0000_0000..0x7fff_ffff_ffff).contains(&p) && len > 0 && len <= 0x4000 {
                 let bytes = std::slice::from_raw_parts(p as *const u8, (len as usize).min(if n < 3 { 0x1000 } else { 48 }));
-                if let Some(dir) = std::env::var_os("BAREMETAL_DUMP_DESC_DIR")
+                if let Some(dir) = baremetal_core::switches::DUMP_DESC_DIR.var_os()
                     && n < 12
                 {
                     let all = std::slice::from_raw_parts(p as *const u8, len as usize);
@@ -1281,10 +1281,10 @@ fn create_unread_at(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if std::env::var_os("BAREMETAL_GUESS_GRAPHICS").is_some() {
+    if baremetal_core::switches::GUESS_GRAPHICS.on() {
         tracing::info!(slot, "a pipeline created without shaders");
     }
-    if std::env::var_os("BAREMETAL_DUMP_DESC").is_some() && !_desc.is_null() {
+    if baremetal_core::switches::DUMP_DESC.on() && !_desc.is_null() {
         dump_description(slot, _desc);
     }
     hand_out(
@@ -1366,7 +1366,7 @@ pub(crate) extern "system" fn create_stream(
     }
     // SAFETY: the title passes a whole stream.
     let stream = unsafe { std::slice::from_raw_parts(desc.stream, desc.size) };
-    if std::env::var_os("BAREMETAL_TRACE_STREAM").is_some() {
+    if baremetal_core::switches::TRACE_STREAM.on() {
         trace_stream(stream);
     }
     #[allow(unused_variables)]

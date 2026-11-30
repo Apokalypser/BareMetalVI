@@ -2816,7 +2816,7 @@ fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
 #[test]
 fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && !baremetal_core::switches::MSC_DYLIB.is_set()
     {
         eprintln!("skipped: Metal Shader Converter not installed");
         return;
@@ -3073,7 +3073,7 @@ fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
 #[ignore = "benchmark: cargo test -p baremetal-gpu per_encoder_residency_10k_textures_benchmark -- --ignored --nocapture"]
 fn per_encoder_residency_10k_textures_benchmark() {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && !baremetal_core::switches::MSC_DYLIB.is_set()
     {
         eprintln!("skipped: Metal Shader Converter not installed");
         return;

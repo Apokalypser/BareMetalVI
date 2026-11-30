@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 /// Whether `BAREMETAL_TRACE_KIT` is set.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_KIT").is_some())
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_KIT.on())
 }
 
 /// Notes one sighting of `what` with `detail` (made only when the trace is on).

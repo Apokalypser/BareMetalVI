@@ -42,8 +42,9 @@ pub(crate) mod bake;
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
 
 /// Behaviour of this file switched by a variable (docs/outfit-notes.md). Each is off unless its
-/// variable is `1`, except those in `DEFAULT_ON`, which are on unless it is `0`. Read once from
-/// the environment; a test turns one on for its own thread ([`force`]).
+/// variable is `1`, except `COPY_FULL`, `BAKE_SOURCES` and `REMIRROR`, which are on unless it is
+/// `0` (their registry default). Read once from the environment; a test turns one on for its own
+/// thread ([`force`]).
 pub(super) mod switch {
     /// `BAREMETAL_PLACED_SHARE=1`: a placed view over the memory of a texture the GPU writes shows
     /// that texture whenever one host texture can show both ([`super::Title::alias_placed`]).
@@ -60,21 +61,20 @@ pub(super) mod switch {
     /// `BAREMETAL_REMIRROR` (on unless `0`): a texture made again is shown again by every entry
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
-    /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
-        ("BAREMETAL_PLACED_SHARE", SHARE),
-        ("BAREMETAL_COPY_FULL", COPY_FULL),
-        ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
-        ("BAREMETAL_REMIRROR", REMIRROR),
-        ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
-        ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+    use baremetal_core::switches::{self, Switch};
+    const NAMES: [(Switch, u32); 6] = [
+        (switches::PLACED_SHARE, SHARE),
+        (switches::COPY_FULL, COPY_FULL),
+        (switches::BAKE_SOURCES, BAKE_SOURCES),
+        (switches::REMIRROR, REMIRROR),
+        (switches::BARRIER_OWNERSHIP, BARRIER_OWNERSHIP),
+        (switches::PROBE_PER_FRAME, PROBE_PER_FRAME),
     ];
 
     #[cfg(test)]
@@ -85,10 +85,10 @@ pub(super) mod switch {
         let env = *ENV.get_or_init(|| {
             let bits = NAMES
                 .iter()
-                .filter(|(n, b)| baremetal_core::env_flag(n, DEFAULT_ON & b != 0))
+                .filter(|(s, _)| s.on())
                 .fold(0, |a, (_, b)| a | b);
             if bits != 0 {
-                let on: Vec<&str> = NAMES.iter().filter(|(_, b)| bits & b != 0).map(|(n, _)| *n).collect();
+                let on: Vec<&str> = NAMES.iter().filter(|(_, b)| bits & b != 0).map(|(s, _)| s.name).collect();
                 tracing::info!(?on, "texture switches on");
             }
             bits
@@ -424,7 +424,7 @@ pub fn drop_top_mip_levels() -> usize {
     if DROP_TOP_MIP_FORCED.with(std::cell::Cell::get) {
         return 1;
     }
-    *LEVELS.get_or_init(|| match std::env::var("BAREMETAL_TEXTURE_DROP_TOP_MIP").as_deref() {
+    *LEVELS.get_or_init(|| match baremetal_core::switches::TEXTURE_DROP_TOP_MIP.var().as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
         _ => 0,
@@ -863,7 +863,7 @@ pub(super) enum BackMode {
 
 impl BackMode {
     pub(super) fn from_env() -> Self {
-        match std::env::var("BAREMETAL_TEXTURE_BACK").as_deref() {
+        match baremetal_core::switches::TEXTURE_BACK.var().as_deref() {
             Ok("1" | "water") => Self::Water,
             Ok("all") => Self::All,
             _ => Self::Off,
@@ -997,7 +997,7 @@ pub(crate) fn barrier_ownership() -> bool {
 }
 
 fn trace_watch() -> bool {
-    env_set!("BAREMETAL_TRACE_WATCH")
+    baremetal_core::switch_on!(baremetal_core::switches::TRACE_WATCH)
 }
 
 #[derive(Default)]
@@ -1158,7 +1158,7 @@ impl RoundCount {
 /// targets were two thirds of what it read.
 fn scan_targets() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_SCAN_TARGETS").is_some_and(|v| !v.is_empty() && v != "0"))
+    *ON.get_or_init(|| baremetal_core::switches::SCAN_TARGETS.on())
 }
 
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
@@ -1252,7 +1252,7 @@ fn scan_pace(bytes: usize) {
     static RATE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let Some(rate) = *RATE.get_or_init(|| {
         // Tests keep no limit (they time the scanner); the game gets the default.
-        if cfg!(test) { None } else { scan_rate(std::env::var("BAREMETAL_TEXTURE_SCAN_MBPS").ok().as_deref()) }
+        if cfg!(test) { None } else { scan_rate(baremetal_core::switches::TEXTURE_SCAN_MBPS.var().ok().as_deref()) }
     }) else {
         return;
     };
@@ -2186,7 +2186,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 });
                 // Debugging (BAREMETAL_MAGENTA=1): render targets start magenta, so a frame that
                 // stays so was never drawn into, and a black one was drawn black.
-                if env_set!("BAREMETAL_MAGENTA") {
+                if baremetal_core::switch_on!(baremetal_core::switches::MAGENTA) {
                     let m = &info.layout.mips[0];
                     let n = info.layout.desc.element_bytes as usize;
                     let row = m.width as usize * n;
@@ -2867,7 +2867,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some((old, _)) = self.placed.insert(address, (key, pool))
             && old != key
         {
-            if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+            if baremetal_core::switch_on!(baremetal_core::switches::TRACE_TEXTURE_SYNC) {
                 // Whether two descriptions keep taking one address from each other.
                 static WERE: std::sync::Mutex<Option<std::collections::HashSet<(u64, usize)>>> = std::sync::Mutex::new(None);
                 let mut were = WERE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3220,7 +3220,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// making host textures level by level would save (#458). Off, the cost is one read of the
     /// switch per submission.
     fn trace_unmapped_levels(&self) {
-        if !env_set!("BAREMETAL_TRACE_UNMAPPED_LEVELS") || !self.sync_serial.is_multiple_of(64) {
+        if !baremetal_core::switch_on!(baremetal_core::switches::TRACE_UNMAPPED_LEVELS) || !self.sync_serial.is_multiple_of(64) {
             return;
         }
         let pools = self.host.memory();
@@ -3373,7 +3373,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         sync_phase(lock_traced(), 3, phase_started);
         let probe_spent = [(hot - started) + glyph_elapsed[0], hot.elapsed() + glyph_elapsed[1]];
         self.record_probe_time(frame, probe_spent[0] + probe_spent[1]);
-        if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+        if baremetal_core::switch_on!(baremetal_core::switches::TRACE_TEXTURE_SYNC) {
             SyncCost { probe: probe_spent, hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
@@ -3701,7 +3701,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             keys.retain(|k| !remove.contains(k));
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
         }
-        if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+        if baremetal_core::switch_on!(baremetal_core::switches::TRACE_TEXTURE_SYNC) {
             SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
                 .log(self.shared.len());
         }
@@ -3883,7 +3883,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             }
         });
-        if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+        if baremetal_core::switch_on!(baremetal_core::switches::TRACE_TEXTURE_SYNC) {
             cost.upload = started.elapsed();
             cost.log(self.shared.len());
         }
@@ -4290,11 +4290,11 @@ impl CoveredHistory {
 /// `BAREMETAL_NAMES_SKIP_PROTECTED` (on unless `0`): see [`Title::covered_needs_names`].
 fn names_skip_protected() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_NAMES_SKIP_PROTECTED").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| baremetal_core::switches::NAMES_SKIP_PROTECTED.on())
 }
 
 pub(super) fn lock_traced() -> bool {
-    env_set!("BAREMETAL_TRACE_TITLE_LOCK")
+    baremetal_core::switch_on!(baremetal_core::switches::TRACE_TITLE_LOCK)
 }
 
 /// With [`lock_traced`]: microseconds submissions spent in `keep_named`, `keep_to_budget`,
@@ -4336,7 +4336,7 @@ pub struct Budget {
 impl Budget {
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
-        env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
+        baremetal_core::switch_on!(baremetal_core::switches::TRACE_TEXTURE_SYNC) && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
     }
 }
 
@@ -4757,7 +4757,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 fn memory_period() -> Option<std::time::Duration> {
     static PERIOD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *PERIOD.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_MEMORY").ok()?;
+        let v = baremetal_core::switches::TRACE_MEMORY.var().ok()?;
         Some(std::time::Duration::from_secs(v.trim().parse::<u64>().ok().filter(|&n| n > 0).unwrap_or(10)))
     })
 }
@@ -4767,7 +4767,7 @@ fn memory_period() -> Option<std::time::Duration> {
 fn stale_period() -> Option<std::time::Duration> {
     static PERIOD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *PERIOD.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_STALE").ok()?;
+        let v = baremetal_core::switches::TRACE_STALE.var().ok()?;
         Some(std::time::Duration::from_secs(v.trim().parse::<u64>().ok().filter(|&n| n > 0).unwrap_or(5)))
     })
 }

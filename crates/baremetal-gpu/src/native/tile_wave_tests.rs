@@ -107,7 +107,7 @@ fn run(body: &[u32]) -> Option<Vec<[[u32; 4]; 64]>> {
     let f = Fixture::new(&t);
     let cs = match translate(&[&START[..], body].concat()) {
         Ok(cs) => cs,
-        Err(e) if std::env::var_os("BAREMETAL_NO_CONSOLE_FLOW").is_some() => {
+        Err(e) if baremetal_core::switches::NO_CONSOLE_FLOW.is_set() => {
             eprintln!("skipped: refused without the console flow: {e}");
             return None;
         }
@@ -225,7 +225,7 @@ fn named_and_first_lane_reads_under_part_of_exec_in_each_group() {
     // own `v5`, and `v_readlane_b32` of lanes 0, 31, 32 and 63 reads each lane's register as it
     // is, in EXEC or not, in this half or the other. The lanes that left then read the first of
     // themselves: lane 0.
-    if std::env::var_os("BAREMETAL_NO_CONSOLE_FLOW").is_some() {
+    if baremetal_core::switches::NO_CONSOLE_FLOW.is_set() {
         // Upstream's lowering gives each half its own first lane whatever EXEC holds (the fault
         // `wave32_tests::a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves` of
         // `baremetal_shader` keeps): 469 of the 768 lanes here. Only the console flow is held to it.

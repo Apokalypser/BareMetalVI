@@ -473,7 +473,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
-            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            cold_heap_evict: baremetal_core::switches::COLD_HEAP_EVICT.on(),
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: HashMap::new(),
@@ -483,16 +483,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             alias_copies: HashMap::new(),
             covered: Default::default(),
             covered_queue: Default::default(),
-            covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
+            covered_clear: baremetal_core::switches::COVERED_CLEAR.on(),
             covered_history: Default::default(),
             memory_logged: None,
-            reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
+            reread_placed: baremetal_core::switches::PLACED_AGAIN.on(),
             stale: Default::default(),
             queues: HashMap::new(),
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
-            hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
+            hold_limit: parse_hold_limit(baremetal_core::switches::HOLD_LIMIT.var().ok().as_deref()),
             held: Held::new(),
             actions: HashMap::new(),
             next_action: 0,
@@ -797,7 +797,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
-        if env_set!("BAREMETAL_TRACE_HOLD") {
+        if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HOLD) {
             // Value and fence waits each time; a signal or present only once it has been held a
             // second: a present waits for a drawable most frames, and those lines would bury the
             // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).

@@ -165,7 +165,7 @@ fn mirror_defer() -> bool {
     #[cfg(not(test))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_DEFER").as_deref() != Ok("0"))
+        *ON.get_or_init(|| baremetal_core::switches::MIRROR_DEFER.on())
     }
 }
 
@@ -425,7 +425,7 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                 let console = crate::console::current();
                 let (gpu_optimal, standard) = console.title_memory();
                 let budget =
-                    super::textures::texture_budget(std::env::var("BAREMETAL_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+                    super::textures::texture_budget(baremetal_core::switches::METAL_TEXTURE_BUDGET_MB.var().ok().as_deref());
                 let suggested = super::textures::suggested_texture_budget(
                     metal.recommended_working_set(),
                     (gpu_optimal + standard) as u64,
@@ -464,8 +464,8 @@ fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("baremetal native host".into())
         .spawn(|| {
-            let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
-            let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
+            let idle_check = baremetal_core::switches::TIMER_IDLE.on();
+            let nonblock = baremetal_core::switches::TIMER_NONBLOCK.on();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 let pending = TIMER_PENDING.load(Ordering::Acquire);
@@ -528,7 +528,7 @@ fn refresh(t: &mut MetalTitle) {
                 }
                 // Nothing is submitted while every queue is held, so the per-submission report
                 // of command buffers the GPU has not finished would stay silent.
-                if env_set!("BAREMETAL_TRACE_GPU_FAILS") {
+                if baremetal_core::switch_on!(baremetal_core::switches::TRACE_GPU_FAILS) {
                     let flying = baremetal_metal::gfx::report_in_flight();
                     let order: Vec<String> = t
                         .backend_queues()
@@ -593,7 +593,7 @@ fn with_list_raw<R>(
 fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
     if this.is_null() { return None; }
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("BAREMETAL_LIST_LOCAL").as_deref() != Ok("0")) {
+    if !*ON.get_or_init(|| baremetal_core::switches::LIST_LOCAL.on()) {
         return with_list(this, |_, l| f(l));
     }
     with_plain_list_inner(this, f)
@@ -622,8 +622,8 @@ pub(super) fn fast_recording_allowed() -> bool {
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
         && present_every().is_none()
-        && !env_set!("BAREMETAL_TRACE_RECTS")
-        && !env_set!("BAREMETAL_DEBUG_FILL_INPUT")
+        && !baremetal_core::switch_on!(baremetal_core::switches::TRACE_RECTS)
+        && !baremetal_core::switch_on!(baremetal_core::switches::DEBUG_FILL_INPUT)
 }
 
 // --- queues and fences ---
@@ -661,7 +661,7 @@ fn probe_worker() -> Option<&'static ProbeWorker> {
     static WORKER: OnceLock<Option<ProbeWorker>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            if cfg!(test) || std::env::var("BAREMETAL_PROBES_ASYNC").as_deref() != Ok("1") {
+            if cfg!(test) || baremetal_core::switches::PROBES_ASYNC.var().as_deref() != Ok("1") {
                 return None;
             }
             ProbeWorker::spawn()
@@ -713,7 +713,7 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
-    if env_set!("BAREMETAL_TRACE_WRITES") {
+    if baremetal_core::switch_on!(baremetal_core::switches::TRACE_WRITES) {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
     // One submission at a time, in the order they came: the lock below is let go while the
@@ -740,7 +740,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut named = Default::default();
     if unlocked {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
-        let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
+        let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| baremetal_core::switches::SYNC_PROBES_OFFLOCK.on());
         let mut probes = None;
         // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
         // a submission applies what the worker finished since the last one and hands it the next
@@ -920,7 +920,7 @@ pub fn create_layer(width: usize, height: usize) -> Result<baremetal_metal::pres
 /// was presented (logged at each present).
 pub(crate) fn tracing_targets() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_set!("BAREMETAL_TRACE_TARGETS"))
+    *ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::TRACE_TARGETS))
 }
 
 /// Draws and clears by title texture since the last present, and dropped texture operations.
@@ -998,7 +998,7 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static DONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let start = START.get_or_init(std::time::Instant::now);
-    let Ok(v) = std::env::var("BAREMETAL_DUMP_TITLE") else { return };
+    let Ok(v) = baremetal_core::switches::DUMP_TITLE.var() else { return };
     let mut parts = v.split(',');
     let dir = parts.next().unwrap_or(".").to_owned();
     let now = start.elapsed().as_secs();
@@ -1073,7 +1073,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     static LAST: Mutex<Option<u64>> = Mutex::new(None);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
-    let Ok(v) = std::env::var("BAREMETAL_DUMP_TARGETS") else { return };
+    let Ok(v) = baremetal_core::switches::DUMP_TARGETS.var() else { return };
     // `<dir>,<seconds>[,<every>]`: from that second on, once or every that many seconds.
     let mut parts = v.split(',');
     let dir = parts.next().unwrap_or(".").to_owned();
@@ -1264,14 +1264,14 @@ struct RecordTrace {
 static RECORD_TRACE: Mutex<Option<RecordTrace>> = Mutex::new(None);
 
 fn tracing_record_writers() -> bool {
-    env_set!("BAREMETAL_TRACE_RECORD_WRITERS")
+    baremetal_core::switch_on!(baremetal_core::switches::TRACE_RECORD_WRITERS)
 }
 
 /// `BAREMETAL_TRACE_RECORD_WRITERS=<hash>[,<hash>...]`: the records watched are those of the
 /// indirect dispatches of these compute shaders, not the mesh records (`None`: the mesh records).
 fn record_writers_of() -> Option<&'static str> {
     static OF: OnceLock<Option<String>> = OnceLock::new();
-    OF.get_or_init(|| std::env::var("BAREMETAL_TRACE_RECORD_WRITERS").ok().filter(|v| v.len() >= 16)).as_deref()
+    OF.get_or_init(|| baremetal_core::switches::TRACE_RECORD_WRITERS.var().ok().filter(|v| v.len() >= 16)).as_deref()
 }
 
 /// The records and zero records of the executions whose first record is inside one of `buffers`.
@@ -1843,7 +1843,7 @@ static PRESENTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn present_every() -> Option<u32> {
     static EVERY: OnceLock<Option<u32>> = OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("BAREMETAL_TRACE_PRESENT").ok().and_then(|v| v.parse().ok()))
+    *EVERY.get_or_init(|| baremetal_core::switches::TRACE_PRESENT.var().ok().and_then(|v| v.parse().ok()))
 }
 
 /// `BAREMETAL_TRACE_PRESENT=<every>`: a draw into a texture the title has presented (its present
@@ -1893,7 +1893,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     // frames from one that follows time.
     static DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *DELAY.get_or_init(|| {
-        std::env::var("BAREMETAL_PRESENT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        baremetal_core::switches::PRESENT_DELAY_MS.var().ok().and_then(|v| v.parse().ok()).unwrap_or(0)
     });
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -2050,7 +2050,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         };
         let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
         // Debugging: no depth attachment at all.
-        let drop_depth = env_set!("BAREMETAL_DEBUG_NO_DEPTH_ATTACH");
+        let drop_depth = baremetal_core::switch_on!(baremetal_core::switches::DEBUG_NO_DEPTH_ATTACH);
         if drop_depth {
             l.targets.depth = None;
         }
@@ -2315,7 +2315,7 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
         return;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_BATCH").as_deref() != Ok("0")) {
+    if !*ON.get_or_init(|| baremetal_core::switches::MIRROR_BATCH.on()) {
         for &(start, count, step) in ranges {
             for i in 0..u64::from(count) {
                 mirror(start + i * step, false);
@@ -2858,7 +2858,7 @@ fn pass_present(resource: This) {
     static NUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static CONFIG: OnceLock<Option<(String, u64, i64)>> = OnceLock::new();
     let Some((dir, skip, presents)) =
-        CONFIG.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES").ok().map(|v| pass_config(&v)))
+        CONFIG.get_or_init(|| baremetal_core::switches::TRACE_PASSES.var().ok().map(|v| pass_config(&v)))
     else {
         return;
     };
@@ -2874,12 +2874,12 @@ fn pass_present(resource: This) {
         WORLD.fetch_add(1, Ordering::Relaxed);
     }
     static KEY_MODE: OnceLock<bool> = OnceLock::new();
-    let key_mode = *KEY_MODE.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"));
+    let key_mode = *KEY_MODE.get_or_init(|| baremetal_core::switches::TRACE_PASSES_KEY.on());
     let pressed = key_mode && PASS_KEY.swap(false, Ordering::Relaxed);
     static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_PASSES_WHEN").map(Into::into)).as_deref();
+    let when = WHEN.get_or_init(|| baremetal_core::switches::TRACE_PASSES_WHEN.var_os().map(Into::into)).as_deref();
     static EVERY: OnceLock<Option<u64>> = OnceLock::new();
-    let every = *EVERY.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_EVERY").ok().and_then(|v| v.trim().parse().ok()));
+    let every = *EVERY.get_or_init(|| baremetal_core::switches::TRACE_PASSES_EVERY.var().ok().and_then(|v| v.trim().parse().ok()));
     // When the last window opened (seconds from the first present), `u64::MAX` before the first.
     static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let opened = OPENED.load(Ordering::Relaxed);
@@ -2908,7 +2908,7 @@ fn pass_present(resource: This) {
         return;
     }
     eprintln!("PASSPRESENT present={num} left={left} resource={}", pass_tex(resource as usize));
-    let dump = left == 0 || std::env::var("BAREMETAL_TRACE_PASSES_DUMP_EACH").is_ok();
+    let dump = left == 0 || baremetal_core::switches::TRACE_PASSES_DUMP_EACH.on();
     if left == 0 {
         super::PASS_ON.store(false, Ordering::Relaxed);
     }
@@ -3282,12 +3282,12 @@ pub(crate) fn log_draw_counts(frame: u64) {
         let mb = |b: u64| b >> 20;
         tracing::info!(frame, idle_frames = n, textures = all.0, textures_mb = mb(all.1), buffers = all.2, buffers_mb = mb(all.3), idle_textures = idle.0, idle_textures_mb = mb(idle.1), idle_buffers = idle.2, idle_buffers_mb = mb(idle.3), never_textures = never.0, never_textures_mb = mb(never.1), never_buffers = never.2, never_buffers_mb = mb(never.3), "heap set: allocations (once over all heaps) no bound table named for that many frames (idle), or ever (never)");
     }
-    if dropped_unmapped > 0 && env_set!("BAREMETAL_TRACE_TARGETS") {
+    if dropped_unmapped > 0 && baremetal_core::switch_on!(baremetal_core::switches::TRACE_TARGETS) {
         let (kinds, top) = with_title(|t| t.host.unmapped_kinds(12)).unwrap_or_default();
         tracing::info!(frame, kinds, ?top, "commands dropped at unmapped title memory so far, by kind");
     }
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {
+    if *TRACE.get_or_init(|| baremetal_core::switches::TRACE_SHADER_CACHE.on()) {
         let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
         let (libraries_cached, libraries_converted) = baremetal_metal::disk::counts();
         tracing::info!(frame, shaders_cached, shaders_translated, libraries_cached, libraries_converted, "native shader cache so far");
@@ -3311,7 +3311,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
 fn debug_depth_always(stages: &[(&'static str, std::sync::Arc<crate::pipeline::Shader>)]) -> Option<bool> {
     static LIST: OnceLock<Vec<(String, bool)>> = OnceLock::new();
     let list = LIST.get_or_init(|| {
-        std::env::var("BAREMETAL_DEBUG_DEPTH_ALWAYS")
+        baremetal_core::switches::DEBUG_DEPTH_ALWAYS.var()
             .map(|v| v.split(',').filter(|h| !h.is_empty()).map(|h| (h.trim_end_matches("+w").to_owned(), h.ends_with("+w"))).collect())
             .unwrap_or_default()
     });
@@ -3332,7 +3332,7 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool
         }
     });
     let console = graphics.as_ref().is_some_and(|g| g.1);
-    if console && env_set!("BAREMETAL_TRACE_BIND") {
+    if console && baremetal_core::switch_on!(baremetal_core::switches::TRACE_BIND) {
         tracing::info!(pipeline = key, ?targets, state = ?graphics.as_ref().map(|g| &g.0), "console pipeline state at its draw");
     }
     let mut graphics = graphics.map(|g| g.0);
@@ -3634,7 +3634,7 @@ pub(crate) fn test_whole_frame_budget() {
 fn debug_fill_input(t: &mut MetalTitle, l: &MetalList) {
     static SPEC: OnceLock<Option<(String, usize, usize, u8)>> = OnceLock::new();
     let Some((hash, slot, entry, byte)) = SPEC.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_DEBUG_FILL_INPUT").ok()?;
+        let v = baremetal_core::switches::DEBUG_FILL_INPUT.var().ok()?;
         let mut parts = v.split(':');
         let (hash, at, byte) = (parts.next()?, parts.next()?, parts.next()?);
         let (slot, entry) = at.split_once('.')?;
@@ -3861,7 +3861,7 @@ pub(crate) fn dispatch_mesh(this: This, groups: [u32; 3], record: Option<u64>) {
 fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, u32)>) {
     use std::sync::atomic::AtomicU64;
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| env_set!("BAREMETAL_TRACE_MESH_COUNTS")) {
+    if !*ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::TRACE_MESH_COUNTS)) {
         return;
     }
     static N: AtomicU64 = AtomicU64::new(0);
@@ -4257,7 +4257,7 @@ static FLOW_DRAW_TEXTURES: Mutex<Vec<FlowTexture>> = Mutex::new(Vec::new());
 fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) {
     static DUMP: OnceLock<Vec<String>> = OnceLock::new();
     let dump = DUMP.get_or_init(|| {
-        std::env::var("BAREMETAL_TRACE_FLOW_DUMP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default()
+        baremetal_core::switches::TRACE_FLOW_DUMP.var().map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default()
     });
     if !hashes.iter().any(|h| dump.iter().any(|d| h.ends_with(d.as_str()))) {
         return;
@@ -4284,7 +4284,7 @@ fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) {
 /// it was encoded, its targets and the views its root parameters name; the pipeline's depth,
 /// stencil, cull and colour state the first time the capture meets it.
 fn trace_flow_draw(t: &MetalTitle, l: &MetalList, state: &str, how: &str) {
-    if !flow_capturing() || !env_set!("BAREMETAL_TRACE_FLOW_DRAWS") {
+    if !flow_capturing() || !baremetal_core::switch_on!(baremetal_core::switches::TRACE_FLOW_DRAWS) {
         return;
     }
     let hdr = l.target_keys.iter().any(|&k| crate::resource::texture_info(k as This).is_some_and(|i| matches!(i.format, 10 | 26)));
@@ -4399,7 +4399,7 @@ fn texel_stats(raw: &[u8], bpp: usize) -> String {
 /// value. Textures smaller than 16 texels a side are left out.
 fn flow_image(address: usize, format: u32, [w, h, _]: [usize; 3], raw: &[u8], bpp: usize) {
     static DIR: OnceLock<Option<String>> = OnceLock::new();
-    let Some(dir) = DIR.get_or_init(|| std::env::var("BAREMETAL_TRACE_FLOW_IMAGES").ok()) else { return };
+    let Some(dir) = DIR.get_or_init(|| baremetal_core::switches::TRACE_FLOW_IMAGES.var().ok()) else { return };
     if w < 16 || h < 16 || raw.len() < w * h * bpp {
         return;
     }
@@ -4556,7 +4556,7 @@ fn flow_snap_target(t: &mut MetalTitle, l: &mut MetalList) {
         return;
     }
     let n = DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
-    let at = AT.get_or_init(|| snap_draws(std::env::var("BAREMETAL_TRACE_FLOW_SNAP_AT").ok().as_deref()));
+    let at = AT.get_or_init(|| snap_draws(baremetal_core::switches::TRACE_FLOW_SNAP_AT.var().ok().as_deref()));
     if !at.contains(&n) {
         return;
     }
@@ -4579,7 +4579,7 @@ fn flow_snapping() -> bool {
 
 fn flow_snap_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| std::env::var("BAREMETAL_TRACE_FLOW_SNAP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default())
+    HASHES.get_or_init(|| baremetal_core::switches::TRACE_FLOW_SNAP.var().map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default())
 }
 
 /// Claim a compute hash once, independently of the draw counter and `_SNAP_AT`.
@@ -4759,7 +4759,7 @@ fn flow_present() {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LEFT: AtomicU32 = AtomicU32::new(u32::MAX);
     let Some((after, frames)) = *OPTIONS.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_FLOW").ok()?;
+        let v = baremetal_core::switches::TRACE_FLOW.var().ok()?;
         let mut parts = v.split(',');
         let after = parts.next()?.parse().ok()?;
         Some((after, parts.next().and_then(|f| f.parse().ok()).unwrap_or(2)))
@@ -4771,7 +4771,7 @@ fn flow_present() {
     }
     // `BAREMETAL_TRACE_FLOW_WHEN=<file>`: the capture also waits for that file (removed as it starts).
     static WHEN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let when = WHEN.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_FLOW_WHEN").map(Into::into)).as_deref();
+    let when = WHEN.get_or_init(|| baremetal_core::switches::TRACE_FLOW_WHEN.var_os().map(Into::into)).as_deref();
     match LEFT.load(Ordering::Relaxed) {
         u32::MAX if !flow_due(when) => {}
         u32::MAX => {
@@ -4923,7 +4923,7 @@ fn trace_flow_compute(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8, usiz
     // `BAREMETAL_TRACE_FLOW_TEXTURES=<hash>,...`: every texture these shaders name is read back
     // with the draws' ("flow: late draw texture").
     static NOTE: OnceLock<Vec<String>> = OnceLock::new();
-    let note = NOTE.get_or_init(|| std::env::var("BAREMETAL_TRACE_FLOW_TEXTURES").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default());
+    let note = NOTE.get_or_init(|| baremetal_core::switches::TRACE_FLOW_TEXTURES.var().map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default());
     if hashes.iter().any(|h| note.iter().any(|d| h.ends_with(d.as_str()))) {
         let mut seen = FLOW_DRAW_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
         for (_, texture) in views.iter().filter_map(|v| flow_texture_view(v)) {
@@ -4976,7 +4976,7 @@ fn refused_why(p: &Pipe<Metal>) -> &'static str {
 /// holds them now. Off unless set.
 fn trace_rect_drop(l: &MetalList, first: u32, how: &str) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if !env_set!("BAREMETAL_TRACE_RECTS") || N.fetch_add(1, Ordering::Relaxed) >= 16 {
+    if !baremetal_core::switch_on!(baremetal_core::switches::TRACE_RECTS) || N.fetch_add(1, Ordering::Relaxed) >= 16 {
         return;
     }
     let indices = l.list.index_buffer().map(|(at, size, wide)| {
@@ -5015,7 +5015,7 @@ fn stage_hashes(pipeline: usize) -> Vec<String> {
 fn skipped_pipeline_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        crate::pipeline::parse_skip_hashes(&std::env::var("BAREMETAL_SKIP_PIPELINES").unwrap_or_default())
+        crate::pipeline::parse_skip_hashes(&baremetal_core::switches::SKIP_PIPELINES.var().unwrap_or_default())
     })
 }
 
@@ -5339,7 +5339,7 @@ fn root_traced(pipeline: usize) -> Option<Vec<String>> {
 
 fn root_trace_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| skip_hashes(&std::env::var("BAREMETAL_TRACE_ROOT_MEMORY").unwrap_or_default()))
+    HASHES.get_or_init(|| skip_hashes(&baremetal_core::switches::TRACE_ROOT_MEMORY.var().unwrap_or_default()))
 }
 
 /// `BAREMETAL_TRACE_ROOT_MEMORY` also logs the first 400 draws' arguments of those pipelines
@@ -5376,8 +5376,8 @@ fn root_mapped(covered: impl Fn(u64) -> bool, most: u64) -> u64 {
 fn skipping() -> Option<&'static [String]> {
     static SKIP: OnceLock<(Vec<String>, bool)> = OnceLock::new();
     let (hashes, alternate) = SKIP.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_SKIP_DRAWS").unwrap_or_default();
-        (skip_hashes(&v), env_set!("BAREMETAL_SKIP_DRAWS_ALTERNATE"))
+        let v = baremetal_core::switches::SKIP_DRAWS.var().unwrap_or_default();
+        (skip_hashes(&v), baremetal_core::switch_on!(baremetal_core::switches::SKIP_DRAWS_ALTERNATE))
     });
     (!hashes.is_empty() && (!alternate || PRESENTS.load(Ordering::Relaxed) % 2 == 0)).then_some(&hashes[..])
 }
@@ -5494,7 +5494,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         }
     }
     // Debugging: only indexed draws (the content), not the boot passes.
-    if env_set!("BAREMETAL_DEBUG_ONLY_INDEXED") {
+    if baremetal_core::switch_on!(baremetal_core::switches::DEBUG_ONLY_INDEXED) {
         return;
     }
     if super::list_local::try_draw_instanced(this, vertices, instances, first, first_instance) {
@@ -5507,7 +5507,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         }
         if let Some(rect) = made {
-            if rect && env_set!("BAREMETAL_TRACE_RECTS") {
+            if rect && baremetal_core::switch_on!(baremetal_core::switches::TRACE_RECTS) {
                 static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap();
                 if seen.iter().filter(|&&p| p == l.pipeline as usize).count() < 3 {
@@ -6305,7 +6305,7 @@ pub(crate) fn copy_texture_region(
 
 /// A bottom-of-pipe value write of `value`, `bytes` long.
 pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) -> bool {
-    if env_set!("BAREMETAL_TRACE_WRITES") {
+    if baremetal_core::switch_on!(baremetal_core::switches::TRACE_WRITES) {
         let inside = pools().resolve(address, bytes as u64).is_some();
         tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
     }
@@ -6314,7 +6314,7 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
 
 /// A wait for a memory value, recorded at the current position of the list.
 pub(crate) fn wait_value(this: This, w: Wait) {
-    if env_set!("BAREMETAL_TRACE_WRITES") {
+    if baremetal_core::switch_on!(baremetal_core::switches::TRACE_WRITES) {
         tracing::warn!("list wait at {:#x} cmp {} ref {:#x}, list {this:p}", w.address, w.comparison, w.reference);
     }
     with_plain_list(this, |l| l.wait(w));

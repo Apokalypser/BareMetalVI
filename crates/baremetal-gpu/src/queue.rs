@@ -633,7 +633,7 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
 fn shown_plane(found: &[Vec<This>]) -> usize {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
-        std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
+        baremetal_core::switches::PRESENT_PLANE.var().ok().and_then(|v| v.parse().ok())
     });
     let areas: Vec<u64> = found
         .iter()
@@ -767,7 +767,7 @@ extern "system" fn present(
     {
         baremetal_platform::thread::promote_frame_thread();
         let found = plane_resources(planes, plane_parameters);
-        let want = std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok());
+        let want = baremetal_core::switches::PRESENT_PLANE.var().ok().and_then(|v| v.parse().ok());
         let shown: Vec<This> =
             planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
         crate::native::glue::present(this, &shown);

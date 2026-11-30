@@ -51,7 +51,7 @@ const MAX_LINES: u64 = 400;
 fn every() -> Option<u64> {
     static EVERY: OnceLock<Option<u64>> = OnceLock::new();
     *EVERY.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_IC").ok()?;
+        let v = baremetal_core::switches::TRACE_IC.var().ok()?;
         if v == "0" || v.is_empty() {
             return None;
         }

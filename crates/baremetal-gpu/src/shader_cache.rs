@@ -71,7 +71,7 @@ pub(crate) fn native_cache_paths(
 /// beside the build folders so unchanged DXIL stays warm across translator changes. Does nothing
 /// with `BAREMETAL_NO_SHADER_CACHE` set. `None` if it is off or the folder cannot be opened.
 pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
-    if std::env::var_os("BAREMETAL_NO_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
+    if baremetal_core::switches::NO_SHADER_CACHE.on() {
         tracing::info!("native shader cache off (BAREMETAL_NO_SHADER_CACHE)");
         return None;
     }
@@ -267,7 +267,7 @@ fn key(translator: &str, encoding: &[u8], limit: u32, switches: &str) -> [u8; 32
 /// `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides.
 fn atomic_locks() -> bool {
     static LOCKS: OnceLock<bool> = OnceLock::new();
-    *LOCKS.get_or_init(|| match std::env::var("BAREMETAL_ATOMIC_LOCKS").as_deref() {
+    *LOCKS.get_or_init(|| match baremetal_core::switches::ATOMIC_LOCKS.var().as_deref() {
         Ok("0") => false,
         Ok("1") => true,
         _ => under_wine(),
@@ -279,7 +279,7 @@ fn atomic_locks() -> bool {
 /// `BAREMETAL_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("BAREMETAL_BIAS_AS_GRADIENTS").as_deref() {
+    *ON.get_or_init(|| match baremetal_core::switches::BIAS_AS_GRADIENTS.var().as_deref() {
         Ok("0") => false,
         Ok("1") => true,
         _ => under_wine(),
@@ -291,7 +291,7 @@ fn bias_as_gradients() -> bool {
 /// `BAREMETAL_NARROW_WAVES=0` or `1` overrides.
 fn narrow_waves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("BAREMETAL_NARROW_WAVES").as_deref() {
+    *ON.get_or_init(|| match baremetal_core::switches::NARROW_WAVES.var().as_deref() {
         Ok("0") => false,
         Ok("1") => true,
         _ => under_wine(),

@@ -25,7 +25,7 @@ pub(crate) fn on() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_DESCRIPTORS").is_some())
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_DESCRIPTORS.is_set())
 }
 
 /// `BAREMETAL_TRACE_DESCRIPTORS=sites`: also the title's store sites, through the write watch of
@@ -33,7 +33,7 @@ pub(crate) fn on() -> bool {
 #[cfg(target_os = "macos")]
 pub(crate) fn sites() -> bool {
     static SITES: OnceLock<bool> = OnceLock::new();
-    *SITES.get_or_init(|| std::env::var("BAREMETAL_TRACE_DESCRIPTORS").is_ok_and(|v| v == "sites"))
+    *SITES.get_or_init(|| baremetal_core::switches::TRACE_DESCRIPTORS.var().is_ok_and(|v| v == "sites"))
 }
 
 /// One heap's records checked and found changed.

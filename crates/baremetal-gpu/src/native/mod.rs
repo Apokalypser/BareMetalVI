@@ -13,16 +13,6 @@
 //! the one instance the title-facing objects call, and its [`pool_observer`] is what the runtime's
 //! physical-memory observer forwards to.
 
-/// Whether environment variable `$name` is set, read once per call site (draws ask per draw).
-/// For an on/off switch use `baremetal_core::env_on!` instead: it reads `1` (any non-zero number)
-/// as on, `0`, empty and unset as off, and warns once on any other value (#276).
-macro_rules! env_set {
-    ($name:literal) => {{
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os($name).is_some())
-    }};
-}
-
 /// Whether the pass trace's window is open (`BAREMETAL_TRACE_PASSES`, see `glue::pass_present`):
 /// false unless that variable is set, so every pass-trace line costs one relaxed load otherwise.
 static PASS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

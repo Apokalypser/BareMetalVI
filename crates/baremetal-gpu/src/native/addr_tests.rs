@@ -226,7 +226,7 @@ pub(super) fn try_translate_native(
 
 pub(super) fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && !baremetal_core::switches::MSC_DYLIB.is_set()
     {
         eprintln!("skipped: Metal Shader Converter not installed");
         return None;
@@ -602,7 +602,7 @@ fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_desc
     meta[0x14] = 2; // Root constants in slot 0.
     let ps = translate(HwStage::Ps, &pixel, &meta);
     use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
         eprintln!("skipped: Metal Shader Converter not installed");
         return;
     }
@@ -708,7 +708,7 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
     use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
         eprintln!("skipped: Metal Shader Converter not installed");
         return;
     }
@@ -766,7 +766,7 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
     use baremetal_metal::msc::DEFAULT_DYLIB;
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
         eprintln!("skipped: Metal Shader Converter not installed");
         return;
     }
@@ -823,7 +823,7 @@ fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
     use baremetal_metal::msc::DEFAULT_DYLIB;
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
+    if !std::path::Path::new(DEFAULT_DYLIB).exists() && !baremetal_core::switches::MSC_DYLIB.is_set() {
         eprintln!("skipped: Metal Shader Converter not installed");
         return;
     }

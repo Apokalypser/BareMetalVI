@@ -71,7 +71,6 @@ mod prewarm;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
-mod switch;
 #[cfg(target_os = "macos")]
 mod variant;
 pub mod native;
@@ -154,3 +153,6 @@ mod read_file_tests {
         assert!(super::read_file(&dir.path().join("missing")).is_err());
     }
 }
+
+#[cfg(test)]
+mod switch_rules_tests;

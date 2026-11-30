@@ -1650,7 +1650,7 @@ mod title_pairs {
     ];
 
     fn folder() -> Option<PathBuf> {
-        let dir = std::env::var_os("BAREMETAL_TITLE_SHADERS").map(PathBuf::from);
+        let dir = baremetal_core::switches::TITLE_SHADERS.var_os().map(PathBuf::from);
         if dir.is_none() {
             eprintln!("skipped: BAREMETAL_TITLE_SHADERS is not set");
         }
@@ -1658,7 +1658,7 @@ mod title_pairs {
     }
 
     fn pairs() -> Vec<(String, String)> {
-        let Some(file) = std::env::var_os("BAREMETAL_TITLE_MESH_PAIRS") else {
+        let Some(file) = baremetal_core::switches::TITLE_MESH_PAIRS.var_os() else {
             return WALLS
                 .iter()
                 .map(|&(m, p)| (m.to_owned(), p.to_owned()))

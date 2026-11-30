@@ -1385,7 +1385,7 @@ const DISPATCH_WAVE32: u32 = 0x8000;
 /// each value once, so one the host does not honour shows.
 pub(crate) fn trace_dispatch_flags() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_DISPATCH_FLAGS").is_some())
+    *TRACE.get_or_init(|| baremetal_core::switches::TRACE_DISPATCH_FLAGS.on())
 }
 
 /// Whether a dispatch with these `DispatchX` flags gives thread counts.
@@ -2696,7 +2696,7 @@ mod tests {
     #[test]
     fn native_dsv_clear_rejects_rectangles_and_unrepresented_views() {
         if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-            && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+            && !baremetal_core::switches::MSC_DYLIB.is_set()
         {
             eprintln!("skipped: Metal Shader Converter not installed");
             return;

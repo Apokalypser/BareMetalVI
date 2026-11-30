@@ -112,7 +112,7 @@ impl Cooldown {
 /// Does nothing when `BAREMETAL_NO_CPU_WARN=1` is set.
 #[cfg(target_os = "macos")]
 pub fn start() {
-    if disabled_by_env(std::env::var_os("BAREMETAL_NO_CPU_WARN").as_deref()) {
+    if disabled_by_env(baremetal_core::switches::NO_CPU_WARN.var_os().as_deref()) {
         return;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
