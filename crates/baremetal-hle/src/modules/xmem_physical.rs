@@ -344,6 +344,24 @@ pub fn aliases(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
     }
 }
 
+/// The view showing title address `at`, its pool page and who made it and the pool (with
+/// `BAREMETAL_TRACE_OWNERS`), as text: `baremetal_gpu::write_log::describe` (#14).
+pub fn describe_view(at: usize) -> String {
+    let physical = physical();
+    let Some((&base, (len, slice))) = physical.views.range(..=at).next_back().filter(|(b, (l, _))| at < *b + *l) else {
+        return format!("{at:#x}: no view");
+    };
+    let k = (at - base) / PAGE;
+    let page = Slice { pool: slice.pool.clone(), index: slice.index + k };
+    let held = Held::view(physical.owners.get(&base).copied(), base, *len, &page);
+    let pool_owner = match slice.pool.owner {
+        Some(o) => format!("pool #{} by {} from {:#x}", o.seq, if o.call.is_empty() { "?" } else { o.call }, o.ret),
+        None => "pool by ?".into(),
+    };
+    let shown = physical.shown.get(&page.key(0)).map(|a| a.as_slice().len()).unwrap_or(0);
+    format!("{at:#x}: {held}; {pool_owner}; shown at {shown}")
+}
+
 /// The addresses of title views showing `pages` (page numbers): writes into
 /// them through our own views must be reported there.
 fn shown_at(pages: &[usize]) -> Vec<usize> {

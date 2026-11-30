@@ -493,7 +493,7 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
         } else {
             String::new()
         };
-        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), own_details = ?crate::write_log::details(lo, hi - lo), ?aliases, ?alias_writes, stores, sites, "stable asset bytes went to zero");
+        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), own_details = ?crate::write_log::details(lo, hi - lo), views = ?std::iter::once(crate::write_log::describe(lo)).chain(alias_pairs.iter().filter(|&&(p, _)| p == lo & !0xffff).map(|&(p, o)| crate::write_log::describe(o + (lo - p)))).collect::<Vec<_>>(), ?aliases, ?alias_writes, stores, sites, "stable asset bytes went to zero");
         // `BAREMETAL_TRACE_ASSET_ZEROING_PASS=1` (with `BAREMETAL_TRACE_PASSES=<dir>,0,<n>` and
         // `BAREMETAL_TRACE_PASSES_KEY=1`): a small zeroing (the 400-byte kind) opens a pass-trace
         // window at the next present, at most three times, so a writer that runs again each frame

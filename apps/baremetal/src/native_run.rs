@@ -519,6 +519,7 @@ fn connect_gpu() {
     baremetal_gpu::native::set_pool_release_hook(baremetal_hle::modules::xmem_physical::let_go_of_pool);
     baremetal_gpu::write_log::set_page_key_lookup(baremetal_hle::modules::xmem_physical::slice_key_at);
     baremetal_gpu::write_log::set_alias_lookup(baremetal_hle::modules::xmem_physical::aliases);
+    baremetal_gpu::write_log::set_describe(baremetal_hle::modules::xmem_physical::describe_view);
 }
 
 /// `baremetal_gpu`'s pool observer behind the runtime's (baremetal-gpu does not know baremetal-hle).

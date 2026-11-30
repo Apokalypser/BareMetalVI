@@ -46,6 +46,18 @@ pub fn aliases(at: u64, len: u64) -> Vec<(u64, u64)> {
     out.into_iter().map(|(a, b)| (a as u64, b as u64)).collect()
 }
 
+static DESCRIBE: OnceLock<fn(usize) -> String> = OnceLock::new();
+
+/// Sets how a title address's view is described (`xmem_physical::describe_view`).
+pub fn set_describe(describe: fn(usize) -> String) {
+    let _ = DESCRIBE.set(describe);
+}
+
+/// The view showing title address `at`, who made it and its pool, as text.
+pub fn describe(at: u64) -> String {
+    DESCRIBE.get().map_or_else(String::new, |d| d(at as usize))
+}
+
 /// Sets how a title address is turned into the physical page it shows.
 pub fn set_page_key_lookup(lookup: fn(usize) -> Option<(usize, usize)>) {
     let _ = KEY_AT.set(lookup);
