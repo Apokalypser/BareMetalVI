@@ -1,7 +1,7 @@
 #!/bin/sh
-# Nightly GPU tests on one team Mac: its own clone, origin/dev only, results posted as one issue comment.
+# Nightly GPU tests on one team Mac: its own clone, origin/main only, results posted as one issue comment.
 #
-# SECURITY: this only ever tests `origin/dev` of BareMetalVI/BareMetalVI. It takes no ref argument and
+# SECURITY: this only ever tests `origin/main` of BareMetalVI/BareMetalVI. It takes no ref argument and
 # refuses to run if the clone's origin is anything else. Pull-request code must never run on a team machine.
 #
 # usage: tools/macos/nightly-gpu.sh [--dry-run]     (--dry-run prints the commands instead of running them)
@@ -29,11 +29,11 @@ die() { echo "nightly-gpu: $*" >&2; exit 1; }
 [ -n "$DRY" ] || { [ "${NIGHTLY_LOCKED:-}" = 1 ] || NIGHTLY_LOCKED=1 exec /usr/bin/lockf -k -t 0 "$LOCK" "$0" "$@"; }
 [ -d "$DIR/.git" ] || run git clone "$REMOTE" "$DIR"
 [ -n "$DRY" ] || [ "$(git -C "$DIR" remote get-url origin)" = "$REMOTE" ] || die "origin of $DIR is not $REMOTE"
-run git -C "$DIR" fetch origin dev || die "fetch failed"
-run git -C "$DIR" checkout --detach origin/dev || die "checkout failed"
-commit=$([ -n "$DRY" ] && echo "<origin/dev>" || git -C "$DIR" rev-parse --short HEAD)
+run git -C "$DIR" fetch origin main || die "fetch failed"
+run git -C "$DIR" checkout --detach origin/main || die "checkout failed"
+commit=$([ -n "$DRY" ] && echo "<origin/main>" || git -C "$DIR" rev-parse --short HEAD)
 start=$(date +%s)
-msg="Nightly GPU tests on origin/dev $commit:"
+msg="Nightly GPU tests on origin/main $commit:"
 for pkg in baremetal-gpu baremetal-metal; do
     log="$DIR/nightly-$pkg.log"
     # --nocapture so that the "skipped:" notes of passing tests reach the log.
