@@ -1403,6 +1403,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
+    /// Pays on the CPU the value writes of lists that will never reach the GPU (their queue has
+    /// no backend queue): as for a submission that never committed ([`Self::execute`]), no GPU
+    /// work of theirs is in flight, and a waiter on one has no other way to go on (#80, #532).
+    pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
+        let mut paid = 0usize;
+        for c in lists.iter().flat_map(|l| &l.cmds) {
+            let Cmd::Fill { dst, len, value } = c else { continue };
+            match self.resolve_or_alias(*dst, *len as u64) {
+                Ok((_, ptr)) => {
+                    // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    paid += 1;
+                }
+                Err(e) => lost_fill(c, &e),
+            }
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        paid
+    }
+
     /// Resolves the mapped prefix of `[addr, addr + len)` for a hardware vertex or index buffer
     /// view: uses the pool buffer directly when all mapped pages of the view follow linearly in one
     /// pool, wraps the title's own virtual pages via [`Self::title_alias`] when the mapped prefix
