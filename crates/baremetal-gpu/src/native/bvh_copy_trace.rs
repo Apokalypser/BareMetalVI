@@ -14,12 +14,18 @@
 //! program's hash.
 //!
 //! What it does: right after each such dispatch, the host copies on the GPU, in queue order, the
-//! first 16 bytes of the source and of the destination into a small texture of its own. Two
-//! presents later (the GPU is done with that frame) it reads them back and decides:
-//! - **copy**: the destination now starts with the source's first two header dwords. The copy
-//!   covers `dword 1 * 64 + 64` bytes (the copy program reads its length that way, #227). The
-//!   line gives the source, the destination range, the size the title last reported for that
-//!   source, and every known structure the range overlaps.
+//! first 16 bytes of the source and of the destination into a small texture of its own. From two
+//! presents later it reads them back (a snapshot that has not landed yet is tried again for up to
+//! [`RETRY_PRESENTS`] presents) and decides:
+//! - **in-place**: the source and the destination are one address. Not a copy between
+//!   structures: no size and no overlap check. In the first world load all of `c42a31951201f9a0`'s
+//!   dispatches were of this kind.
+//! - **record**: the source is not 256-byte aligned, so it is not a structure (D3D12 aligns them to
+//!   256 bytes). Logged with both heads, nothing else.
+//! - **copy**: between two aligned addresses, and the destination now starts with the source's first
+//!   two header dwords. The copy covers `dword 1 * 64 + 64` bytes (the copy program reads its
+//!   length that way, #227). The line gives the source, the destination range, the size the title
+//!   last reported for that source, and every known structure the range overlaps.
 //! - **info**: anything else. The first qword of the destination is the reported size, kept per
 //!   source for the copies that follow.
 //!
@@ -46,6 +52,10 @@ const MAX_OVERFLOW_LINES: u64 = 1000;
 const MAX_PENDING: usize = 1024;
 /// Known structures at most; past it the oldest are forgotten.
 const MAX_STRUCTURES: usize = 1 << 16;
+/// Presents a snapshot that has not landed is read again for, from its own present on.
+const RETRY_PRESENTS: u64 = 30;
+/// D3D12 places ray-tracing structures on 256-byte boundaries.
+const STRUCTURE_ALIGN: u64 = 256;
 
 /// Whether a pipeline's root views have the copy shape: a root SRV in parameter 0 and a root UAV
 /// in parameter 1, and no other root view.
@@ -151,20 +161,29 @@ impl Structures {
 /// What a dispatch of the copy shape turned out to be, from the heads read back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
+    /// The source and the destination are one address.
+    InPlace,
+    /// The source is not a structure's address.
+    Record,
     /// The destination starts with the source's header: `size` bytes copied.
     Copy { size: u64 },
     /// A post-build size written to the destination.
     Info { reported: u64 },
 }
 
-/// Classifies one dispatch from the first dwords of its source and destination after it ran.
-pub(crate) fn classify(src: &[u32], dst: &[u32]) -> Option<Kind> {
+/// Classifies one dispatch from its source and destination addresses and their first dwords
+/// after it ran.
+pub(crate) fn classify(src_at: u64, dst_at: u64, src: &[u32], dst: &[u32]) -> Option<Kind> {
     let (Some(&s0), Some(&s1), Some(&d0), Some(&d1)) =
         (src.first(), src.get(1), dst.first(), dst.get(1))
     else {
         return None;
     };
-    Some(if [s0, s1] == [d0, d1] {
+    Some(if src_at == dst_at {
+        Kind::InPlace
+    } else if !src_at.is_multiple_of(STRUCTURE_ALIGN) {
+        Kind::Record
+    } else if [s0, s1] == [d0, d1] && dst_at.is_multiple_of(STRUCTURE_ALIGN) {
         Kind::Copy {
             size: header_size(s1),
         }
@@ -215,6 +234,8 @@ mod hooks {
         reported: std::collections::HashMap<u64, (u64, u64)>,
         copies: u64,
         infos: u64,
+        in_place: u64,
+        records: u64,
         overflows: u64,
         unsampled: u64,
         unreadable: u64,
@@ -335,10 +356,9 @@ mod hooks {
         let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let st = guard.get_or_insert_with(State::default);
-        let (done, keep): (Vec<Snap>, Vec<Snap>) = std::mem::take(&mut st.snaps)
+        let (done, mut keep): (Vec<Snap>, Vec<Snap>) = std::mem::take(&mut st.snaps)
             .into_iter()
             .partition(|s| s.frame + 2 <= frame);
-        st.snaps = keep;
         for s in done {
             let mut raw = vec![0u8; ROW_WORDS * 4 * 2];
             let n = raw.len();
@@ -347,6 +367,10 @@ mod hooks {
                 .read_texture(&s.tex, 0, 0, &mut raw, ROW_WORDS * 4, n);
             let (src, src_landed) = row_words(&raw, 0, s.skip[0]);
             let (dst, dst_landed) = row_words(&raw, 1, s.skip[1]);
+            if (!src_landed || !dst_landed) && s.frame + RETRY_PRESENTS > frame {
+                keep.push(s);
+                continue;
+            }
             if !src_landed || !dst_landed {
                 st.unreadable += 1;
                 log_line(&format!(
@@ -355,7 +379,28 @@ mod hooks {
                 ));
                 continue;
             }
-            match classify(&src, &dst) {
+            match classify(s.src, s.dst, &src, &dst) {
+                Some(kind @ (Kind::InPlace | Kind::Record)) => {
+                    let what = if kind == Kind::InPlace {
+                        st.in_place += 1;
+                        "in-place"
+                    } else {
+                        st.records += 1;
+                        "record"
+                    };
+                    log_line(&format!(
+                        "{what} frame={} seq={} program={} how={} src={:#x} src_head={:08x?} dst={:#x} dst_head={:08x?} constants={:x?}",
+                        s.frame,
+                        s.seq,
+                        s.program,
+                        s.how,
+                        s.src,
+                        &src[..4],
+                        s.dst,
+                        &dst[..4],
+                        s.constants
+                    ));
+                }
                 Some(Kind::Info { reported }) => {
                     st.infos += 1;
                     st.reported.insert(s.src, (reported, s.frame));
@@ -436,11 +481,16 @@ mod hooks {
                 None => {}
             }
         }
-        if frame.is_multiple_of(300) && st.copies + st.infos + st.unsampled > 0 {
+        st.snaps = keep;
+        if frame.is_multiple_of(300)
+            && st.copies + st.infos + st.in_place + st.records + st.unsampled + st.unreadable > 0
+        {
             tracing::info!(
                 frame,
                 copies = st.copies,
                 infos = st.infos,
+                in_place = st.in_place,
+                records = st.records,
                 overflows = st.overflows,
                 unsampled = st.unsampled,
                 unreadable = st.unreadable,
@@ -507,21 +557,55 @@ mod tests {
 
     #[test]
     fn heads_tell_a_copy_from_a_reported_size() {
+        let (a, b) = (0xa71d_0fd00, 0xa72c_1b000);
         assert_eq!(
-            classify(&[0xaa, 5, 1, 2], &[0xaa, 5, 9, 9]),
+            classify(a, b, &[0xaa, 5, 1, 2], &[0xaa, 5, 9, 9]),
             Some(Kind::Copy {
                 size: header_size(5)
             })
         );
         assert_eq!(
-            classify(&[0xaa, 5], &[0x1c0, 0]),
+            classify(a, b, &[0xaa, 5], &[0x1c0, 0]),
             Some(Kind::Info { reported: 0x1c0 })
         );
         assert_eq!(
-            classify(&[0xaa, 5], &[0, 1]),
+            classify(a, 0xd2d_190108, &[0xaa, 5], &[0, 1]),
             Some(Kind::Info { reported: 1 << 32 })
         );
-        assert_eq!(classify(&[0xaa], &[0xaa, 5]), None);
+        // The same head at an unaligned destination is no structure copy either.
+        assert_eq!(
+            classify(a, b + 8, &[0xaa, 5], &[0xaa, 5]),
+            Some(Kind::Info {
+                reported: 5 << 32 | 0xaa
+            })
+        );
+        assert_eq!(classify(a, b, &[0xaa], &[0xaa, 5]), None);
+    }
+
+    /// In the first world load (#496) the copy program ran in place, source and destination one
+    /// address, so every dispatch's destination "started with the source's header" and was taken
+    /// for a copy of `dword 1 * 64 + 64` bytes: 2 GiB for one header. Another program copied a
+    /// 16-byte record from an unaligned address, whose dword 1 is a float.
+    #[test]
+    fn in_place_runs_and_unaligned_records_are_not_copies() {
+        assert_eq!(
+            classify(
+                0xa71d_5e500,
+                0xa71d_5e500,
+                &[0x8004_0006, 0x01f1_03e5],
+                &[0x8004_0006, 0x01f1_03e5]
+            ),
+            Some(Kind::InPlace)
+        );
+        assert_eq!(
+            classify(
+                0xa6a5_4780c,
+                0xd2d1_90100,
+                &[0x20e, 0xfd7a_9a31],
+                &[0x20e, 0xfd7a_9a31]
+            ),
+            Some(Kind::Record)
+        );
     }
 
     fn at(size: u64, head: [u32; 2], frame: u64) -> Structure {

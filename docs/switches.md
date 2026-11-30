@@ -690,14 +690,16 @@ Off. It has no effect unless `BAREMETAL_BVH_BUILDER=1`.
 
 ## What it logs
 
-Six of the builder's 52 compute programs take a root SRV in parameter 0, a root UAV in parameter 1 and root constants. That is the shape of a structure copy and of a post-build size write. After each dispatch of one of them, the host copies the first 16 bytes of the source and of the destination on the GPU, in queue order. Two presents later it reads them back and logs one line:
+Six of the builder's 52 compute programs take a root SRV in parameter 0, a root UAV in parameter 1 and root constants. That is the shape of a structure copy and of a post-build size write. After each dispatch of one of them, the host copies the first 16 bytes of the source and of the destination on the GPU, in queue order. From two presents later it reads them back (a snapshot that has not landed yet is tried again for up to 30 presents) and logs one line:
 
-- `copy`: the destination starts with the source's header. The line gives the source, the copied size (header dword 1 times 64, plus 64), the destination range, the size the title last reported for that source, and every known structure the range meets.
+- `in-place`: the source and the destination are one address. No size and no overlap check.
+- `record`: the source is not 256-byte aligned, so it is not a structure. Both heads are logged.
+- `copy`: between two 256-byte aligned addresses, and the destination starts with the source's header. The line gives the source, the copied size (header dword 1 times 64, plus 64), the destination range, the size the title last reported for that source, and every known structure the range meets.
 - `info`: a post-build size. The first qword of the destination is the reported size. It is kept for later copies of the same source.
 - `overflow` (a warning): a copy larger than the size last reported for its source, or a copy that meets another known structure. Each structure it meets is `intact` (its header reads as before) or `changed`.
-- `unread`: a snapshot copy did not land (the address had no mapping).
+- `unread`: a snapshot copy did not land within 30 presents.
 
-Known structures are the sources and destinations seen so far. A summary line every 300 presents counts copies, infos, overflows and snapshots not taken.
+Known structures are the sources and destinations seen so far. A summary line every 300 presents counts each kind, the overflows and the snapshots not taken or not read.
 
 Done for #496 when a few world loads show no `overflow` line.
 
