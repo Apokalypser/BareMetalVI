@@ -1936,6 +1936,7 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             super::host::ClearTarget::Buffer(addr, len) => {
                 let bytes = values[0].to_le_bytes();
                 if bytes.iter().all(|&b| b == bytes[0]) {
+                    super::shared_trace::note_copy(addr, len as u64);
                     l.list.fill(addr, len, bytes[0]);
                 } else {
                     warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");

@@ -155,6 +155,43 @@ fn log_static_stores(n: u64, faults: &[(u64, u64, u64)]) {
     }
 }
 
+/// The compute programs recorded in the frame being collected and the two before, for
+/// `SHAREDZERO present=<n> range=<addr>+<len> new=<programs of the last two frames the one
+/// before did not record>`: logged at the first present that finds one of [`STATICS`] with its
+/// first 16 bytes zero (#14: the beam's meshes lose their first 400 bytes, and no title or host
+/// store, DirectStorage read, copy or table unordered-access view writes them).
+static FRAME_PROGS: Mutex<[std::collections::BTreeSet<String>; 3]> = Mutex::new([const { std::collections::BTreeSet::new() }; 3]);
+
+fn frame_prog(prog: &str) {
+    let mut f = FRAME_PROGS.lock().unwrap_or_else(|e| e.into_inner());
+    if !f[0].contains(prog) {
+        f[0].insert(prog.to_owned());
+    }
+}
+
+/// At each present: the zero headers among [`STATICS`] (`zeroed` holds those already logged),
+/// then the frame sets move on.
+fn check_zero_heads(n: u64, zeroed: &mut std::collections::HashSet<u64>) {
+    let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut f = FRAME_PROGS.lock().unwrap_or_else(|e| e.into_inner());
+    for (a, l) in statics {
+        let mut b = [0u8; 16];
+        if !super::safe_read(a as *const u8, &mut b) {
+            continue;
+        }
+        if b.iter().all(|&x| x == 0) {
+            if zeroed.insert(a) {
+                let new: Vec<&String> = f[0].union(&f[1]).filter(|p| !f[2].contains(*p)).collect();
+                eprintln!("SHAREDZERO present={n} range={a:#x}+{l} new={new:?} frame={:?}", f[0]);
+            }
+        } else {
+            zeroed.remove(&a);
+        }
+    }
+    f.rotate_right(1);
+    f[0].clear();
+}
+
 /// Notes `[addr, addr + len)` against the `1.4` ranges (`len` 0, a root view's: its first byte).
 fn note_static_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
     let len = len.max(1);
@@ -430,6 +467,7 @@ pub(super) fn note_dropped(t: &MetalTitle, l: &MetalList, why: &str) {
     }
     let hashes = super::glue::stage_hashes(l.pipeline);
     let prog = format!("{}:{why}", hashes.first().map_or("?", |h| short(h)));
+    frame_prog(&prog);
     let limits: Vec<(u8, usize)> = (0..8).map(|s| (s, 128)).collect();
     let bufs = t.host.table_buffers(l.list.compute_args(), &limits);
     if note_writes("cs-dropped", &prog, l.list.compute_args(), &bufs) {
@@ -447,6 +485,7 @@ pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8
     let hashes = super::glue::stage_hashes(l.pipeline);
     {
         let prog = hashes.first().map_or("?", |h| short(h));
+        frame_prog(prog);
         let bufs = t.host.table_buffers(l.list.compute_args(), entries.unwrap_or_default());
         if note_writes("cs", prog, l.list.compute_args(), &bufs) {
             note_slots(prog, &bufs);
@@ -567,6 +606,10 @@ pub(super) fn present(t: &mut MetalTitle) {
     let Some(c) = config() else { return };
     let start = *START.get_or_init(std::time::Instant::now);
     let n = N.fetch_add(1, Ordering::Relaxed);
+    {
+        static ZEROED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        check_zero_heads(n, ZEROED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default());
+    }
     let dumped = DUMPED.swap(false, Ordering::Relaxed);
     if !COLLECTING.swap(true, Ordering::Relaxed) {
         // The first present: no frame collected yet.
