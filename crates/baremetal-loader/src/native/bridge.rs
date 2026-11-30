@@ -36,6 +36,11 @@ use super::teb::{self, OFF_HOST_TSD};
 /// implements it; native x86-64 macOS does too.
 pub(crate) const SET_GS_BASE: u32 = 0x300_0003;
 
+/// How far below its `rbp` `baremetal_bridge_to_host` keeps the title's `rcx` (`rdx` is the
+/// next qword up): six pushes and `sub rsp, 0x100`, slot `[rsp + 0x30]`. The thread dump reads
+/// the arguments there (`bridge_frame_keeps_rcx_and_rdx_where_the_dump_reads_them`).
+pub(crate) const RCX_BELOW_RBP: usize = 0x100;
+
 core::arch::global_asm!(
     ".p2align 4",
     ".globl _baremetal_bridge_to_host",
@@ -48,7 +53,7 @@ core::arch::global_asm!(
     "push r12",
     "push r13",
     "push r14",
-    "sub rsp, 0x110",
+    "sub rsp, 0x100",
     // The four register arguments, then the registers Windows keeps for us.
     "mov [rsp + 0x30], rcx",
     "mov [rsp + 0x38], rdx",
@@ -116,8 +121,9 @@ core::arch::global_asm!(
     "xor eax, eax",
     "call r13",
     "mov r13, rax",
-    // A float result: `trace_ret` and the GS switch may clobber xmm0 (#492).
-    "movaps [rsp + 0x100], xmm0",
+    // A float result: `trace_ret` and the GS switch may clobber xmm0 (#492). It is kept
+    // where the stack arguments were: dead now, and `trace_ret` takes none.
+    "movaps [rsp], xmm0",
     "mov qword ptr [r12 + {in_host}], 0",
     "test r14, 1",
     "jz 8f",
@@ -133,7 +139,7 @@ core::arch::global_asm!(
     "mov eax, {set_gs}",
     "syscall",
     "mov rax, r13",
-    "movaps xmm0, [rsp + 0x100]",
+    "movaps xmm0, [rsp]",
     "movaps xmm6, [rsp + 0x50]",
     "movaps xmm7, [rsp + 0x60]",
     "movaps xmm8, [rsp + 0x70]",
@@ -144,7 +150,7 @@ core::arch::global_asm!(
     "movaps xmm13, [rsp + 0xC0]",
     "movaps xmm14, [rsp + 0xD0]",
     "movaps xmm15, [rsp + 0xE0]",
-    "add rsp, 0x110",
+    "add rsp, 0x100",
     "pop r14",
     "pop r13",
     "pop r12",
@@ -409,8 +415,9 @@ pub(crate) fn traced_name(context: usize) -> Option<(&'static str, &'static str,
 }
 
 extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, start: u64, args: *const u64) {
-    // The System V ABI lets this clobber xmm0, and logging or formatting may; in tests it
-    // always does, so the stub's save of a float result is checked (#492).
+    // The System V ABI lets this clobber xmm0, and its own code does today (without this, the
+    // #492 test still fails if the stub's save is removed). A guard: in tests xmm0 is always
+    // clobbered here, so the test keeps checking the save if this function stops clobbering it.
     #[cfg(test)]
     // SAFETY: overwrites a register the ABI leaves to the callee.
     unsafe {
@@ -907,6 +914,35 @@ mod tests {
             "pop rbx",
             "ret",
         )
+    }
+
+    use std::sync::atomic::AtomicUsize;
+
+    static SEEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    /// Records the qwords where the thread dump looks for the title's `rcx` and `rdx`.
+    extern "C" fn read_spilled_args() -> usize {
+        // SAFETY: in a host call the TEB holds the bridge's `rbp`, and its frame is below it.
+        unsafe {
+            let rbp = teb::current().add(teb::OFF_IN_HOST_RBP).cast::<usize>();
+            for (i, seen) in SEEN.iter().enumerate() {
+                let at = (rbp.read() - RCX_BELOW_RBP + 8 * i) as *const usize;
+                seen.store(at.read(), Ordering::Relaxed);
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn bridge_frame_keeps_rcx_and_rdx_where_the_dump_reads_them() {
+        let mut block = StubBlock::new(1).unwrap();
+        let target = read_spilled_args as *const () as usize;
+        let stub = block.emit(target, 0, false).unwrap();
+        block.seal().unwrap();
+        // SAFETY: the stub bridges to a host function that ignores its arguments.
+        unsafe { call_win64(stub, &[0x1234, 0x5678]) };
+        let seen = SEEN.each_ref().map(|s| s.load(Ordering::Relaxed));
+        assert_eq!(seen, [0x1234, 0x5678]);
     }
 
     #[test]
