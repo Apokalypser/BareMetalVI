@@ -571,6 +571,13 @@ impl Metal {
         })
     }
 
+    /// A test backend with both a Metal device and a working shader converter.
+    pub fn for_shader_test() -> Option<Self> {
+        let metal = crate::msc::test_resource(Self::new())?;
+        crate::msc::test_resource(metal.msc())?;
+        Some(metal)
+    }
+
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
         self.msc.as_deref().map_err(Clone::clone)
     }
@@ -1200,7 +1207,7 @@ mod tests {
             crate::msc::skip_or_fail("Metal Shader Converter not installed");
             return None;
         }
-        Some(Metal::new().unwrap())
+        Metal::for_shader_test()
     }
 
     /// Three arrays in one zero-copy buffer: a, b, c.

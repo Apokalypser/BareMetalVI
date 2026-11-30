@@ -66,7 +66,7 @@ fn host() -> Option<Host> {
         baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
-    Some(Host::new(Metal::new().unwrap()))
+    Some(Host::new(Metal::for_shader_test()?))
 }
 
 #[test]

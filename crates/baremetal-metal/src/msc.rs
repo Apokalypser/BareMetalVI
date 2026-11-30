@@ -235,6 +235,13 @@ pub fn test_resource<T>(resource: Result<T, impl AsRef<str>>) -> Option<T> {
     resource.inspect_err(|error| skip_or_fail(error.as_ref())).ok()
 }
 
+/// The converter for shader tests. Probe the configured library once per test process, including
+/// overrides that the dynamic loader resolves by name. Each caller applies the current skip policy.
+pub fn converter_for_test() -> Option<&'static Msc> {
+    static CONVERTER: std::sync::OnceLock<Result<Msc, String>> = std::sync::OnceLock::new();
+    test_resource(CONVERTER.get_or_init(Msc::try_open_default).as_ref())
+}
+
 /// Where Apple's installer puts the converter (universal binary); `BAREMETAL_MSC_DYLIB` overrides.
 pub const DEFAULT_DYLIB: &str = "/usr/local/lib/libmetalirconverter.dylib";
 

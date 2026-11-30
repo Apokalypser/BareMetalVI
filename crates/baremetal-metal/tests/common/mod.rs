@@ -13,7 +13,7 @@ pub fn backend() -> Option<Metal> {
         baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
-    Some(Metal::new().unwrap())
+    Metal::for_shader_test()
 }
 
 /// The residency modes every heap test runs in: a set per heap with pool buffers named by the
