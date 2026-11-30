@@ -126,6 +126,47 @@ fn a_tiled_title_texture_is_detiled_into_the_host_texture() {
     }
 }
 
+/// A single-mip linear texture over a pool sees CPU writes through its Metal buffer backing,
+/// without another detile/upload pass.
+#[test]
+fn a_linear_single_mip_texture_reads_title_memory_directly() {
+    let Some(pool) = pool(9102, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let key = res as usize;
+    let _over_memory =
+        super::super::textures::switch::force(super::super::textures::switch::TEXTURE_OVER_MEMORY);
+
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_textures();
+        assert_eq!(
+            t.uploads_of(key),
+            0,
+            "a buffer-backed texture needs no detile or upload"
+        );
+    });
+    let initial = read_mip(key, 0, 64, 32);
+    assert_eq!(initial[..4], texel(0, 0, 0));
+
+    pool.write(0, &vec![0x5Au8; info.size]);
+    let updated = read_mip(key, 0, 64, 32);
+    assert_eq!(
+        updated[..4],
+        [0x5A; 4],
+        "the Metal texture shares the pool buffer's bytes"
+    );
+    with_title(|t| {
+        assert_eq!(
+            t.uploads_of(key),
+            0,
+            "CPU writes are visible without another upload"
+        )
+    });
+    glue::resource_released(res);
+}
+
 /// `BAREMETAL_TEXTURE_DROP_TOP_MIP`: a host texture made without the top level receives the title's
 /// level 1 as its level 0, and so on down the chain.
 #[test]

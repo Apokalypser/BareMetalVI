@@ -2033,7 +2033,13 @@ impl ResourceBackend for Metal {
     }
 
     fn texture_bytes(&self, t: &Texture) -> u64 {
-        MTLResource::allocatedSize(&*t.tex) as u64
+        // Buffer-backed textures share title pool memory, whose Metal allocation is already
+        // counted with the pool buffer. Counting it again as a texture exaggerates copies.
+        if t.tex.buffer().is_some() {
+            0
+        } else {
+            MTLResource::allocatedSize(&*t.tex) as u64
+        }
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {

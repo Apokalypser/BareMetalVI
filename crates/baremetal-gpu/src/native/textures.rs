@@ -24,11 +24,11 @@ use super::host::NativeHost;
 use super::memory::PoolTable;
 use super::list::NativeList;
 use super::title::Title;
+use baremetal_backend::resources::*;
+use baremetal_formats::texture::{Dimension, Layout, Swizzle};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use baremetal_backend::resources::*;
-use baremetal_formats::texture::{Dimension, Layout};
 
 /// `D3D12_RESOURCE_FLAGS`.
 const RENDER_TARGET: u32 = 1;
@@ -68,13 +68,17 @@ pub(super) mod switch {
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
+    /// `BAREMETAL_TEXTURE_OVER_MEMORY=1`: make eligible linear textures directly over a title
+    /// pool buffer instead of allocating and filling a separate Metal texture.
+    pub const TEXTURE_OVER_MEMORY: u32 = 64;
+    const NAMES: [(&str, u32); 7] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+        ("BAREMETAL_TEXTURE_OVER_MEMORY", TEXTURE_OVER_MEMORY),
     ];
 
     #[cfg(test)]
@@ -329,6 +333,60 @@ impl TextureInfo {
         Some(desc)
     }
 
+}
+
+/// A title texture Metal can show directly from a pool buffer: one uncompressed, non-depth 2D
+/// color mip in the console's linear layout, with the physical buffer offset and row pitch aligned
+/// as Metal requires. `None` leaves it on the ordinary copy path.
+fn texture_over_memory_row_pitch(
+    info: &TextureInfo,
+    desc: &TextureDesc,
+    pool_offset: usize,
+    alignment: usize,
+) -> Option<usize> {
+    if info.dimension != Dimension::Tex2d
+        || info.depth_or_layers != 1
+        || info.layout.desc.swizzle != Swizzle::LINEAR
+        || info.layout.desc.dimension != Dimension::Tex2d
+        || info.layout.desc.depth != 1
+        || info.layout.desc.mips != 1
+        || info.layout.desc.samples != 1
+        || info.layout.mips.len() != 1
+        || desc.dim != TexDim::D2
+        || desc.depth_or_layers != 1
+        || desc.mips != 1
+        || desc.width != info.width as usize
+        || desc.height != info.height.max(1) as usize
+        || desc.format.is_depth()
+        || desc.format == Format::X32Stencil8
+        || alignment == 0
+    {
+        return None;
+    }
+    let (blocks, bytes_per_block) = desc.format.block();
+    let mip = info.layout.mips.first()?;
+    let bytes_per_element = info.layout.desc.element_bytes as usize;
+    if blocks != 1
+        || bytes_per_block != bytes_per_element
+        || info.layout.desc.block != 1
+        || mip.offset != 0
+        || mip.tail.is_some()
+        || mip.depth != 1
+        || mip.width as usize != desc.width
+        || mip.height as usize != desc.height
+    {
+        return None;
+    }
+    let row_pitch = (mip.pitch as usize).checked_mul(bytes_per_element)?;
+    let row_bytes = desc.format.row_bytes(desc.width);
+    let required = row_pitch
+        .checked_mul(desc.height.saturating_sub(1))?
+        .checked_add(row_bytes)?;
+    (pool_offset.is_multiple_of(alignment)
+        && row_pitch.is_multiple_of(alignment)
+        && row_pitch >= row_bytes
+        && required <= info.size)
+        .then_some(row_pitch)
 }
 
 /// Approximate Metal allocation size in bytes for `desc` across all mip levels and slices.
@@ -1302,6 +1360,9 @@ fn start_scanner() {
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
+    /// The pool buffer behind a Metal texture that shares title memory directly. Keep the backend
+    /// wrapper (including its residency bookkeeping) alive for as long as the texture is tracked.
+    memory_buffer: Option<Rc<B::Buffer>>,
     info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1394,11 +1455,12 @@ impl<B: ResourceBackend> Tracked<B> {
         keep
     }
 
-    /// Whether the host texture is no longer filled from title memory: the GPU wrote it
-    /// ([`Title::gpu_written`]) or an enhanced barrier took ownership (`barrier_owned`).
-    /// Otherwise one never uploaded and not a render target takes its first upload.
+    /// Whether the host texture needs no more uploads from title memory: it directly shares that
+    /// memory, the GPU wrote it ([`Title::gpu_written`]), or an enhanced barrier took ownership.
     fn kept_from_memory(&self) -> bool {
-        self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+        self.memory_buffer.is_some()
+            || self.barrier_owned
+            || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
     }
 }
 
@@ -2006,7 +2068,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn write_back(&mut self, target: BackTarget) {
         let key = target.key;
         let pools = self.host.memory();
-        let Some(t) = self.textures.get_mut(&key).filter(|t| t.serial == target.serial) else {
+        let Some(t) = self
+            .textures
+            .get_mut(&key)
+            .filter(|t| t.serial == target.serial && t.memory_buffer.is_none())
+        else {
             return;
         };
         let info = &t.info;
@@ -2138,16 +2204,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, ?desc, "no host texture");
-                return false;
+        let over_memory = if switch::on(switch::TEXTURE_OVER_MEMORY) {
+            pool_origin.and_then(|(_, pool_offset)| {
+                let offset = usize::try_from(pool_offset).ok()?;
+                // Metal asserts for compressed and depth/stencil formats, so reject those with
+                // the format/shape preflight before asking it for a linear-texture alignment.
+                texture_over_memory_row_pitch(&info, &desc, offset, 1)?;
+                let alignment = self.host.backend.linear_alignment(desc.format);
+                let row_pitch = texture_over_memory_row_pitch(&info, &desc, offset, alignment)?;
+                let (buffer, title) = self.host.resolve(info.memory as u64, info.size as u64).ok()?;
+                match self.host.backend.create_texture_over_memory(&buffer, title, &desc, row_pitch) {
+                    Ok(texture) => Some((texture, buffer)),
+                    Err(error) => {
+                        tracing::debug!(key = format!("{key:#x}"), ?desc, %error, "buffer-backed texture refused; keeping the copy path");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let memory_buffer = over_memory.as_ref().map(|(_, buffer)| buffer.clone());
+        let tex = if let Some((texture, _)) = over_memory {
+            Rc::new(texture)
+        } else {
+            match self.host.texture(&desc) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?desc, "no host texture");
+                    return false;
+                }
             }
         };
-        let host_bytes = match self.host.backend.texture_bytes(&tex) {
-            0 => host_texture_bytes(&desc),
-            b => b,
+        let host_bytes = if memory_buffer.is_some() {
+            0
+        } else {
+            match self.host.backend.texture_bytes(&tex) {
+                0 => host_texture_bytes(&desc),
+                b => b,
+            }
         };
         self.at_memory.entry(info.memory as usize).or_default().push(key);
         if let Some(origin) = pool_origin {
@@ -2168,7 +2263,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() && !owned {
+        if !desc.format.is_depth() && !owned && memory_buffer.is_none() {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -2195,7 +2290,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.unloaded.insert(key);
             }
         }
-        let uploaded_mips = if info.render_target() || info.flags & UNORDERED_ACCESS != 0 {
+        let uploaded_mips = if memory_buffer.is_some()
+            || info.render_target()
+            || info.flags & UNORDERED_ACCESS != 0
+        {
             u32::MAX
         } else {
             0
@@ -2205,6 +2303,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             key,
             Tracked {
                 texture: tex,
+                memory_buffer,
                 info,
                 serial,
                 last: None,
@@ -4439,7 +4538,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             s.1 += host;
             s.2 += title;
         };
-        let (mut all, mut shared, mut targets, mut written, mut unordered, mut memory_only, mut covered, mut covered_used, mut in_use, mut dropped): (Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
+        let (
+            mut all,
+            mut shared,
+            mut targets,
+            mut written,
+            mut unordered,
+            mut memory_only,
+            mut covered,
+            mut covered_used,
+            mut in_use,
+            mut dropped,
+            mut memory_backed,
+        ): (Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
         let mut by_format: HashMap<String, Sum> = HashMap::new();
         let mut by_size: [Sum; 6] = Default::default();
         let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
@@ -4452,6 +4563,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !seen.insert(ptr) {
                 add(&mut shared, 0, title);
                 continue;
+            }
+            if t.memory_buffer.is_some() {
+                add(&mut memory_backed, 0, title);
             }
             let host = self.host.backend.texture_bytes(&t.texture);
             add(&mut all, host, title);
@@ -4515,9 +4629,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .collect();
         let f = |n: &str, s: Sum| format!("{n} {} ({} MiB host, {} MiB title)", s.0, mib(s.1), mib(s.2));
         format!(
-            "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
+            "{}; {}; {} buffer-backed ({} MiB title); {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
             f("copies", all),
             f("keys sharing another's copy", shared),
+            memory_backed.0,
+            mib(memory_backed.2),
             f("targets and depth", targets),
             f("GPU-written", written),
             f("viewed for unordered access", unordered),
@@ -4918,6 +5034,83 @@ pub type Textures<B> = HashMap<usize, Tracked<B>>;
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn buffer_backed_texture_requires_one_aligned_linear_color_mip() {
+        let make_info = |swizzle, mips| {
+            let layout = Layout::new(&baremetal_formats::texture::Desc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 32,
+                depth: 1,
+                mips,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 32,
+                depth_or_layers: 1,
+                flags: 0,
+                size: layout.size as usize,
+                layout,
+                memory: std::ptr::null(),
+            }
+        };
+        let desc = TextureDesc::d2(Format::Rgba8Unorm, 64, 32);
+        let linear = make_info(Swizzle::LINEAR, 1);
+        assert_eq!(
+            texture_over_memory_row_pitch(&linear, &desc, 0, 64),
+            Some(256)
+        );
+        assert_eq!(
+            texture_over_memory_row_pitch(&linear, &desc, 4, 64),
+            None,
+            "pool offset is unaligned"
+        );
+        assert_eq!(
+            texture_over_memory_row_pitch(&linear, &desc, 0, 512),
+            None,
+            "row pitch is unaligned"
+        );
+        assert_eq!(
+            texture_over_memory_row_pitch(&make_info(Swizzle::SW_64KB_D, 1), &desc, 0, 64),
+            None
+        );
+        assert_eq!(
+            texture_over_memory_row_pitch(&make_info(Swizzle::LINEAR, 2), &desc, 0, 64),
+            None
+        );
+        assert_eq!(
+            texture_over_memory_row_pitch(
+                &linear,
+                &TextureDesc {
+                    format: Format::D32Float,
+                    ..desc
+                },
+                0,
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            texture_over_memory_row_pitch(
+                &linear,
+                &TextureDesc {
+                    format: Format::Bc1,
+                    ..desc
+                },
+                0,
+                64
+            ),
+            None
+        );
+    }
 
     #[test]
     fn covered_clear_history_is_bounded_and_keeps_exemptions() {
@@ -5593,6 +5786,7 @@ mod tests {
 
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
+            memory_buffer: None,
             used: 0,
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
@@ -5754,6 +5948,7 @@ mod tests {
                     i,
                     Tracked {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
+                        memory_buffer: None,
                         used: 0,
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
@@ -5889,9 +6084,18 @@ mod offlock_probe_tests {
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
         }).unwrap();
         Tracked {
-            texture: Rc::new(key), info: TextureInfo {
-                dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
-                flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
+            texture: Rc::new(key),
+            memory_buffer: None,
+            info: TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 4,
+                height: 4,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: memory.as_ptr(),
+                size: memory.len(),
             },
             serial: key as u64 + 1, last: Some(crate::native::content_hash::hash(memory)), uploads: 2, uploaded_mips: 1,
             hot_until: 100, probe: Some(crate::native::content_hash::hash(memory)), sampled_sees_writes: false,
