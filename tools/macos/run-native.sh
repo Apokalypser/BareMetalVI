@@ -107,6 +107,7 @@ export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"
 export BAREMETAL_SETTINGS_BINARY="$bin"
 export BAREMETAL_SETTINGS_ICON_PATH="$settings_dir/AppIcon.icns"
 export BAREMETAL_SETTINGS_HUD_PATH="$settings_dir/StatsHUD"
+export BAREMETAL_SETTINGS_WINDOW_FRAME_PATH="$settings_dir/RememberWindowFrame"
 export BAREMETAL_SETTINGS_WINDOW_MODE=windowed
 if [[ -z "${headless[0]:-}" && -f "$settings_dir/WindowMode" &&
       $(cat "$settings_dir/WindowMode") == fullscreen ]]; then

@@ -83,16 +83,23 @@ static NSString *number(double value, int precision) {
 }
 @end
 
+typedef enum {
+    BMHUDTopLeft, BMHUDTopRight, BMHUDBottomLeft, BMHUDBottomRight
+} BMHUDPosition;
+
 @interface BMStatsHUD : NSView {
     BMCornerButton *_corner;
     NSAttributedString *_machine, *_runtime;
     NSGradient *_accent;
     NSAttributedString *_frames, *_cpu, *_ram, *_cpuLabel, *_ramLabel;
+    NSArray<NSLayoutConstraint *> *_positionConstraints;
+    BMHUDPosition _position;
     double _fps, _load, _used, _total, _previousTime, _previousCPU;
     BOOL _compact, _minimal;
 }
 - (void)sample:(double)fps;
 - (void)setMinimal:(BOOL)minimal;
+- (void)setPosition:(BMHUDPosition)position;
 @end
 
 @implementation BMStatsHUD
@@ -141,6 +148,22 @@ static NSString *number(double value, int precision) {
     _corner.hidden = minimal;
     [self setFrameRate:_fps];
     [self refresh];
+}
+
+- (void)setPosition:(BMHUDPosition)position {
+    if (_positionConstraints && _position == position) return;
+    if (_positionConstraints) [NSLayoutConstraint deactivateConstraints:_positionConstraints];
+    _position = position;
+    NSView *content = self.superview;
+    BOOL right = position == BMHUDTopRight || position == BMHUDBottomRight;
+    BOOL bottom = position == BMHUDBottomLeft || position == BMHUDBottomRight;
+    _positionConstraints = @[
+        right ? [self.rightAnchor constraintEqualToAnchor:content.rightAnchor constant:-10]
+              : [self.leftAnchor constraintEqualToAnchor:content.leftAnchor constant:10],
+        bottom ? [self.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10]
+               : [self.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
+    ];
+    [NSLayoutConstraint activateConstraints:_positionConstraints];
 }
 
 - (void)sample:(double)fps {
@@ -247,10 +270,7 @@ void *bm_stats_attach(NSWindow *window) {
     BMStatsHUD *hud = [[BMStatsHUD alloc] initWithFrame:NSZeroRect];
     hud.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:hud];
-    [NSLayoutConstraint activateConstraints:@[
-        [hud.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10],
-        [hud.topAnchor constraintEqualToAnchor:content.topAnchor constant:10]
-    ]];
+    [hud setPosition:BMHUDTopLeft];
     return (__bridge void *)hud;
 }
 
@@ -260,4 +280,8 @@ void bm_stats_update(void *hud, double fps) {
 
 void bm_stats_set_minimal(void *hud, int minimal) {
     [(__bridge BMStatsHUD *)hud setMinimal:minimal != 0];
+}
+
+void bm_stats_set_position(void *hud, int position) {
+    [(__bridge BMStatsHUD *)hud setPosition:position];
 }

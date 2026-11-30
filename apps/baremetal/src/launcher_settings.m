@@ -277,8 +277,10 @@ static NSImage *iconPreview(NSURL *url) {
 @property(strong) NSButton *forgetFolderButton;
 @property(strong) NSPopUpButton *consoleMenu;
 @property(strong) NSPopUpButton *windowModeMenu;
+@property(strong) NSButton *rememberWindowFrameCheckbox;
 @property(strong) NSSwitch *hudSwitch;
 @property(strong) NSButton *minimalHUDCheckbox;
+@property(strong) NSPopUpButton *hudCornerMenu;
 @property(strong) NSTextField *logStatus;
 @property(strong) NSButton *openLogButton;
 @property(strong) NSButton *reportButton;
@@ -585,6 +587,8 @@ static int pendingHUDMinimalChange = -1;
     self.hudSwitch.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
     self.minimalHUDCheckbox.state = [[self readPreference:@"StatsHUDMinimal"] isEqualToString:@"1"]
         ? NSControlStateValueOn : NSControlStateValueOff;
+    NSInteger corner = [self.hudCornerMenu indexOfItemWithRepresentedObject:[self readPreference:@"StatsHUDCorner"]];
+    [self.hudCornerMenu selectItemAtIndex:MAX(corner, 0)];
 }
 
 - (void)changeHUDPreference:(NSSwitch *)sender {
@@ -609,6 +613,12 @@ static int pendingHUDMinimalChange = -1;
 #endif
 }
 
+- (void)changeHUDCorner:(NSPopUpButton *)sender {
+    if (![self savePreference:@"StatsHUDCorner" value:sender.selectedItem.representedObject]) {
+        [self refreshHUDPreference];
+    }
+}
+
 - (NSView *)hudSettings {
     self.hudSwitch = [NSSwitch new];
     self.hudSwitch.target = self;
@@ -616,12 +626,21 @@ static int pendingHUDMinimalChange = -1;
     self.hudSwitch.accessibilityLabel = @"Show performance overlay";
     self.minimalHUDCheckbox = [NSButton checkboxWithTitle:@"Minimal HUD" target:self
                                                   action:@selector(changeHUDMinimalPreference:)];
+    self.hudCornerMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.hudCornerMenu addItemsWithTitles:@[@"Top Left", @"Top Right", @"Bottom Left", @"Bottom Right"]];
+    NSArray<NSString *> *corners = @[@"top-left", @"top-right", @"bottom-left", @"bottom-right"];
+    [self.hudCornerMenu.itemArray enumerateObjectsUsingBlock:^(NSMenuItem *item, NSUInteger index, BOOL *stop) {
+        (void)stop;
+        item.representedObject = corners[index];
+    }];
+    self.hudCornerMenu.target = self;
+    self.hudCornerMenu.action = @selector(changeHUDCorner:);
+    [self.hudCornerMenu setAccessibilityLabel:@"HUD position"];
     [self refreshHUDPreference];
     return settingsSection(@[
         settingsRow(@"Show overlay", verticalStack(@[
             self.hudSwitch,
             detailLabel(@"Shows FPS, CPU usage, and memory during play."),
-            detailLabel(@"Updates the overlay during play."),
         ], 6)),
         settingsSeparator(),
         settingsRow(@"Appearance", verticalStack(@[
@@ -629,6 +648,8 @@ static int pendingHUDMinimalChange = -1;
             detailLabel(@"Shows only the values, without a background."),
             detailLabel(@"In the standard HUD, click the corner to switch views."),
         ], 6)),
+        settingsSeparator(),
+        settingsRow(@"Position", self.hudCornerMenu),
     ], nil);
 }
 
@@ -727,6 +748,8 @@ static int pendingHUDMinimalChange = -1;
     [self.consoleMenu selectItemAtIndex:MAX(console, 0)];
     NSInteger windowMode = [self.windowModeMenu indexOfItemWithRepresentedObject:[self readPreference:@"WindowMode"]];
     [self.windowModeMenu selectItemAtIndex:MAX(windowMode, 0)];
+    self.rememberWindowFrameCheckbox.state = [[self readPreference:@"RememberWindowFrame"] isEqualToString:@"1"]
+        ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)chooseGameFolder:(id)sender {
@@ -775,6 +798,13 @@ static int pendingHUDMinimalChange = -1;
     [self refreshLaunchPreferences];
 }
 
+- (void)changeRememberWindowFrame:(NSButton *)sender {
+    BOOL remember = sender.state == NSControlStateValueOn;
+    if (![self savePreference:@"RememberWindowFrame" value:remember ? @"1" : @"0"]) {
+        [self refreshLaunchPreferences];
+    }
+}
+
 - (NSView *)launchSettings {
     self.gameFolder = [NSTextField labelWithString:@""];
     self.gameFolder.lineBreakMode = NSLineBreakByTruncatingMiddle;
@@ -803,16 +833,16 @@ static int pendingHUDMinimalChange = -1;
     self.windowModeMenu.target = self;
     self.windowModeMenu.action = @selector(changeWindowMode:);
     [self.windowModeMenu setAccessibilityLabel:@"Window mode"];
+    self.rememberWindowFrameCheckbox = [NSButton checkboxWithTitle:@"Remember window size and position"
+        target:self action:@selector(changeRememberWindowFrame:)];
     [self refreshLaunchPreferences];
     return settingsSection(@[
         settingsRow(@"Game location", verticalStack(@[self.gameFolder, folderActions], 6)),
         settingsSeparator(),
-        settingsRow(@"Console profile", verticalStack(@[
-            self.consoleMenu, detailLabel(@"Applies on the next launch."),
-        ], 6)),
+        settingsRow(@"Console profile", self.consoleMenu),
         settingsSeparator(),
         settingsRow(@"Open game in", verticalStack(@[
-            self.windowModeMenu, detailLabel(@"Applies on the next launch."),
+            self.windowModeMenu, self.rememberWindowFrameCheckbox,
         ], 6)),
     ], nil);
 }

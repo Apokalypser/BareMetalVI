@@ -33,6 +33,8 @@ transition. An explicit `BAREMETAL_KEYS` value takes precedence in either mode.
 **Launch** saves the game path, an Automatic, Series S, or Series X console
 profile, and the initial window mode. **Open game in** defaults to **Windowed**
 and can switch the next launch to native macOS **Full Screen**.
+Enable **Remember window size and position** to restore the last windowed
+geometry on the next launch.
 Run `tools/macos/run-native.sh` without a
 game argument to use the saved path. An explicit valid path is remembered,
 and `--console` overrides the profile for that launch. **Diagnostics** opens
@@ -44,7 +46,8 @@ lists the keyboard equivalents and highlights them as gamepad inputs arrive.
 **Version** shows copyable version and revision details. **Credits** links to
 the project contributors and license. **HUD** shows or hides the performance
 overlay during play and saves the preference for future runs. **Minimal HUD**
-shows only the FPS, CPU, and memory values on a transparent background. The
+shows only the FPS, CPU, and memory values on a transparent background.
+**Position** selects one of the four corners and updates the HUD during play. The
 overlay defaults to off. `BAREMETAL_STATS_HUD` can set the initial state for a
 single launch.
 
