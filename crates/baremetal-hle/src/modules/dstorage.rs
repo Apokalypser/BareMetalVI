@@ -1354,8 +1354,22 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        baremetal_gpu::write_log::note("dstorage", request.destination as u64, len as u64);
-        return fill(out).map(drop);
+        if !baremetal_gpu::write_log::on() {
+            return fill(out).map(drop);
+        }
+        let result = fill(out);
+        // #14: what the request was and how its output starts (leading zero bytes).
+        let lead = out.iter().take(1 << 16).take_while(|&&b| b == 0).count();
+        baremetal_gpu::write_log::note_detail(
+            "dstorage",
+            request.destination as u64,
+            len as u64,
+            format!(
+                "opt={:#x} file_off={:#x} src={:#x} dst={:#x} wrote={:?} lead0={lead:#x}",
+                request.options, request.offset, request.source_size, request.destination_size, result.as_ref().ok()
+            ),
+        );
+        return result.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);

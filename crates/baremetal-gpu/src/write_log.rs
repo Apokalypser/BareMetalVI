@@ -90,6 +90,43 @@ fn count(kind: &'static str, len: u64) {
     }
 }
 
+/// The last `DETAILS` writes noted with a description (DirectStorage requests): title address,
+/// length, frame, text.
+const DETAILS: usize = 1 << 17;
+type Detail = (u64, u64, u64, String);
+static DETAIL_LOG: Mutex<std::collections::VecDeque<Detail>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Notes a write of `len` bytes at title address `at` with a description of what wrote it.
+pub fn note_detail(kind: &'static str, at: u64, len: u64, detail: String) {
+    if !on() || at == 0 || len == 0 {
+        return;
+    }
+    note(kind, at, len);
+    let frame = crate::frame::current();
+    let mut log = DETAIL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.len() == DETAILS {
+        log.pop_front();
+    }
+    log.push_back((at, len, frame, detail));
+}
+
+/// The described writes that overlap `[at, at + len)`, newest last (at most 4).
+pub fn details(at: u64, len: u64) -> Vec<String> {
+    if !on() || len == 0 {
+        return Vec::new();
+    }
+    let log = DETAIL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<String> = log
+        .iter()
+        .rev()
+        .filter(|w| w.0 < at + len && at < w.0 + w.1)
+        .take(4)
+        .map(|w| format!("f{} {:#x}+{:#x} {}", w.2, w.0, w.1, w.3))
+        .collect();
+    out.reverse();
+    out
+}
+
 /// Notes a write of `len` bytes at title address `at`.
 pub fn note(kind: &'static str, at: u64, len: u64) {
     if !on() || at == 0 || len == 0 {
