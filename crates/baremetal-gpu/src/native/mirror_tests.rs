@@ -17,6 +17,8 @@ pub(in crate::native) struct Recording {
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
     work: Cell<Option<(u64, u64)>>,
+    flushes: Cell<u64>,
+    reclaims: Cell<u64>,
 }
 pub(in crate::native) struct RecordedBuffer {
     _memory: Option<Box<[u32]>>,
@@ -81,6 +83,9 @@ impl ComputeBackend for Recording {
     }
     fn work_done(&self, mark: u64) -> bool {
         self.work.get().is_none_or(|(_, done)| mark <= done)
+    }
+    fn reclaim_completed(&self) {
+        self.reclaims.set(self.reclaims.get() + 1);
     }
     fn host_buffer(&self, len: usize) -> Result<(RecordedBuffer, *mut u8), String> {
         let mut memory = vec![0u32; len.div_ceil(4)].into_boxed_slice();
@@ -152,6 +157,9 @@ impl ResourceBackend for Recording {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, 0));
         self.detail(h, i, EntryDetail::Clear);
+    }
+    fn flush_heap(&self, _: &Heap) {
+        self.flushes.set(self.flushes.get() + 1);
     }
     fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
         self.textures.set(self.textures.get() + 1);
@@ -2886,4 +2894,98 @@ fn null_view_entries_are_tried_again_only_where_their_memory_changed() {
     assert_eq!((tried() - before, looks() - looked), (1, 1), "the entry of the stale span");
     assert_ne!(heap.spanned.borrow()[&4], old_span, "the entry shows the span made again");
     drop(own);
+}
+
+#[test]
+fn pool_release_clears_pairs_mirror_cache_and_zeroed_title_views_before_unmap() {
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = true;
+    h.fast_buffers = false;
+    h.backend.capture_details.set(true);
+    const PAGE: usize = 65536;
+    const VA: usize = 0x23_5000_0000;
+    let pool = PoolInfo { id: 88, base: 0x3000_0000, len: PAGE, memory_entry: None };
+    h.memory.pool_created(&pool);
+    h.memory.mapped(VA, PAGE, &pool, 0);
+
+    let mut records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    // Write the pool-offset contract pair for `pool` into `heap`'s reserved slots.
+    let _ = h.memory_table(&heap).unwrap();
+    h.write_pairs(&heap).unwrap();
+    let pair_slot = super::addr::pair_index(heap.count as u32, 1) as usize;
+    assert_eq!(heap.heap.borrow()[&pair_slot].0, pool.base, "pair 1 points at the pool");
+
+    // Mirror slot 0 and slot 1 into `pool` (with `fast_buffers = false` so `mirror_cache` caches them).
+    crate::descriptor::record(start, crate::descriptor::View::Constant(VA as u64, 64));
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(VA as u64 + 64, 64));
+    assert!(h.mirror(start).unwrap());
+    assert!(h.mirror(start + 32).unwrap());
+    assert_eq!(h.mirror_cache.borrow().len(), 2, "mirror_cache retained both pool descriptors");
+
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
+    h.memory.pool_released(&pool);
+
+    // Calling `forget_released` before `execute` (as `resolve`/`mirror` do) must immediately purge
+    // `mirror_cache` and overwrite the released pool's pair slots with null, WITHOUT unmapping
+    // the pool before `follow_title_pages` has run.
+    h.forget_released();
+    assert!(h.mirror_cache.borrow().is_empty(), "stale pool descriptors must leave mirror_cache on release");
+    assert_eq!(heap.heap.borrow()[&pair_slot].1, 0, "released pair SRV must be overwritten with null");
+    assert_eq!(heap.heap.borrow()[&(pair_slot + 1)].1, 0, "released pair UAV must be overwritten with null");
+    assert!(
+        crate::native::memory::LET_GO.with(|l| l.borrow().is_empty()),
+        "pool must not unmap before follow_title_pages clears stale heap entries"
+    );
+
+    // Title zeroes slot 1's 12-byte record after releasing the pool so `mirror` returns `Ok(false)`.
+    records[8..11].fill(0);
+    h.execute(&(), &[], &[], &[]).unwrap();
+
+    assert_eq!(heap.heap.borrow()[&0].1, 0, "slot 0 still-valid record became null view");
+    assert_eq!(heap.heap.borrow()[&1], (0, 0), "slot 1 zeroed record must be cleared, not left showing the pool");
+    assert_eq!(
+        h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 1)],
+        EntryDetail::Clear,
+        "slot 1 must invoke clear_entry"
+    );
+    assert!(heap.title_views.borrow().get(&1).is_none());
+    assert!(h.backend.flushes.get() >= 1, "dirty heaps must be flushed before unmapping the pool");
+    assert!(h.backend.reclaims.get() >= 1, "completed backend queue must be drained before unmapping");
+    assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+}
+
+#[test]
+fn invalidated_title_aliases_stay_held_in_held_pools_until_gpu_work_completes() {
+    let h = NativeHost::new(Recording::default());
+    h.backend.work.set(Some((5, 0)));
+    const PAGE: usize = 65536;
+    const VA: usize = 0x23_5100_0000;
+    let pool = PoolInfo { id: 89, base: 0x3100_0000, len: 2 * PAGE, memory_entry: None };
+    h.memory.pool_created(&pool);
+    // Two non-adjacent runs of `pool` so `title_alias` creates an alias wrap.
+    h.memory.mapped(VA, PAGE, &pool, PAGE);
+    h.memory.mapped(VA + PAGE, PAGE, &pool, 0);
+
+    let alias_weak = {
+        let (buf, _, _) = h.title_alias((VA + PAGE - 16) as u64, 64).expect("alias wrap");
+        Rc::downgrade(&buf)
+    };
+    assert_eq!(h.aliases.borrow().len(), 1);
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
+
+    h.memory.pool_released(&pool);
+    h.execute(&(), &[], &[], &[]).unwrap();
+    assert!(h.aliases.borrow().is_empty(), "invalidated alias leaves self.aliases");
+    assert!(
+        alias_weak.upgrade().is_some(),
+        "invalidated title_alias buffer must stay held in held_pools while work 5 is in flight"
+    );
+    assert!(crate::native::memory::LET_GO.with(|l| l.borrow().is_empty()));
+
+    h.backend.work.set(Some((6, 5)));
+    h.execute(&(), &[], &[], &[]).unwrap();
+    assert!(alias_weak.upgrade().is_none(), "invalidated alias drops once work 5 completes");
+    assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
 }

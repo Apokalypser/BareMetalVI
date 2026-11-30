@@ -881,6 +881,10 @@ impl ComputeBackend for Metal {
         crate::gfx::work_done(mark)
     }
 
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
+    }
+
     fn traces_fills(&self) -> bool {
         self.gate_stats.is_some()
     }
@@ -944,13 +948,40 @@ impl ComputeBackend for Metal {
             Buffer {
                 buf,
                 base: ptr,
-                pool: true,
+                // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
+                // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
+                pool: false,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
             },
             ptr,
         ))
+    }
+
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title alias")?;
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
+            // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {

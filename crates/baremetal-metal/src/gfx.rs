@@ -1784,6 +1784,12 @@ impl ResourceBackend for Metal {
         self.heap_entry(heap, index, [0; 3], None, Metric::MirrorNull, true);
     }
 
+    fn flush_heap(&self, heap: &Heap) {
+        if heap.dirty.get() {
+            heap.commit_set(self);
+        }
+    }
+
     fn heap_typed_views(&self, heap: &Heap) -> usize {
         heap.typed_views.get()
     }
@@ -7369,6 +7375,28 @@ mod heap_set_tests {
         assert!(heap.committed().is_empty());
         assert_eq!(set_calls(&m), (0, 0));
         assert_eq!(heap.set_commits.get(), 0);
+    }
+
+    #[test]
+    fn title_aliases_and_stitched_spans_stay_off_pool_set() {
+        let m = Metal::new().unwrap().with_residency_sets(true);
+        let q = m.create_queue().unwrap();
+        let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
+        // SAFETY: non-zero 64 KiB page-aligned allocation; outlives `alias` and `span`.
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!mem.is_null());
+        let alias = m.wrap_title_alias(mem, layout.size()).unwrap();
+        let (span, _) = m.wrap_title_span(layout.size(), &[(0, mem, layout.size())]).unwrap();
+        assert!(!alias.pool, "title aliases must stay encoder-named");
+        assert!(!span.pool, "stitched spans must stay encoder-named");
+        m.make_resident(&q, &[&alias, &span]).unwrap();
+        assert!(!alias.is_resident(), "title alias must never join pool_set");
+        assert!(!span.is_resident(), "stitched span must never join pool_set");
+        assert_eq!(m.residency_counts().added, 0);
+        drop(span);
+        drop(alias);
+        // SAFETY: both Metal buffers have dropped and no command buffer used them.
+        unsafe { std::alloc::dealloc(mem, layout) };
     }
 
     #[test]

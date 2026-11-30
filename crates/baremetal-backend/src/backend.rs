@@ -163,6 +163,12 @@ pub trait ComputeBackend {
     fn wrap_title_span(&self, _len: usize, _pieces: &[(usize, *mut u8, usize)]) -> Result<(Self::Buffer, *mut u8), String> {
         Err("this backend wraps single mappings only".into())
     }
+    /// Wrap a transient title-address alias `ptr..ptr+len` (page-aligned) without copying: unlike
+    /// [`Self::wrap_title_memory`] for long-lived physical-page pools, aliases stay encoder-named
+    /// instead of joining a queue residency set so each command buffer retains them directly.
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String> {
+        self.wrap_title_memory(ptr, len)
+    }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
     fn allocated_bytes(&self) -> u64 {
@@ -178,6 +184,9 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Lets go of backend objects retained for command buffers that have since finished, so their
+    /// deallocators can run even when no new submission is made.
+    fn reclaim_completed(&self) {}
     /// Whether [`Self::note_fill`] keeps what it is told (`BAREMETAL_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false
