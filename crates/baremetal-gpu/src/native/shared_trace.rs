@@ -110,7 +110,8 @@ static WRITERS: Mutex<BTreeMap<(&'static str, String, String), (u64, u64, u64)>>
 
 /// Work being recorded writes `[addr, addr + len)` (`len` 0: from a root view, length unknown):
 /// noted if it falls in `0.33` or `0.84`.
-fn note_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
+fn note_writer(kind: &'static str, prog: &str, addr: u64, len: u64) -> bool {
+    let mut hit = false;
     let globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
     for (label, base, size) in globals.iter() {
         if addr < base + size && addr + len.max(1) > *base {
@@ -120,8 +121,21 @@ fn note_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
             e.0 += 1;
             e.1 = e.1.min(off);
             e.2 = e.2.max((addr + len).saturating_sub(*base).min(*size));
+            hit = true;
         }
     }
+    hit
+}
+
+/// The small buffers of the writers' table slot 1 recorded this frame, (program, entry) ->
+/// (title address, bytes): their slot words (dword 0x54 of a reader's entry `1.0`) are read at
+/// the present, when the title has surely written them.
+static WRITTEN_SLOTS: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Whether `d` looks like a slot word: an offset into `0.84` (bits 24-25 = 1) with bit 30 set,
+/// as every reader's in the runs of 30 November.
+fn slot_word(d: u32) -> bool {
+    d & 0x9f00_0000 == 0x0100_0000 && d & 1 << 30 != 0
 }
 
 /// `CopyMemoryToMemoryX` and buffer copies being recorded.
@@ -133,17 +147,46 @@ pub(super) fn note_copy(dst: u64, len: u64) {
 
 /// The root views of `root` (title addresses) and the unordered-access table buffers in `bufs`,
 /// as writers.
-fn note_writes(kind: &'static str, prog: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], bufs: &[(String, bool, u64, u64)]) {
+fn note_writes(kind: &'static str, prog: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], bufs: &[(String, bool, u64, u64)]) -> bool {
+    let mut hit = false;
     for r in root.iter().flatten() {
         if let super::list::Root::View(a) = r {
-            note_writer(if kind.starts_with("cs") { "cs-root" } else { "draw-root" }, prog, *a, 0);
+            hit |= note_writer(if kind.starts_with("cs") { "cs-root" } else { "draw-root" }, prog, *a, 0);
         }
     }
     for (_, uav, a, l) in bufs {
         if *uav {
-            note_writer(kind, prog, *a, *l);
+            hit |= note_writer(kind, prog, *a, *l);
         }
     }
+    hit
+}
+
+/// A writer's slot words: the dwords of its slot-1 buffers of 512 bytes or less that look like one.
+fn note_slots(prog: &str, bufs: &[(String, bool, u64, u64)]) {
+    let mut slots = WRITTEN_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, _, a, l) in bufs.iter().filter(|b| b.0.starts_with("1.") && b.3 <= 512) {
+        slots.push((format!("{prog}:{label}"), *a, *l));
+    }
+}
+
+/// The slot words in the writers' buffers, as title memory holds them now: word -> where.
+fn written_slots(t: &MetalTitle, bufs: &[(String, u64, u64)]) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    for (name, a, l) in bufs {
+        let Ok((_, p)) = t.host.resolve(*a, *l) else { continue };
+        let mut b = vec![0u8; *l as usize];
+        if !super::safe_read(p, &mut b) {
+            continue;
+        }
+        for (i, d) in b.chunks_exact(4).enumerate() {
+            let d = u32::from_le_bytes(d.try_into().unwrap());
+            if slot_word(d) {
+                out.entry(d).or_insert_with(|| format!("{name}@{i}"));
+            }
+        }
+    }
+    out
 }
 
 fn watching<R>(f: impl FnOnce(&mut Option<Watch>) -> R) -> R {
@@ -323,7 +366,9 @@ pub(super) fn note_dropped(t: &MetalTitle, l: &MetalList, why: &str) {
     let prog = format!("{}:{why}", hashes.first().map_or("?", |h| short(h)));
     let limits: Vec<(u8, usize)> = (0..8).map(|s| (s, 128)).collect();
     let bufs = t.host.table_buffers(l.list.compute_args(), &limits);
-    note_writes("cs-dropped", &prog, l.list.compute_args(), &bufs);
+    if note_writes("cs-dropped", &prog, l.list.compute_args(), &bufs) {
+        note_slots(&prog, &bufs);
+    }
 }
 
 /// A compute dispatch being recorded (`entries`: its program's table entries per slot): its
@@ -337,7 +382,9 @@ pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8
     {
         let prog = hashes.first().map_or("?", |h| short(h));
         let bufs = t.host.table_buffers(l.list.compute_args(), entries.unwrap_or_default());
-        note_writes("cs", prog, l.list.compute_args(), &bufs);
+        if note_writes("cs", prog, l.list.compute_args(), &bufs) {
+            note_slots(prog, &bufs);
+        }
     }
     if c.writers.is_empty() {
         return;
@@ -460,6 +507,7 @@ pub(super) fn present(t: &mut MetalTitle) {
     } else if !sums(n, c.every, dumped) {
         let _ = end_watch();
         WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        WRITTEN_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     } else {
         let read_at = |at: u64, len: u64| {
@@ -496,6 +544,8 @@ pub(super) fn present(t: &mut MetalTitle) {
         let last = last.get_or_insert_default();
         let secs = start.elapsed().as_secs();
         let (mut changed, mut bytes) = (0, 0u64);
+        let slots = written_slots(t, &std::mem::take(&mut *WRITTEN_SLOTS.lock().unwrap_or_else(|e| e.into_inner())));
+        let (mut read_slots, mut written_read) = (0usize, 0usize);
         for ((addr, len), r) in &ranges {
             let at = t.host.resolve(*addr, *len).map_or(*addr, |(_, p)| p as u64);
             let s = summarize(at, *len);
@@ -522,7 +572,13 @@ pub(super) fn present(t: &mut MetalTitle) {
                 // Pages, not bytes: the watch logs the first store into each page.
                 let wf = faults.iter().filter(|(_, f, _)| (at / page..=(at + len - 1) / page).contains(&(*f / page))).count();
                 let (rh, ph) = (h(&r.rec), h(&pre));
-                extra = format!(" {} w54pre={wpre} w54done={} rec={rh} pre={ph} wf={wf}", r.info, word(t, r.cb));
+                let w54 = r.info.get(4..12).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0);
+                let by = slots.get(&w54).cloned().unwrap_or_else(|| "-".into());
+                read_slots += 1;
+                written_read += usize::from(by != "-");
+                // The writers put a count and 0xdeadbeef at the start of a range they fill.
+                let head = read_at(at, 8).map_or_else(|| "-".to_string(), |b| format!("{:08x}", u32::from_le_bytes([b[4], b[5], b[6], b[7]])));
+                extra = format!(" {} w54pre={wpre} w54done={} rec={rh} pre={ph} wf={wf} written_by={by} mark={head}", r.info, word(t, r.cb));
                 if let Some((dir, labels)) = dump_config()
                     && labels.contains(&r.label)
                 {
@@ -554,6 +610,7 @@ pub(super) fn present(t: &mut MetalTitle) {
         for ((kind, prog, buf), (count, lo, hi)) in std::mem::take(&mut *WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
             eprintln!("SHAREDWRITER present={n} kind={kind} prog={prog} count={count} buf={buf} off={lo:#x} end={hi:#x}");
         }
+        eprintln!("SHAREDSLOTS present={n} sk_ranges={read_slots} with_writer={written_read} writer_slots={}", slots.len());
         eprintln!("SHAREDWATCHSUM present={n} unprotected={} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", UNPROTECTED.load(Ordering::Relaxed), faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
         eprintln!(
             "SHAREDSUM present={n} t={secs} dumped={dumped} ranges={} changed={changed} bytes={bytes} gpu_done={done} held={} waited_ms={waited} stores={stores} ms={}",
@@ -641,6 +698,12 @@ mod tests {
         assert_eq!(skin_range(&bufs, &read).unwrap().0, 0x5010);
         assert_eq!(skin_range(&bufs, &read).unwrap().1, 64);
         assert!(skin_range(&bufs[1..], &read).is_none());
+    }
+
+    #[test]
+    fn slot_words_name_0_84_with_bit_30() {
+        assert!(slot_word(0x410813a9) && slot_word(0x61012baf));
+        assert!(!slot_word(0x40000010) && !slot_word(0x01000010) && !slot_word(0x3f800000) && !slot_word(0xc1000000));
     }
 
     #[test]
