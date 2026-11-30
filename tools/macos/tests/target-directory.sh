@@ -420,6 +420,33 @@ test_launch_preferences() {
   [[ "$rc" == 2 && $(cat "$settings/GamePath") == "$input" ]] || fail "invalid path replaced the saved path"
 }
 
+test_window_mode_preference() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  mkdir -p "$settings"
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s' "$BAREMETAL_SETTINGS_WINDOW_MODE" > "$RECORD"
+FIXTURE
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "default launch was not windowed"
+
+  printf fullscreen > "$settings/WindowMode"
+  run_script run-native.sh
+  [[ "$rc" == 0 && $(cat "$RECORD") == fullscreen ]] || fail "saved full screen mode was not used"
+  run_script run-native.sh --headless
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "headless launch requested full screen"
+  [[ $(cat "$settings/WindowMode") == fullscreen ]] || fail "headless launch changed the saved mode"
+
+  printf windowed > "$settings/WindowMode"
+  run_script run-native.sh
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "could not switch back to windowed mode"
+  printf invalid > "$settings/WindowMode"
+  run_script run-native.sh
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "unrecognized mode did not fall back to windowed"
+}
+
 test_hud_preference() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   mkdir -p "$settings"
@@ -473,7 +500,7 @@ if [[ $# == 0 ]]; then
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences hud_preference start_button_preference
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences window_mode_preference hud_preference start_button_preference
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

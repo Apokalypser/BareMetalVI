@@ -175,6 +175,9 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
             }
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
+        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
+            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+        }
         Ok(window)
     }
 }

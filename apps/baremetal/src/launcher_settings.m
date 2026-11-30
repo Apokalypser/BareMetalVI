@@ -276,6 +276,7 @@ static NSImage *iconPreview(NSURL *url) {
 @property(strong) NSTextField *gameFolder;
 @property(strong) NSButton *forgetFolderButton;
 @property(strong) NSPopUpButton *consoleMenu;
+@property(strong) NSPopUpButton *windowModeMenu;
 @property(strong) NSSwitch *hudSwitch;
 @property(strong) NSButton *minimalHUDCheckbox;
 @property(strong) NSTextField *logStatus;
@@ -724,6 +725,8 @@ static int pendingHUDMinimalChange = -1;
     self.forgetFolderButton.enabled = path.length > 0;
     NSInteger console = [self.consoleMenu indexOfItemWithRepresentedObject:[self readPreference:@"Console"]];
     [self.consoleMenu selectItemAtIndex:MAX(console, 0)];
+    NSInteger windowMode = [self.windowModeMenu indexOfItemWithRepresentedObject:[self readPreference:@"WindowMode"]];
+    [self.windowModeMenu selectItemAtIndex:MAX(windowMode, 0)];
 }
 
 - (void)chooseGameFolder:(id)sender {
@@ -767,6 +770,11 @@ static int pendingHUDMinimalChange = -1;
     [self refreshLaunchPreferences];
 }
 
+- (void)changeWindowMode:(NSPopUpButton *)sender {
+    [self savePreference:@"WindowMode" value:sender.selectedItem.representedObject];
+    [self refreshLaunchPreferences];
+}
+
 - (NSView *)launchSettings {
     self.gameFolder = [NSTextField labelWithString:@""];
     self.gameFolder.lineBreakMode = NSLineBreakByTruncatingMiddle;
@@ -788,12 +796,23 @@ static int pendingHUDMinimalChange = -1;
     self.consoleMenu.target = self;
     self.consoleMenu.action = @selector(changeConsole:);
     [self.consoleMenu setAccessibilityLabel:@"Console profile"];
+    self.windowModeMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.windowModeMenu addItemsWithTitles:@[@"Windowed", @"Full Screen"]];
+    [self.windowModeMenu itemAtIndex:0].representedObject = @"windowed";
+    [self.windowModeMenu itemAtIndex:1].representedObject = @"fullscreen";
+    self.windowModeMenu.target = self;
+    self.windowModeMenu.action = @selector(changeWindowMode:);
+    [self.windowModeMenu setAccessibilityLabel:@"Window mode"];
     [self refreshLaunchPreferences];
     return settingsSection(@[
         settingsRow(@"Game location", verticalStack(@[self.gameFolder, folderActions], 6)),
         settingsSeparator(),
         settingsRow(@"Console profile", verticalStack(@[
             self.consoleMenu, detailLabel(@"Applies on the next launch."),
+        ], 6)),
+        settingsSeparator(),
+        settingsRow(@"Open game in", verticalStack(@[
+            self.windowModeMenu, detailLabel(@"Applies on the next launch."),
         ], 6)),
     ], nil);
 }
