@@ -2,6 +2,7 @@
 #import <GameController/GameController.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <math.h>
 
 static BOOL runTask(NSString *path, NSArray<NSString *> *arguments, NSError **error) {
     NSTask *task = [NSTask new];
@@ -97,6 +98,122 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
     return written;
 }
 
+@interface ControllerButtonIndicator : NSBox
+- (instancetype)initWithName:(NSString *)name;
+- (void)showInput:(GCControllerButtonInput *)input;
+@end
+
+@implementation ControllerButtonIndicator {
+    NSTextField *_name;
+    BOOL _pressed;
+    BOOL _available;
+}
+
+- (instancetype)initWithName:(NSString *)name {
+    self = [super initWithFrame:NSZeroRect];
+    if (self) {
+        self.boxType = NSBoxCustom;
+        self.titlePosition = NSNoTitle;
+        self.cornerRadius = 5;
+        self.borderWidth = 1;
+        self.contentViewMargins = NSZeroSize;
+        _name = [NSTextField labelWithString:name];
+        _name.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+        _name.translatesAutoresizingMaskIntoConstraints = NO;
+        _name.accessibilityElement = NO;
+        [self.contentView addSubview:_name];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.heightAnchor constraintEqualToConstant:21],
+            [self.widthAnchor constraintEqualToConstant:MAX(26, ceil(_name.intrinsicContentSize.width) + 12)],
+            [_name.centerXAnchor constraintEqualToAnchor:self.contentView.centerXAnchor],
+            [_name.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_name.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.leadingAnchor constant:6],
+        ]];
+        self.accessibilityElement = YES;
+        self.accessibilityRole = NSAccessibilityStaticTextRole;
+        self.accessibilityLabel = name;
+        _available = YES;
+        [self showInput:nil];
+    }
+    return self;
+}
+
+- (void)showInput:(GCControllerButtonInput *)input {
+    BOOL available = input != nil;
+    BOOL pressed = input.isPressed;
+    if (_available == available && _pressed == pressed) return;
+    _available = available;
+    _pressed = pressed;
+    self.fillColor = pressed ? NSColor.controlAccentColor : NSColor.controlBackgroundColor;
+    self.borderColor = pressed ? NSColor.controlAccentColor : NSColor.separatorColor;
+    _name.textColor = pressed ? NSColor.alternateSelectedControlTextColor
+                              : (available ? NSColor.labelColor : NSColor.tertiaryLabelColor);
+    self.accessibilityValue = pressed ? @"Pressed" : (available ? @"Released" : @"Unavailable");
+}
+
+@end
+
+@interface ControllerStickIndicator : NSView
+- (instancetype)initWithName:(NSString *)name;
+- (void)showDirection:(GCControllerDirectionPad *)direction;
+@end
+
+@implementation ControllerStickIndicator {
+    float _x;
+    float _y;
+}
+
+- (instancetype)initWithName:(NSString *)name {
+    self = [super initWithFrame:NSZeroRect];
+    if (self) {
+        [self.widthAnchor constraintEqualToConstant:40].active = YES;
+        [self.heightAnchor constraintEqualToConstant:40].active = YES;
+        self.accessibilityElement = YES;
+        self.accessibilityRole = NSAccessibilityStaticTextRole;
+        self.accessibilityLabel = name;
+        self.accessibilityValue = @"Centered";
+    }
+    return self;
+}
+
+- (void)showDirection:(GCControllerDirectionPad *)direction {
+    float x = direction.xAxis.value;
+    float y = direction.yAxis.value;
+    if (_x == x && _y == y) return;
+    _x = x;
+    _y = y;
+    self.accessibilityValue = [NSString stringWithFormat:@"X %+.2f, Y %+.2f", x, y];
+    self.needsDisplay = YES;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    NSRect circle = NSInsetRect(self.bounds, 1, 1);
+    NSPoint center = NSMakePoint(NSMidX(circle), NSMidY(circle));
+    NSBezierPath *outline = [NSBezierPath bezierPathWithOvalInRect:circle];
+    [NSColor.controlBackgroundColor setFill];
+    [outline fill];
+    [NSColor.separatorColor setStroke];
+    [outline stroke];
+
+    NSBezierPath *axes = [NSBezierPath bezierPath];
+    [axes moveToPoint:NSMakePoint(NSMinX(circle) + 5, center.y)];
+    [axes lineToPoint:NSMakePoint(NSMaxX(circle) - 5, center.y)];
+    [axes moveToPoint:NSMakePoint(center.x, NSMinY(circle) + 5)];
+    [axes lineToPoint:NSMakePoint(center.x, NSMaxY(circle) - 5)];
+    [axes stroke];
+
+    // Clamp diagonal inputs to the circle so the marker always stays inside.
+    CGFloat radius = NSWidth(circle) / 2 - 5;
+    CGFloat magnitude = hypot(_x, _y);
+    CGFloat scale = radius / MAX(1, magnitude);
+    NSRect marker = NSMakeRect(center.x + _x * scale - 3.5, center.y + _y * scale - 3.5, 7, 7);
+    [(magnitude > 0.03 ? NSColor.controlAccentColor : NSColor.secondaryLabelColor) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:marker] fill];
+}
+
+@end
+
 @interface LauncherSettings : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(strong) NSWindow *window;
 @property(strong) NSImageView *preview;
@@ -110,8 +227,14 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
 @property(strong) NSButton *openLogButton;
 @property(strong) NSButton *reportButton;
 @property(strong) NSTextField *controllerName;
-@property(strong) NSTextField *controllerButtons;
-@property(strong) NSTextField *controllerSticks;
+@property(strong) NSView *controllerMessageRow;
+@property(strong) NSTextField *controllerMessage;
+@property(copy) NSArray<NSView *> *controllerInputRows;
+@property(copy) NSArray<ControllerButtonIndicator *> *controllerButtons;
+@property(strong) ControllerStickIndicator *leftStick;
+@property(strong) ControllerStickIndicator *rightStick;
+@property(strong) NSLevelIndicator *leftTrigger;
+@property(strong) NSLevelIndicator *rightTrigger;
 @property(strong) NSTimer *controllerTimer;
 @property(copy) NSString *savedIcon;
 @property(copy) NSString *script;
@@ -162,6 +285,29 @@ static NSStackView *verticalStack(NSArray<NSView *> *rows, CGFloat spacing) {
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = spacing;
     return stack;
+}
+
+static NSStackView *controllerPair(NSString *label, NSView *indicator) {
+    NSStackView *pair = [NSStackView stackViewWithViews:@[indicator, detailLabel(label)]];
+    pair.alignment = NSLayoutAttributeCenterY;
+    pair.spacing = 8;
+    [pair.widthAnchor constraintEqualToConstant:128].active = YES;
+    return pair;
+}
+
+static NSLevelIndicator *triggerIndicator(NSString *name) {
+    NSLevelIndicator *trigger = [NSLevelIndicator new];
+    trigger.levelIndicatorStyle = NSLevelIndicatorStyleContinuousCapacity;
+    trigger.minValue = 0;
+    trigger.maxValue = 1;
+    trigger.warningValue = 1;
+    trigger.criticalValue = 1;
+    trigger.fillColor = NSColor.controlAccentColor;
+    trigger.warningFillColor = NSColor.controlAccentColor;
+    trigger.criticalFillColor = NSColor.controlAccentColor;
+    trigger.accessibilityLabel = name;
+    [trigger.widthAnchor constraintEqualToConstant:83].active = YES;
+    return trigger;
 }
 
 static NSView *settingsRow(NSString *title, NSView *field) {
@@ -651,49 +797,79 @@ static NSString *logField(NSString *text, NSString *pattern) {
     GCExtendedGamepad *pad = controller.extendedGamepad;
     self.controllerName.stringValue = controller ? (controller.vendorName ?: @"Game controller")
                                                 : @"No controller connected";
+    self.controllerMessageRow.hidden = pad != nil;
+    for (NSView *row in self.controllerInputRows) {
+        row.hidden = pad == nil;
+    }
     if (!pad) {
-        self.controllerButtons.stringValue = controller
-            ? @"This controller has no extended gamepad profile."
-            : @"Connect a game controller to test its inputs.";
-        self.controllerSticks.stringValue = @"";
+        self.controllerMessage.stringValue = controller
+            ? @"This controller does not provide an extended gamepad profile."
+            : @"Pair a gamepad in System Settings or connect it by USB.";
         return;
     }
 
-    // All controls are read from the active profile. No input is sent to the title.
-    NSArray<GCControllerButtonInput *> *buttons = @[
+    // Keep this order in sync with the two button rows below.
+    GCControllerButtonInput *__unsafe_unretained buttons[] = {
         pad.buttonA, pad.buttonB, pad.buttonX, pad.buttonY, pad.leftShoulder, pad.rightShoulder,
-        pad.dpad.up, pad.dpad.down, pad.dpad.left, pad.dpad.right, pad.buttonMenu,
-    ];
-    NSArray<NSString *> *names = @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"↑", @"↓", @"←", @"→", @"Menu"];
-    NSMutableArray<NSString *> *pressed = [NSMutableArray array];
-    for (NSUInteger index = 0; index < buttons.count; index++) {
-        if (buttons[index].isPressed) [pressed addObject:names[index]];
+        pad.leftThumbstickButton, pad.rightThumbstickButton, pad.dpad.up, pad.dpad.down,
+        pad.dpad.left, pad.dpad.right, pad.buttonMenu, pad.buttonOptions, pad.buttonHome,
+    };
+    for (NSUInteger index = 0; index < sizeof(buttons) / sizeof(buttons[0]); index++) {
+        [self.controllerButtons[index] showInput:buttons[index]];
     }
-    if (pad.leftThumbstickButton.isPressed) [pressed addObject:@"L3"];
-    if (pad.rightThumbstickButton.isPressed) [pressed addObject:@"R3"];
-    if (pad.buttonOptions.isPressed) [pressed addObject:@"Options"];
-    if (pad.buttonHome.isPressed) [pressed addObject:@"Home"];
-    self.controllerButtons.stringValue = pressed.count
-        ? [NSString stringWithFormat:@"Pressed  %@", [pressed componentsJoinedByString:@"  ·  "]]
-        : @"No buttons pressed";
-    self.controllerSticks.stringValue = [NSString stringWithFormat:
-        @"Left stick   %+.2f, %+.2f\nRight stick  %+.2f, %+.2f\nTriggers     L %.2f   R %.2f",
-        pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value,
-        pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value,
-        pad.leftTrigger.value, pad.rightTrigger.value];
+    [self.leftStick showDirection:pad.leftThumbstick];
+    [self.rightStick showDirection:pad.rightThumbstick];
+    self.leftTrigger.doubleValue = pad.leftTrigger.value;
+    self.rightTrigger.doubleValue = pad.rightTrigger.value;
 }
 
 - (NSView *)controllerSettings {
     self.controllerName = sectionTitle(@"No controller connected");
-    self.controllerButtons = detailLabel(@"Connect a game controller to test its inputs.");
-    self.controllerSticks = [NSTextField wrappingLabelWithString:@""];
-    self.controllerSticks.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize
-                                                           weight:NSFontWeightRegular];
-    return settingsSection(@[
-        settingsRow(@"Controller", self.controllerName),
-        settingsSeparator(),
-        settingsRow(@"Live input", verticalStack(@[self.controllerButtons, self.controllerSticks], 8)),
-    ], nil);
+    self.controllerMessage = detailLabel(@"");
+    self.controllerMessageRow = settingsRow(@"Connection", self.controllerMessage);
+
+    NSMutableArray<ControllerButtonIndicator *> *badges = [NSMutableArray array];
+    NSMutableArray<NSView *> *buttonRows = [NSMutableArray array];
+    for (NSArray<NSString *> *names in @[
+        @[@"A", @"B", @"X", @"Y", @"LB", @"RB", @"L3", @"R3"],
+        @[@"↑", @"↓", @"←", @"→", @"Menu", @"View", @"Home"],
+    ]) {
+        NSStackView *row = [NSStackView new];
+        row.spacing = 5;
+        for (NSString *name in names) {
+            ControllerButtonIndicator *badge = [[ControllerButtonIndicator alloc] initWithName:name];
+            [badges addObject:badge];
+            [row addArrangedSubview:badge];
+        }
+        [buttonRows addObject:row];
+    }
+    self.controllerButtons = badges;
+
+    self.leftStick = [[ControllerStickIndicator alloc] initWithName:@"Left stick"];
+    self.rightStick = [[ControllerStickIndicator alloc] initWithName:@"Right stick"];
+    NSStackView *sticks = [NSStackView stackViewWithViews:@[
+        controllerPair(@"Left", self.leftStick),
+        controllerPair(@"Right", self.rightStick),
+    ]];
+    sticks.spacing = 12;
+    self.leftTrigger = triggerIndicator(@"Left trigger");
+    self.rightTrigger = triggerIndicator(@"Right trigger");
+    NSStackView *triggers = [NSStackView stackViewWithViews:@[
+        controllerPair(@"Left", self.leftTrigger),
+        controllerPair(@"Right", self.rightTrigger),
+    ]];
+    triggers.spacing = 12;
+    self.controllerInputRows = @[
+        settingsRow(@"Buttons", verticalStack(buttonRows, 5)),
+        settingsRow(@"Sticks", sticks),
+        settingsRow(@"Triggers", triggers),
+    ];
+    NSArray *rows = @[
+        settingsRow(@"Controller", self.controllerName), settingsSeparator(), self.controllerMessageRow,
+    ];
+    NSView *content = settingsSection([rows arrayByAddingObjectsFromArray:self.controllerInputRows], nil);
+    [self displayController:nil];
+    return content;
 }
 
 - (void)settingsTabDidChange:(NSString *)identifier {
