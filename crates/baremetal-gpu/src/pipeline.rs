@@ -1790,7 +1790,8 @@ mod tests {
 
     /// The root signature of a graphics description (+0) reaches the guessed programs' parts,
     /// where it sizes their root constants: b500 at user data 0 takes the 2 dwords its root
-    /// signature gives, where the guess stretches it up to the table at user data 3.
+    /// signature gives, where the guess stretches it up to the table at user data 3. A root
+    /// signature the program disagrees with is refused by the translation, not by the pipeline.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_graphics_descriptions_root_signature_sizes_its_programs_root_constants() {
@@ -1844,6 +1845,14 @@ mod tests {
         };
         assert_eq!(constants(Some(&root)), Some((0, 2)));
         assert_eq!(constants(None), Some((0, 3)));
+        // A root signature that makes b500 run into the table (4 dwords from user data 0): the
+        // pipeline's containers are still made, and the vertex program's translation refuses it.
+        let mut wide = root.clone();
+        wide[56..60].copy_from_slice(&4u32.to_le_bytes());
+        // SAFETY: as above.
+        let stages = unsafe { graphics_containers(Some(&wide), pairs.as_ptr().cast()) }.unwrap();
+        let why = stages[0].native().err().expect("refused").to_owned();
+        assert!(why.contains("root constants overlapping another root parameter"), "{why}");
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {

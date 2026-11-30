@@ -100,7 +100,16 @@ pub fn container_with_root(
 ) -> Result<Vec<u8>, ShaderError> {
     let ps_input = ps_input.filter(|_| stage == HwStage::Ps);
     let user_sgprs = user_sgprs.filter(|_| stage == HwStage::Ps);
-    let (program, sigs) = infer_with(stage, code, meta, ps_input, user_sgprs, root)?;
+    let (program, sigs) = match infer_with(stage, code, meta, ps_input, user_sgprs, root) {
+        Ok(made) => made,
+        // A program the root signature disagrees with (its root constants' sizes): the part
+        // still carries the root signature, with the signatures inferred without it, so the
+        // translation refuses the program with that reason (as any refusal: logged when used,
+        // dumped by `BAREMETAL_DUMP_REFUSED`, seen by a corpus sweep) and the pipeline is made
+        // as without it.
+        Err(why) if root.is_some() => infer_with(stage, code, meta, ps_input, user_sgprs, None).map_err(|_| why)?,
+        Err(why) => return Err(why),
+    };
     let mut part = MAGIC.to_vec();
     for w in [u32::from(program.stage == HwStage::Ps), code.len() as u32, meta.len() as u32] {
         part.extend(w.to_le_bytes());
@@ -1757,7 +1766,9 @@ mod tests {
 
     /// Root constants the root signature makes run into another parameter, or past the 32
     /// user-data dwords, disagree with the metadata: refused. A constants record whose slot the
-    /// root signature does not give as constants is refused too.
+    /// root signature does not give as constants is refused too. The refusal is the translation's:
+    /// the container is still made, with the root signature, and its translation fails with the
+    /// reason.
     #[test]
     fn root_constants_the_root_signature_sizes_wrongly_are_refused() {
         let meta = meta_with(&[rec(2, 0, 0, 0), rec(0, 3, 3, 1)]);
@@ -1772,6 +1783,11 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(why.contains("root constants past the user SGPRs"), "{why}");
+        let root = crate::native::tests::rts0(&[(1, 4), (0, 0)]);
+        let c = container_with_root(HwStage::Vs, &ngg_code(), &meta, None, None, Some(&root)).unwrap();
+        let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+        let why = super::super::translate_with(&c, options).err().unwrap().to_string();
+        assert!(why.contains("root constants overlapping another root parameter"), "{why}");
     }
 
     /// A pixel part with a root signature but no input words writes them as 0, which reads as
