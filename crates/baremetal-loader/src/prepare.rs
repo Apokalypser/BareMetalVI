@@ -177,10 +177,22 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 mod tests {
     use super::*;
 
+    use baremetal_pe::MACHINE_AMD64;
+
+    include!("../../baremetal-pe/tests/fixtures/image.rs");
+
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
+    fn patches_a_pe_executable() {
+        check_patched_executable(test_executable());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn patches_own_test_binary() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        check_patched_executable(std::fs::read(std::env::current_exe().unwrap()).unwrap());
+    }
+
+    fn check_patched_executable(original: Vec<u8>) {
         let prepared = prepare(&original).unwrap();
         assert!(!prepared.info.is_dll(), "info describes the original");
         assert!(prepared.info.import_count() > 0);
@@ -206,9 +218,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn keeps_iat_slots_when_import_size_excludes_the_terminator() {
-        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut original = test_executable();
         let info = ImageInfo::parse(&original).unwrap();
         let directory = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
         // This linker layout counts the descriptors for real modules only.
@@ -276,9 +287,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn file_name_is_stable_per_build() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let original = test_executable();
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());
