@@ -865,6 +865,24 @@ fn stencil_face(f: &StencilFace, s: &StencilState) -> Retained<MTLStencilDescrip
     d
 }
 
+pub(crate) type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: Metal makes no depth-stencil state on this thread (`new_depth_state`).
+    static REFUSE_DEPTH_STATE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A depth-stencil state of `desc`, or `None` when Metal makes none (it may return nil; when
+/// is not documented).
+pub(crate) fn new_depth_state(dev: &ProtocolObject<dyn MTLDevice>, desc: &MTLDepthStencilDescriptor) -> Option<DepthState> {
+    #[cfg(test)]
+    if REFUSE_DEPTH_STATE.with(Cell::get) {
+        return None;
+    }
+    dev.newDepthStencilStateWithDescriptor(desc)
+}
+
 fn address(a: Address) -> MTLSamplerAddressMode {
     match a {
         Address::Wrap => MTLSamplerAddressMode::Repeat,
@@ -3943,20 +3961,6 @@ std::thread_local! {
     static FAIL_AFTER_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: this thread's next split submission gets no piece event.
     static FAIL_PIECE_EVENT: Cell<bool> = const { Cell::new(false) };
-    /// Tests: Metal makes no depth-stencil state on this thread (`new_depth_state`).
-    static REFUSE_DEPTH_STATE: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(crate) type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
-
-/// A depth-stencil state of `desc`, or `None` when Metal makes none (it may return nil; when
-/// is not documented).
-pub(crate) fn new_depth_state(dev: &ProtocolObject<dyn MTLDevice>, desc: &MTLDepthStencilDescriptor) -> Option<DepthState> {
-    #[cfg(test)]
-    if REFUSE_DEPTH_STATE.with(Cell::get) {
-        return None;
-    }
-    dev.newDepthStencilStateWithDescriptor(desc)
 }
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
