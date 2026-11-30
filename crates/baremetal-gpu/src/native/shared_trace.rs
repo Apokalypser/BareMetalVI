@@ -546,10 +546,16 @@ fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<bare
                     if let Some((prev, prec, pf)) = users.get(&ea)
                         && *prec != rec
                         && frame.saturating_sub(*pf) <= 3
-                        && (how.is_some() || [prev.as_str(), me.as_str()].iter().any(|u| u.starts_with("draw:") && u.contains(":1.4:")))
+                        && how.is_some()
                         && REUSES.fetch_add(1, Ordering::Relaxed) < 20_000
                     {
                         eprintln!("SHAREDREUSE frame={frame} entry={ea:#x} now={me} rec={} before={prev} rec={} frame={pf}", hex(&rec), hex(prec));
+                    }
+                    if who.starts_with("cs:") && b.is_some_and(|b| b.1) {
+                        PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (me.clone(), rec, baremetal_platform::watch::ticks(), frame));
+                    }
+                    if who.starts_with("draw:") && label.ends_with(".4") {
+                        DRAW_RECS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(rec, me.clone());
                     }
                     users.insert(ea, (me, rec, frame));
                     if how.is_some() {
@@ -572,6 +578,39 @@ fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<bare
     }
     if let Some(how) = how {
         eprintln!("SHAREDDISP frame={frame} prog={who} how={how} root={} entries={}", slots.join(","), list.join(","));
+    }
+}
+
+/// Compute unordered-access entries recorded in the last 3 frames: entry address -> who, record,
+/// ticks and frame when recorded.
+static PENDING: Mutex<Option<HashMap<u64, (String, [u8; 12], u64, u64)>>> = Mutex::new(None);
+/// Records G-buffer draws named at a `.4` entry (the meshlets): record -> who.
+static DRAW_RECS: Mutex<Option<HashMap<[u8; 12], String>>> = Mutex::new(None);
+
+/// The host writes backend heap entry `entry` with `record` (#14): `SHAREDRACE` when a compute
+/// dispatch recorded in the last 3 frames named it as unordered access with another record and
+/// the GPU has not finished all work submitted (`idle()` false): that dispatch may still run and
+/// write through the new view. `draw=` names a G-buffer draw whose meshlet entry held that record.
+pub(super) fn entry_written(entry: u64, record: [u8; 12], idle: &dyn Fn() -> bool) {
+    if !COLLECTING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = p.as_mut() else { return };
+    let frame = crate::frame::current();
+    p.retain(|_, v| frame.saturating_sub(v.3) <= 3);
+    let Some((who, rec, at, f)) = p.get(&entry).cloned() else { return };
+    if rec == record {
+        return;
+    }
+    p.remove(&entry);
+    if idle() {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 50_000 {
+        let draw = DRAW_RECS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|d| d.get(&record).cloned()).unwrap_or_else(|| "-".into());
+        eprintln!("SHAREDRACE frame={frame} entry={entry:#x} by={who} rec={} at_frame={f} us={} new={} draw={draw}", hex(&rec), micros(baremetal_platform::watch::ticks().saturating_sub(at)), hex(&record));
     }
 }
 
