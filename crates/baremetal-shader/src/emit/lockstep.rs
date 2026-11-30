@@ -486,9 +486,13 @@ fn pair(inst: &Inst, op: &gfx10::Operand) -> Option<[Value; 2]> {
 /// `s_cselect_b64` (on an SCC no wave has its own of) of such masks, 0 and -1 (#308: the
 /// `s_and_b64 vcc, exec, s[6:7]` behind a constant buffer's flag, `s[6:7]` being
 /// `s_cselect_b64 exec, 0`). Each is a pair of dwords one instruction or join wrote together.
+/// None under [`Program::thread_counts`]: a wave past the dispatch's count starts with EXEC 0.
 fn launch_or_none(p: &Program, split: &crate::structure::Set<Value>) -> crate::structure::Map<[Value; 2], bool> {
     let entry = |r: u8| p.inputs.iter().find(|x| x.0 == Reg::S(r)).map(|x| x.1);
     let mut whole: crate::structure::Map<[Value; 2], bool> = Default::default();
+    if p.thread_counts {
+        return whole;
+    }
     if let (Some(lo), Some(hi)) = (entry(EXEC), entry(EXEC + 1)) {
         whole.insert([lo, hi], true);
     }
@@ -907,9 +911,16 @@ mod tests {
     /// Whether every block of a 128-thread wave64 group (two console waves) that holds an
     /// `s_barrier` is reached alike by both waves (`group_blocks`), user SGPRs s0 to s7.
     fn barriers_alike(words: &[u32]) -> bool {
+        barriers_alike_with(words, false)
+    }
+
+    /// [`barriers_alike`], dispatched by thread counts or not ([`Program::thread_counts`]).
+    fn barriers_alike_with(words: &[u32], thread_counts: bool) -> bool {
         let cs = crate::native::ComputeIo { rsrc2: 1 << 15 | 8 << 1, threads: [128, 1, 1] };
         let code: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let q = branches(&crate::ir::build(&code, true, 16).unwrap());
+        let mut p = crate::ir::build(&code, true, 16).unwrap();
+        p.thread_counts = thread_counts;
+        let q = branches(&p);
         let st = structure::lockstep(&q).unwrap();
         let alike = group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q));
         (0..q.blocks.len())
@@ -947,6 +958,9 @@ mod tests {
         ];
         assert!(barriers_alike(&program(&[], flag)));
         assert!(barriers_alike(&program(restored, flag)));
+        // Dispatched by thread counts, a wave past the count starts with EXEC 0: its mask is 0
+        // while the other wave's is not (review of #337, as #335 does).
+        assert!(!barriers_alike_with(&program(&[], flag), true));
         // v_cmp_gt_u32 s[6:7], 20, v0
         assert!(!barriers_alike(&program(&[], &[0xD4C4_0006, 0x0202_0094])));
         // v_readfirstlane_b32 s4, v0; s_cmp_eq_u32 s4, 0; s_cselect_b64 s[6:7], exec, 0
@@ -981,5 +995,10 @@ mod tests {
         GROUP_LOOPS.set(false);
         assert!(same);
         assert!(!own);
+        // Dispatched by thread counts, a wave past the count writes no lane of the VGPR.
+        GROUP_LOOPS.set(true);
+        let counted = barriers_alike_with(&program(0x7E04_0C04), true);
+        GROUP_LOOPS.set(false);
+        assert!(!counted);
     }
 }
