@@ -78,6 +78,11 @@ pub fn note_page(kind: &'static str, key: (usize, usize)) {
     q.push_back((kind, frame));
 }
 
+/// The frame now (for the runtime's notes).
+pub fn frame() -> u64 {
+    crate::frame::current()
+}
+
 /// Whether `BAREMETAL_TRACE_WRITE_LOG` is set.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -999,6 +999,9 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    if baremetal_gpu::write_log::on() {
+        enqueued().lock().unwrap_or_else(|e| e.into_inner()).insert((request.destination as u64, request.offset), baremetal_gpu::write_log::frame());
+    }
     queue(this, Command::Read(request));
 }
 
@@ -1336,6 +1339,38 @@ fn fill_at(
     Ok(())
 }
 
+/// `BAREMETAL_TRACE_WRITE_LOG` (#14): the frame each request was enqueued in, by destination and
+/// file offset, taken when it is written.
+fn enqueued() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, u64), u64>> {
+    static ENQUEUED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u64, u64), u64>>> = std::sync::OnceLock::new();
+    ENQUEUED.get_or_init(Default::default)
+}
+
+/// What a write changed: bytes changed, the first and last changed offsets, and the runs of 16
+/// bytes or more that went from not all zero to zero (at most 4).
+fn changed(before: &[u8], after: &[u8]) -> String {
+    let n = before.len().min(after.len());
+    let diff = (0..n).filter(|&i| before[i] != after[i]).count();
+    let first = (0..n).find(|&i| before[i] != after[i]);
+    let last = (0..n).rev().find(|&i| before[i] != after[i]);
+    let mut zeroed = Vec::new();
+    let mut i = 0;
+    while i < n && zeroed.len() < 4 {
+        if after[i] == 0 {
+            let start = i;
+            while i < n && after[i] == 0 {
+                i += 1;
+            }
+            if i - start >= 16 && before[start..i].iter().any(|&b| b != 0) {
+                zeroed.push(format!("{start:#x}+{:#x}", i - start));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    format!("changed={diff:#x} first={first:x?} last={last:x?} zeroed={zeroed:?}")
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1357,15 +1392,19 @@ fn into_destination(
         if !baremetal_gpu::write_log::on() {
             return fill(out).map(drop);
         }
+        let before = (len <= 4 << 20).then(|| out.to_vec());
         let result = fill(out);
-        // #14: what the request was and how its output starts (leading zero bytes).
+        // #14: what the request was, how its output starts (leading zero bytes), what it changed
+        // and the frame it was enqueued in.
         let lead = out.iter().take(1 << 16).take_while(|&&b| b == 0).count();
+        let diff = before.as_deref().map_or_else(String::new, |b| changed(b, out));
+        let queued = enqueued().lock().unwrap_or_else(|e| e.into_inner()).remove(&(request.destination as u64, request.offset));
         baremetal_gpu::write_log::note_detail(
             "dstorage",
             request.destination as u64,
             len as u64,
             format!(
-                "opt={:#x} file_off={:#x} src={:#x} dst={:#x} wrote={:?} lead0={lead:#x}",
+                "opt={:#x} file_off={:#x} src={:#x} dst={:#x} wrote={:?} lead0={lead:#x} queued_f={queued:?} {diff}",
                 request.options, request.offset, request.source_size, request.destination_size, result.as_ref().ok()
             ),
         );
