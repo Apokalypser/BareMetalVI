@@ -49,17 +49,36 @@ native_binary() {
   printf '%s/x86_64-apple-darwin/release/baremetal\n' "$target_dir"
 }
 
+launcher_settings_dir() {
+  printf '%s/Library/Application Support/BareMetalVI\n' "$HOME"
+}
+
+is_app_icon() {
+  [[ -f "$1" && $(/usr/bin/sips -g format "$1" 2>/dev/null | tail -n 1) == "  format: icns" ]]
+}
+
+# Serialize writes to a bundle across setup, launches, and the Settings panel.
+stage_native_bundle() {
+  local script="${BASH_SOURCE[0]}"
+  /usr/bin/lockf -k "$(dirname "$1")/.baremetal-bundle.lock" /bin/bash -c '
+    source "$1"
+    stage_native_bundle_locked "$2"
+  ' bash "$script" "$1"
+}
+
 # Wraps the built host executable in a minimal .app bundle beside it so macOS
 # sees an Info.plist with LSApplicationCategoryType=public.app-category.games
 # and LSSupportsGameMode=true, allowing Game Mode to engage in full screen (#29).
 # Prints the bundled executable path.
-stage_native_bundle() {
+stage_native_bundle_locked() {
   local bin="$1"
   local bundle="$(dirname "$bin")/baremetal.app"
   local contents="$bundle/Contents"
   local macos="$contents/MacOS"
   local app_bin="$macos/baremetal"
   local plist="$contents/Info.plist"
+  local icon="$contents/Resources/AppIcon.icns"
+  local source_icon="${BAREMETAL_APP_ICON-$(launcher_settings_dir)/AppIcon.icns}"
   local stamp="${bundle}.sha256"
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
@@ -97,7 +116,30 @@ stage_native_bundle() {
 </dict>
 </plist>
 PLIST
+  if [[ -n "$source_icon" && ! -f "$source_icon" ]]; then
+    [[ -z "${BAREMETAL_APP_ICON+x}" ]] || echo "App icon not found: $source_icon" >&2
+    source_icon=""
+  fi
+  if [[ -n "$source_icon" ]] && ! cmp -s "$source_icon" "$icon"; then
+    rm -f "$stamp" || return 1
+    if is_app_icon "$source_icon" &&
+      mkdir -p "$(dirname "$icon")" && cp "$source_icon" "$icon.tmp" && mv -f "$icon.tmp" "$icon"; then
+      changed=1
+    else
+      echo "Could not stage app icon: $source_icon" >&2
+      rm -f "$icon.tmp"
+      source_icon=""
+    fi
+  fi
+  if [[ -n "$source_icon" ]]; then
+    /usr/bin/plutil -insert CFBundleIconFile -string AppIcon.icns "$plist.tmp" || return 1
+  elif [[ -e "$icon" ]]; then
+    rm -f "$stamp" || return 1
+    rm -f "$icon" || return 1
+    changed=1
+  fi
   if [[ ! -f "$plist" ]] || ! cmp -s "$plist.tmp" "$plist"; then
+    rm -f "$stamp" || return 1
     mv -f "$plist.tmp" "$plist" || return 1
     changed=1
   else
@@ -106,14 +148,17 @@ PLIST
   # Track the source binary with a SHA-256 stamp rather than `cmp -s "$bin" "$app_bin"`,
   # because `codesign --force` rewrites Mach-O signatures inside `$app_bin`.
   if [[ ! -x "$app_bin" || ! -f "$stamp" || "$(cat "$stamp" 2>/dev/null)" != "$src_hash" ]]; then
-    # Remove before copying so Apple Silicon never sees an in-place Mach-O
-    # overwrite against a cached vnode code signature.
-    rm -f "$app_bin"
-    cp "$bin" "$app_bin" || return 1
-    chmod +x "$app_bin" || return 1
     changed=1
   fi
   if (( changed )); then
+    # codesign rewrites the executable. Replace the vnode first so Settings
+    # can restage a bundle without rewriting a running process's executable.
+    local next_bin
+    next_bin=$(mktemp "$(dirname "$bin")/.baremetal-executable.XXXXXX") || return 1
+    if ! cp "$bin" "$next_bin" || ! chmod +x "$next_bin" || ! mv -f "$next_bin" "$app_bin"; then
+      rm -f "$next_bin"
+      return 1
+    fi
     rm -f "$contents/.source-sha256"
     local sign_ok=1
     if [[ -x /usr/bin/codesign ]]; then
@@ -123,7 +168,13 @@ PLIST
       printf '%s\n' "$src_hash" > "$stamp" || return 1
     else
       rm -f "$stamp"
+      if [[ -n "$source_icon" ]]; then
+        echo "Could not sign the bundle with its custom icon. Retrying with the default icon." >&2
+        BAREMETAL_APP_ICON= stage_native_bundle_locked "$bin"
+        return $?
+      fi
     fi
+    touch "$bundle" || return 1
   fi
   printf '%s\n' "$app_bin"
 }

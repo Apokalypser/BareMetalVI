@@ -87,6 +87,9 @@ test_invalid_run_options() {
     [[ "$rc" == 2 ]] || fail "expected status 2 for missing $option value, got $rc"
     contains "$option"
   done
+  run_script run-native.sh --settings "$input"
+  [[ "$rc" == 2 ]] || fail "expected status 2 for --settings with a game path"
+  contains '--settings takes no game path'
   [[ ! -e "$RECORD" && ! -e "$repo/runs" ]] || fail "invalid option reached launcher setup"
 }
 test_decimal_seconds() {
@@ -315,13 +318,74 @@ UPDATED
   fi
 }
 
+test_launcher_icon_settings() {
+  local work="$(dirname "$repo")"
+  local mach="$work/fake target/baremetal"
+  local bundle="$(dirname "$mach")/baremetal.app"
+  local icon="$bundle/Contents/Resources/AppIcon.icns"
+  local saved="$HOME/Library/Application Support/BareMetalVI/AppIcon.icns"
+  local generic="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns"
+  mkdir -p "$(dirname "$mach")"
+  cp /usr/bin/true "$mach"
+
+  xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework ImageIO \
+    -framework UniformTypeIdentifiers "$scripts/../../apps/baremetal/src/launcher_settings.m" \
+    -o "$work/settings"
+  /usr/bin/sips -s format png -z 40 80 "$generic" --out "$work/custom.png" > /dev/null
+  "$work/settings" --convert-icon "$work/custom.png" "$work/converted.icns"
+  "$work/settings" --convert-icon "$generic" "$work/imported.icns"
+  cmp "$generic" "$work/imported.icns"
+
+  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$mach"
+  [[ "$rc" == 0 ]] || fail "could not apply the PNG-derived icon"
+  cmp "$saved" "$icon" || fail "saved icon differs from the staged copy"
+  [[ $(/usr/bin/plutil -extract CFBundleIconFile raw -o - "$bundle/Contents/Info.plist") == AppIcon.icns ]] ||
+    fail "the app does not declare its custom icon"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  local before after
+  before=$(stat -f '%i' "$bundle/Contents/MacOS/baremetal")
+  run_script launcher-settings.sh --apply-icon "$work/imported.icns" "$mach"
+  [[ "$rc" == 0 ]] || fail "could not replace the icon"
+  after=$(stat -f '%i' "$bundle/Contents/MacOS/baremetal")
+  [[ "$before" != "$after" ]] || fail "the icon change overwrote the executable vnode"
+  cmp "$generic" "$icon"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  run_script launcher-settings.sh --apply-icon "$input" "$mach"
+  [[ "$rc" != 0 ]] || fail "an invalid icon was accepted"
+  cmp "$generic" "$saved"
+  cmp "$generic" "$icon"
+
+  (source "$repo/tools/macos/native-binary.sh"; BAREMETAL_APP_ICON= stage_native_bundle "$mach" >/dev/null)
+  [[ ! -e "$icon" && -e "$saved" ]] || fail "script override altered the saved preference"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$saved" "$icon" || fail "launcher did not restore the saved choice"
+
+  touch "$bundle/Contents/unsealed"
+  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$mach"
+  [[ "$rc" != 0 ]] || fail "signing failure was treated as success"
+  cmp "$generic" "$saved" || fail "signing failure changed the saved preference"
+  rm "$bundle/Contents/unsealed"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$generic" "$icon" || fail "recovery did not restore the saved preference"
+
+  run_script launcher-settings.sh --apply-icon "" "$mach"
+  [[ "$rc" == 0 && ! -e "$icon" && ! -e "$saved" ]] || fail "default icon was not restored"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$work/not-built"
+  [[ "$rc" == 0 ]] || fail "preference could not be saved before building the host"
+  cmp "$work/converted.icns" "$saved"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

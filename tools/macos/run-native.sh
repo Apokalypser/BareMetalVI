@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
 # Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] <game folder or .exe>
+#        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
@@ -8,6 +9,11 @@
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
+
+if [[ "${1:-}" == --settings ]]; then
+  [[ $# -eq 1 ]] || { echo "--settings takes no game path or launch options" >&2; exit 2; }
+  exec /bin/bash "$(dirname "$0")/launcher-settings.sh"
+fi
 
 headless=()
 seconds=0
@@ -28,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --lifted)
       [[ -d "${2:-}" ]] || { echo "--lifted requires the folder of the recompiled title" >&2; exit 2; }
       lifted="$(cd "$2" && pwd)"; shift 2 ;;
-    -h|--help) sed -n 2,10p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,11p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -36,7 +42,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -eq 1 ]] || { sed -n 2,10p "$0"; exit 2; }
+[[ $# -eq 1 ]] || { sed -n 2,11p "$0"; exit 2; }
 
 ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 
@@ -77,6 +83,9 @@ export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
 export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
 # Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
 export BAREMETAL_KEYS="${BAREMETAL_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)}"
+export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"
+export BAREMETAL_SETTINGS_BINARY="$bin"
+export BAREMETAL_SETTINGS_ICON_PATH="$(launcher_settings_dir)/AppIcon.icns"
 echo "Running $exe (console=$console)"
 echo "Log: $log"
 

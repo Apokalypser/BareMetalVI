@@ -6,6 +6,19 @@ Wine-based work continues on the `test/run-C*` branches. This branch (`native/ho
 
 ## macOS setup and launcher paths
 
+Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
+run. Before starting a game, open the same panel with
+`tools/macos/run-native.sh --settings`. Import a local PNG or ICNS file,
+preview it, then click **Apply**. **Restore Default** returns to the bundled
+default icon. The saved icon is stored in
+`~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
+the launcher prepares the signed app bundle. If the host has already been
+built, Apply also updates its Finder icon without starting the game. The
+pre-launch panel updates the standard Rosetta build, and each other build
+picks up the saved icon on its next launch. Scripted runs can set
+`BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
+for that run.
+
 `native-setup.sh` and `run-native.sh` use Cargo's resolved `target_directory`
 from `cargo metadata --format-version 1 --no-deps --offline`. This honors
 `CARGO_TARGET_DIR` and local/global `build.target-dir` configuration, including
