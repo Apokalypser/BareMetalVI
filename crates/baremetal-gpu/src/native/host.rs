@@ -292,6 +292,50 @@ fn pool_may_go(mark: Option<u64>, done: impl FnOnce(u64) -> bool) -> bool {
     mark.is_none_or(done)
 }
 
+/// `BAREMETAL_TRACE_ASSET_ZEROING=<hash>,...` (off by default; #14): for draws and dispatches of
+/// those shaders, the first MiB of title memory from each root address (a mesh program's asset) is
+/// sampled once a frame every 256 bytes (16 bytes a sample). A sample that read non-zero and now
+/// reads all zero is logged with the frames between and what `crate::write_log` has for its bytes
+/// (with `BAREMETAL_TRACE_WRITE_LOG`), at most 256 lines: the frame a character's geometry was
+/// overwritten with zeros, and whether a host path wrote it.
+fn watch_asset_zeroing(name: &str, root: u64) {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        std::env::var("BAREMETAL_TRACE_ASSET_ZEROING").map(|v| v.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect()).unwrap_or_default()
+    });
+    if hashes.is_empty() || root == 0 || !hashes.iter().any(|h| name.contains(h.as_str())) {
+        return;
+    }
+    const SPAN: u64 = 1 << 20;
+    const STEP: u64 = 256;
+    const SAMPLES: usize = (SPAN / STEP) as usize;
+    // Per root: the frame last sampled, and which samples read non-zero then.
+    static SEEN: std::sync::Mutex<Option<HashMap<u64, (u64, Vec<bool>)>>> = std::sync::Mutex::new(None);
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let frame = crate::frame::current();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashMap::new);
+    if seen.get(&root).is_some_and(|(f, _)| *f == frame) {
+        return;
+    }
+    let mut now = vec![false; SAMPLES];
+    for (i, n) in now.iter_mut().enumerate() {
+        let mut b = [0u8; 16];
+        if super::safe_read((root + i as u64 * STEP) as *const u8, &mut b) {
+            *n = b.iter().any(|&x| x != 0);
+        }
+    }
+    if let Some((was_frame, was)) = seen.get(&root) {
+        for (i, (&before, &after)) in was.iter().zip(&now).enumerate() {
+            if before && !after && LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+                let at = root + i as u64 * STEP;
+                tracing::warn!(program = name, root = format!("{root:#x}"), offset = format!("{:#x}", i as u64 * STEP), from_frame = was_frame, to_frame = frame, writes = %crate::write_log::around(at, 16), "asset bytes went from non-zero to zero");
+            }
+        }
+    }
+    seen.insert(root, (frame, now));
+}
+
 /// A replaced span buffer ([`NativeHost::retired_spans`]): the submission count when it was
 /// replaced, the backend's work mark then, and the buffer.
 type RetiredSpan<Buf> = (u64, Option<u64>, Rc<Buf>);
@@ -3120,6 +3164,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword == 0 {
+                            watch_asset_zeroing(&b.name, *a);
+                        }
                         if u.dword == 0 && super::silent::on() {
                             super::silent::used("root-address", &b.name, u32::from(u.slot));
                             if self.memory.mapping_at(*a).is_none() {

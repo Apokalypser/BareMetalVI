@@ -34,6 +34,7 @@ pub fn note_page(kind: &'static str, key: (usize, usize)) {
     if !on() {
         return;
     }
+    count(kind, PAGE);
     let frame = crate::frame::current();
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     let q = pages.get_or_insert_with(HashMap::new).entry(key).or_default();
@@ -49,11 +50,30 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_WRITE_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// Writes noted so far by kind (count, bytes), logged at every power-of-two count of all of them,
+/// so a run shows which paths the log sees at all.
+fn count(kind: &'static str, len: u64) {
+    static COUNTS: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+    let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    match counts.iter_mut().find(|c| c.0 == kind) {
+        Some(c) => {
+            c.1 += 1;
+            c.2 += len;
+        }
+        None => counts.push((kind, 1, len)),
+    }
+    let total: u64 = counts.iter().map(|c| c.1).sum();
+    if total.is_power_of_two() && total >= 64 {
+        tracing::info!(total, by_kind = ?*counts, frame = crate::frame::current(), "write log: writes noted so far (kind, count, bytes)");
+    }
+}
+
 /// Notes a write of `len` bytes at title address `at`.
 pub fn note(kind: &'static str, at: u64, len: u64) {
     if !on() || at == 0 || len == 0 {
         return;
     }
+    count(kind, len);
     let frame = crate::frame::current();
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     let log = log.get_or_insert_with(HashMap::new);
