@@ -1726,6 +1726,35 @@ mod tests {
         assert_eq!(constants(&part_program(&c)), Some((0, 3)));
     }
 
+    /// A vertex program (no primitive export) whose last root parameter is root constants of 4
+    /// dwords, which its metadata names only by their first (user data 8), and which reads the
+    /// second (s9) and exports it: the shape of the 22 vertex programs the root signature changed
+    /// on a corpus (#11). The root signature sizes the record to 4, and s9 is read from user data
+    /// (slot 0, dword 1). Without one, the guess leaves the record one dword and s9 is not user
+    /// data (it reads 0).
+    #[test]
+    fn a_vertex_programs_last_root_constants_grow_to_the_root_signatures_size() {
+        let code = words(&[
+            0x7E00_0209, // v_mov_b32 v0, s9
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            ENDPGM,
+        ]);
+        let meta = meta_with(&[rec(2, 0, 8, 0)]);
+        let root = crate::native::tests::rts0(&[(1, 4)]);
+        let second = super::super::UserData { index: 9, slot: 0, root: RootType::Constants, dword: 1 };
+        let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+        let c = container_with_root(HwStage::Vs, &code, &meta, None, None, Some(&root)).unwrap();
+        let p = part_program(&c);
+        assert_eq!(p.stage, HwStage::Vs);
+        let constants = p.layout.iter().find(|r| r.root == RootType::Constants).map(|r| (r.user_data, r.sgprs));
+        assert_eq!(constants, Some((8, 4)), "{:?}", p.layout);
+        let h = super::super::translate_with(&c, options).unwrap();
+        assert!(h.user_data.contains(&second), "{:?}", h.user_data);
+        let bare = container(HwStage::Vs, &code, &meta).unwrap();
+        let h = super::super::translate_with(&bare, options).unwrap();
+        assert!(!h.user_data.iter().any(|u| u.index == 9), "{:?}", h.user_data);
+    }
+
     /// Root constants the root signature makes run into another parameter, or past the 32
     /// user-data dwords, disagree with the metadata: refused. A constants record whose slot the
     /// root signature does not give as constants is refused too.
