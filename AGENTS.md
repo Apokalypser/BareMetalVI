@@ -14,7 +14,7 @@ A team member who has the GDKX (docs, headers, samples) on their own machine may
 
 - Handling: it stays on the machine where it is. Never commit, vendor, attach, paste or send its files, headers, samples or passages anywhere: not into the repo, issues, PRs or chats, and not to any external service or model. Don't link its libraries, and don't run its installers or scripts. Treat the confidentiality notices that ship with it as binding on how it is handled.
 - What goes in the repo is our own code plus short facts in our own words, cited as "the GDK reference": for example, "indirect argument type 105 is DISPATCH_L2". When a fact replaces a marked guess, remove the guess marker and say in the issue what the reference settled.
-- Method slots: count every entry of the interface's whole function table in the header, nested parent tables included (IUnknown 3, ID3D12Object 4, then for a command list GetDevice and GetType), times 8. Do it with a small script over the `(D3DAPI* Name)` lines, not by hand. The 2026.10 headers have the title's *newer* list and queue layouts. Its older layout lacks `InsertGpuMarker` and `InsertTimingMarker` (list: just before ExecuteIndirect; queue: just after EndEvent), so its slots from there on are 0x10 lower. Example: DispatchX is entry 80 (0x280) in the header's list table, 0x270 in the older layout. Don't use a fixed offset from the header's own struct: it holds only right on one side of that gap.
+- Method slots: count every entry of the interface's whole function table in the header, nested parent tables included (IUnknown 3, ID3D12Object 4, then for a command list GetDevice and GetType), times 8. Do it with a small script over the `(D3DAPI* Name)` lines, not by hand. The 2026.10 headers have a newer list and queue layout than the title was built with. The title's layout lacks `InsertGpuMarker` and `InsertTimingMarker` (list: just before ExecuteIndirect; queue: just after EndEvent), so its slots from there on are 0x10 lower. Example: DispatchX is entry 80 (0x280) in the header's list table, 0x270 in the older layout. Don't use a fixed offset from the header's own struct: it holds only right on one side of that gap.
 
 ## Build and check
 
@@ -25,7 +25,7 @@ export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
 cargo build --release --target x86_64-apple-darwin -p baremetal
 ```
 
-No cross tools are needed. CI (`.github/workflows/ci-macos.yml`, GitHub-hosted runners) compiles every test target, lints the macOS target, runs the policy check and the tests that need no GPU. It does not run the GPU suites. Before opening a PR, run `tools/macos/verify.sh full`, or at least:
+No cross tools are needed. CI (`.github/workflows/ci-macos.yml`, GitHub-hosted runners) compiles every test target, lints the macOS target, runs the policy check and the tests that need no GPU. It runs the tests that need no GPU (the metal tests run in a non-required job and skip without the converter). Before opening a PR, run `tools/macos/verify.sh full`, or at least:
 
 ```bash
 cargo test --workspace --locked --no-run
@@ -37,9 +37,9 @@ and the tests of the crates you changed. The `baremetal-gpu` and `baremetal-meta
 
 ## Running the game
 
-You need your own copy of the game. Windowed, for a person: `tools/macos/run-native.sh <game folder>`. Headless, for agents and scripts: `--headless --seconds N`. Logs go to `runs/<date>/baremetal.log`. `tools/macos/run-summary.sh [log]` summarises a run log (fps per 64 frames, shader stalls and refusals, dropped work, audio, GPU errors, how it ended). `run-summary.sh --compare <before.log> <after.log>` prints a before/after table of two runs for an issue. `tools/macos/bench.sh <scene>` runs a scene headless three times and prints one row per run: use it for any number that goes in a PR. Details and diagnostics are in the `run-game` and `debug-graphics` skills (`.claude/skills/`) and `docs/switches.md`.
+You need your own copy of the game. Windowed, for a person: `tools/macos/run-native.sh <game folder>`. Headless, for agents and scripts: `--headless --seconds N`. Logs go to `runs/<date>/baremetal.log`. `tools/macos/run-summary.sh [log]` summarises a run log (fps per 64 frames, shader stalls and refusals, dropped work, audio, GPU errors, how it ended). `run-summary.sh --compare <before.log> <after.log>` prints a before/after table of two runs for an issue. `BENCH_PROFILES=<dir> tools/macos/bench.sh <scene> <game folder> [--runs N] [--seconds S]` runs a scene headless three times and prints one row per run: use it for any number that goes in a PR. A scene profile is your own save in a folder `<scene>/data.clean` under `BENCH_PROFILES` (today only the house scene has been used). Details and diagnostics are in the `run-game` and `debug-graphics` skills (`.claude/skills/`) and `docs/switches.md`.
 
-- Run one game at a time. If several agents share a machine, serialise runs with a lock: `/usr/bin/lockf -k <some>/game.lock timeout 150 nice <command>`.
+- Run one game at a time. If several agents share a machine, serialise runs with a lock: `/usr/bin/lockf -k /tmp/baremetal-game.lock nice tools/macos/run-native.sh --headless --seconds 150 <game folder>` (`--seconds` ends the run cleanly).
 - Keep builds polite: `-j6` or fewer, under `nice`.
 - The game saves its setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once setup has been completed, runs skip the setup screens; delete that folder to see them again.
 

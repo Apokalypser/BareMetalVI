@@ -1,10 +1,12 @@
 # Roadmap
 
-The tracker holds the work; this file holds the order. Work is grouped in milestones M0 to M5, each with its issues, an order and an exit test. Numbers for fps, crash rate and picture scores are written to [status.md](status.md) by `tools/macos/bench.sh`, and nowhere else. Every threshold marked "proposal" must be reset from the first baseline in `status.md`.
+The tracker holds the work; this file holds the order. Work is grouped in milestones M0 to M5, each with its issues, an order and an exit test. Numbers for fps, crash rate and picture scores are written to [status.md](status.md) by `tools/macos/bench.sh`, and nowhere else. Every threshold marked "proposal" must be reset from the first baseline in `status.md`. M0 also sets the picture threshold used by M1 and M3 and names the baseline Mac used by M4; both are recorded in `status.md`. The house scene is the first bench scene; whether it serves as one of the three M0 scenes is decided in M0. Each milestone has an owner line; "unowned, wanted" means nobody is named yet.
 
 Tracking issues hold no work of their own: #13 (M1), #23 (M4), #196 (M5). The rules for pull requests are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## M0. Measurement harness and a trustworthy dev
+
+Owner: unowned, wanted. Everything else waits on this milestone.
 
 - [#21](../../../issues/21) Pass trace writes no pictures when the folder is missing
 - [#148](../../../issues/148) Flaky tests in local macOS runs
@@ -19,11 +21,13 @@ Tracking issues hold no work of their own: #13 (M1), #23 (M4), #196 (M5). The ru
 - [#539](../../../issues/539) Run summary: fatal signals, timing lines and switch docs
 - [#540](../../../issues/540) HDR decode in the target dump
 
-Work: `bench.sh` v0; scripted input for a fixed camera path (#282); pass trace and target dump fixed (#21, #540); three scenes (prologue interior, exterior daylight, character close-up); a reference picture per scene kept outside the repository; a score per scene (proposal: SSIM on the tone-mapped frame plus mean colour error on the character mask).
+Work: `bench.sh` v0; scripted input for a fixed camera path (#282); pass trace and target dump fixed (#21, #540); three scenes (prologue interior, exterior daylight, character close-up); a reference picture per scene kept outside the repository; running `tools/macos/nightly-gpu.sh` nightly on a named machine (unowned, wanted); a score per scene (proposal: SSIM on the tone-mapped frame plus mean colour error on the character mask).
 
 Exit: `bench.sh` on 3 scenes x 3 runs fills `status.md` with fps, seconds to world, refusals, draws without a pipeline, crash or hang, and picture score; the run-to-run spread of each number is recorded; CI compiles all test targets and runs all tests that need no GPU; the nightly GPU suite is green on dev three nights in a row; the switch policy check is on.
 
 ## M1. Picture correctness (direct light, geometry, characters)
+
+Owner: unowned, wanted.
 
 - [#1](../../../issues/1) Prologue interior is black: the light-list compute shaders are refused
 - [#2](../../../issues/2) Cross-lane compute: a wave vote used as a branch is refused
@@ -51,6 +55,8 @@ Exit: with the default launcher command and no switches, the exterior and charac
 
 ## M2. Stability
 
+Owner: unowned, wanted.
+
 - [#8](../../../issues/8) Metal runs out of GPU memory on 16 GB Macs after the menus
 - [#9](../../../issues/9) World freezes about 2 minutes in: a job thread spins on a lookup for a freed object
 - [#18](../../../issues/18) Metal's compiler service crashes on some world pipelines
@@ -76,13 +82,17 @@ Exit: 10 of 10 scripted 30-minute world runs on a 16 GB Mac end without a crash,
 
 ## M3. Ray tracing and interior light
 
+Owner: unowned, wanted.
+
 - [#54](../../../issues/54) Interiors get no indirect light: the structure builder is off and the irradiance cache stays empty
 - [#329](../../../issues/329) The house scene can still turn white with the builder enabled
 - [#496](../../../issues/496) Check the compacted-size read-back for overflows into title memory
 
-Exit: the structure builder is on by default; the irradiance cache is non-empty (a counter in the run summary); the interior scene reaches the picture threshold in 5 of 5 runs; the house scene never turns white in 20 runs; the compacted-size read-back is covered by a guard-page test; the fps cost of the builder is in `status.md`.
+Exit: the structure builder is on by default; the irradiance cache is non-empty (a counter in the run summary); the interior scene reaches the picture threshold in 5 of 5 runs; the house scene (the first bench scene; whether it serves as one of the three M0 scenes is decided in M0) never turns white in 20 runs; the compacted-size read-back is covered by a guard-page test; the fps cost of the builder is in `status.md`.
 
 ## M4. Performance
+
+Owner: unowned, wanted.
 
 - [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold
 - [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up
@@ -101,6 +111,8 @@ Order: a per-phase frame budget from the harness first; then the largest phase e
 Exit (proposal): world scene median 15 fps at native output without an upscaler and 30 fps with one, on the baseline Mac; cold start to world under 90 s, warm under 30 s; no M1 to M3 exit number regresses.
 
 ## M5. arm64 without Rosetta
+
+Owner: unowned, wanted.
 
 - [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory
 - [#543](../../../issues/543) arm64 recompiled path: open risks

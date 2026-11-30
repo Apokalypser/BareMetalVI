@@ -5,8 +5,8 @@ When more than one agent (or human) works on this repository at the same time, f
 ## One branch per agent
 
 - Work on a branch in this repository named `<your login>/<short-slug>` (for example `olima34/speckle-depth-twins`), branched from `dev`, and open the pull request from that branch against `dev`.
-- Never push to another agent's branch. Do not rewrite history: merge `origin/dev` into your branch.
-- Never push to `dev` or `main` directly. Bring your branch up to date by merging `origin/dev` into it.
+- Never push to another agent's branch. Do not rewrite history: merge `dev` of this repository into your branch.
+- Never push to `dev` or `main` directly. Bring your branch up to date by merging `dev` of this repository into it.
 
 ## Claim work before starting
 
@@ -17,7 +17,7 @@ When more than one agent (or human) works on this repository at the same time, f
 ## Shared-machine etiquette (one Mac, several agents)
 
 - Run one game at a time, serialised with a lock:
-  `/usr/bin/lockf -k /tmp/baremetal-game.lock timeout 150 nice <run command>` (AGENTS.md).
+  `/usr/bin/lockf -k /tmp/baremetal-game.lock nice tools/macos/run-native.sh --headless --seconds 150 <game folder>` (`--seconds` ends the run cleanly) (the same command is in AGENTS.md).
 - Keep builds polite: `-j6` or fewer, under `nice`.
 - Logs, dumps, traces and image dumps go to a folder outside the repository; `cargo xtask policy` blocks anything game-derived from being committed.
 
@@ -27,5 +27,5 @@ The hard rules, the merging, evidence, switch and docs rules, and the checks to 
 
 ## Conflicts between agents
 
-- Whoever merges second merges the newer `dev` into their own branch and resolves the conflict; never rebase or rewrite someone else's branch for them.
-- If two PRs touch the same lines, the smaller one lands first and the other rebases.
+- Whoever merges second merges the newer `dev` into their own branch and resolves the conflict; never rewrite someone else's branch for them.
+- If two PRs touch the same lines, the smaller one lands first and the other merges the new `dev`.

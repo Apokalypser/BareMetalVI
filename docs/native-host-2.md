@@ -1,4 +1,4 @@
-> Frozen: no new entries. Investigation notes go in the issue; reference text goes to topic docs. Code comments still cite these files, so nothing is removed.
+> Frozen: no new entries. Investigation notes go in the issue; reference text goes to topic docs. Code comments still cite these files, so nothing is removed. Files of the old Windows host cited below are at the tag `last-windows-host`.
 
 # Native host notes, continued
 

@@ -9,11 +9,11 @@ Refs #<issue>
 <!-- Without evidence the pull request stays a draft. Keep the one that applies and delete the rest.
      Pictures stay on your machine: no screenshots, no game files, no dumps. See CONTRIBUTING.md, "Evidence". -->
 
-- **Picture change:** `tools/macos/bench.sh` on the scene `<name>`, 3 runs before and 3 after:
+- **Picture change:** `BENCH_PROFILES=<dir> tools/macos/bench.sh <scene> <game folder>` on the scene `<name>`, 3 runs before and 3 after. Until the M0 picture score exists, paste the bench rows and say in words what changed in the picture:
 
   | | Before | After |
   | --- | --- | --- |
-  | Score, run 1 / 2 / 3 | | |
+  | Bench rows, run 1 / 2 / 3 | | |
 
 - **Speed change:** median fps of 3 runs before and after, and the run-to-run spread from docs/status.md:
 
@@ -41,7 +41,7 @@ $ cargo xtask policy
 
 ## Switch
 
-<!-- A new `BAREMETAL_*` switch needs a row in crates/baremetal-core/src/switch.rs: kind, default, owner issue, expiry.
+<!-- A new `BAREMETAL_*` switch needs a row in the switch registry (crates/baremetal-core): kind, default, owner issue and, for a kill switch or experiment, the expiry date. See CONTRIBUTING.md, "Switches".
      Write "none" if the change adds no switch. -->
 
 ## Checklist

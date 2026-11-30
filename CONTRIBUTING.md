@@ -10,7 +10,7 @@ Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commit
 
 ## Set up
 
-Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. No cross tools are needed: nothing here targets Windows any more (the Windows host is kept at the git tag `last-windows-host`).
+Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. The Windows target is no longer supported (the last Windows host is at the git tag `last-windows-host`), so no cross tools are needed.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
@@ -19,7 +19,7 @@ cargo build --release --target x86_64-apple-darwin -p baremetal
 
 ## Check before you open a pull request
 
-`tools/macos/verify.sh full` runs everything below. At the least:
+`tools/macos/verify.sh full` runs the tests, the policy check and clippy; also run `cargo test --workspace --locked --no-run`. At the least:
 
 ```bash
 cargo test --workspace --locked --no-run
@@ -38,7 +38,7 @@ cargo xtask policy
 1. CI must pass on the merged result. One human merges, never the author.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
-4. At most 3 open pull requests per human (their agents included), and at most 1 of those touching each of `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs`.
+4. At most 3 open pull requests per human (their agents included, drafts too), and at most 1 of those touching each of `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs`.
 5. Until those files are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
 6. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
 
@@ -46,7 +46,7 @@ cargo xtask policy
 
 Put it in the pull request body (the template has the block). Without it the pull request stays a draft.
 
-1. **Picture change:** `tools/macos/bench.sh` on the named scene, 3 runs before and 3 after, scores in a table. Pictures stay on your machine.
+1. **Picture change:** `tools/macos/bench.sh` on the named scene, 3 runs before and 3 after. Until the M0 picture score exists, give the bench rows and say in words what changed in the picture. Pictures stay on your machine. A scene profile is your own save of the title in a folder `<scene>/data.clean` under `BENCH_PROFILES`; today only the house scene has been used.
 2. **Speed change:** median fps of 3 runs before and after; the gain must exceed the run-to-run spread printed in [docs/status.md](docs/status.md).
 3. **Stability change:** the number of runs and minutes without the failure signature, against the baseline rate.
 4. **Translator change:** a corpus sweep compare (AGENTS.md, "Checking a translator change") with no regression, and every changed output explained.
@@ -55,12 +55,12 @@ Put it in the pull request body (the template has the block). Without it the pul
 
 ### Switches
 
-Every switch is a row in `crates/baremetal-core/src/switch.rs`; [docs/switches.md](docs/switches.md) is generated from it.
+Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/switches.md](docs/switches.md) is generated from it.
 
-1. No registry row, no merge: `cargo xtask policy` fails on a `BAREMETAL_` name that is not registered. The row names the kind, the default, the owner issue and the expiry.
-2. Kinds: **config** (permanent); **trace or dump** (permanent, off by default, code in a trace module); **kill switch** for a new path (expires 7 days after merge: delete the switch or revert the path); **experiment**, off by default (expires in 14 days with a bench verdict in its issue, or it is deleted).
+1. No registry row, no merge. The row (or its text) names the kind, the default, the owner issue and, for a kill switch or experiment, the expiry date. The registry's check is not on yet (M0, #513), so reviewers check for the row until it is.
+2. Lifetimes: a **kill switch** for a new path expires 7 days after merge (delete the switch or revert the path); an **experiment** is off by default and expires in 14 days with a bench verdict in its issue, or it is deleted. Other switches are permanent; diagnostics are off by default and their code lives in a trace module.
 3. Names are `BAREMETAL_<AREA>_<THING>`, positive only (no `NO_`), with a `TRACE_` or `DUMP_` prefix for diagnostics and no bare words.
-4. One parser. Unset, empty or 0 is off; non-zero is on; anything else warns. Do not read a `BAREMETAL_` variable with `std::env::var` outside the counted legacy list.
+4. One parser: read switches through the registry, not `std::env::var`.
 5. The launcher's default command is the product. Any switch the best picture needs is a milestone M1 issue to flip or remove.
 6. The number of switches must not rise; the target is 150 or fewer by the end of M2.
 
@@ -76,7 +76,7 @@ Every switch is a row in `crates/baremetal-core/src/switch.rs`; [docs/switches.m
 - The [issues](../../issues) are the task list, ranked `P0` to `P2` and labelled by area. [docs/ROADMAP.md](docs/ROADMAP.md) puts them in order by milestone (M0 to M5).
 - The [board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
 - Issues labelled `good first issue` are small and self-contained.
-- A bug report needs a repro command on a bench scene or a failing test. Use the issue forms.
+- A bug report needs a repro command on a bench scene or a failing test. Until M0 ships the three scenes, a `tools/macos/run-native.sh` command plus the `tools/macos/run-summary.sh` output of its log is accepted. Use the issue forms.
 
 ## Claim it before you start
 
@@ -97,7 +97,7 @@ One issue is one task. If an issue covers several pieces of work (a tracker), sa
 | Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, and the Bash 3.2 self-tests of the scripts in `tools/` |
 | Clippy (Windows target) | Lints the macOS target with `tools/macos/clippy-macos.sh` and its shrink-only allow list. The job keeps its old name only because the repository ruleset requires that check name |
 | Unit tests | `cargo test --workspace --no-run` (every test target compiles) and the tests that need no GPU and no Metal Shader Converter |
-| Tests that need a Mac | Not required: the `baremetal-hle`, `baremetal` app, `baremetal-rt` and `baremetal-metal` tests |
+| Tests that need a Mac | Not required: the `baremetal-hle`, `baremetal` app, `baremetal-rt` and `baremetal-metal` tests (the metal tests skip without the Metal Shader Converter) |
 
 CI does not cover:
 
