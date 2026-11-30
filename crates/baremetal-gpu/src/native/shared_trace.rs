@@ -106,7 +106,7 @@ static UNPROTECTED: AtomicU64 = AtomicU64::new(0);
 static GLOBALS: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 /// GPU work recorded this frame that writes into `0.33` or `0.84`: (kind, program) -> count,
 /// buffer, lowest offset and highest end.
-static WRITERS: Mutex<BTreeMap<(&'static str, String), (u64, String, u64, u64)>> = Mutex::new(BTreeMap::new());
+static WRITERS: Mutex<BTreeMap<(&'static str, String, String), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 
 /// Work being recorded writes `[addr, addr + len)` (`len` 0: from a root view, length unknown):
 /// noted if it falls in `0.33` or `0.84`.
@@ -116,10 +116,10 @@ fn note_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
         if addr < base + size && addr + len.max(1) > *base {
             let off = addr.saturating_sub(*base);
             let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-            let e = w.entry((kind, prog.to_owned())).or_insert((0, label.clone(), u64::MAX, 0));
+            let e = w.entry((kind, prog.to_owned(), label.clone())).or_insert((0, u64::MAX, 0));
             e.0 += 1;
-            e.2 = e.2.min(off);
-            e.3 = e.3.max(off + len);
+            e.1 = e.1.min(off);
+            e.2 = e.2.max((addr + len).saturating_sub(*base).min(*size));
         }
     }
 }
@@ -136,7 +136,7 @@ pub(super) fn note_copy(dst: u64, len: u64) {
 fn note_writes(kind: &'static str, prog: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], bufs: &[(String, bool, u64, u64)]) {
     for r in root.iter().flatten() {
         if let super::list::Root::View(a) = r {
-            note_writer(if kind == "cs" { "cs-root" } else { "draw-root" }, prog, *a, 0);
+            note_writer(if kind.starts_with("cs") { "cs-root" } else { "draw-root" }, prog, *a, 0);
         }
     }
     for (_, uav, a, l) in bufs {
@@ -311,6 +311,19 @@ fn skin_range(bufs: &[(String, bool, u64, u64)], read: &dyn Fn(u64, u64) -> Opti
     // Positions, then one dword a vertex (the second stream), capped at 1 MiB.
     let len = (32 + u64::from(count) * (stride + 4)).clamp(64, 1 << 20).min(size - off);
     Some((base + off, len, format!("w54={word:08x} n={count} stride={stride} cb={cb:#x}"), cb))
+}
+
+/// A compute dispatch the host drops (`why`): its table and root views as writers, as for one
+/// that runs (the first 128 entries of each table slot: its program's own are not known).
+pub(super) fn note_dropped(t: &MetalTitle, l: &MetalList, why: &str) {
+    if !COLLECTING.load(Ordering::Relaxed) {
+        return;
+    }
+    let hashes = super::glue::stage_hashes(l.pipeline);
+    let prog = format!("{}:{why}", hashes.first().map_or("?", |h| short(h)));
+    let limits: Vec<(u8, usize)> = (0..8).map(|s| (s, 128)).collect();
+    let bufs = t.host.table_buffers(l.list.compute_args(), &limits);
+    note_writes("cs-dropped", &prog, l.list.compute_args(), &bufs);
 }
 
 /// A compute dispatch being recorded (`entries`: its program's table entries per slot): its
@@ -538,7 +551,7 @@ pub(super) fn present(t: &mut MetalTitle) {
                 .map_or(("?".to_string(), 0), |((s, _), (l, _))| (l.clone(), *f - *s as u64));
             eprintln!("SHAREDWATCH present={n} us={} buf={buf} off={off:#x} site={site:#x}", since(*when));
         }
-        for ((kind, prog), (count, buf, lo, hi)) in std::mem::take(&mut *WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
+        for ((kind, prog, buf), (count, lo, hi)) in std::mem::take(&mut *WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
             eprintln!("SHAREDWRITER present={n} kind={kind} prog={prog} count={count} buf={buf} off={lo:#x} end={hi:#x}");
         }
         eprintln!("SHAREDWATCHSUM present={n} unprotected={} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", UNPROTECTED.load(Ordering::Relaxed), faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));

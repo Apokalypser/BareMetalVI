@@ -4647,6 +4647,7 @@ fn trace_flow_compute(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8, usiz
 /// unordered-access views (what it may have written) for the frame line.
 fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str, record: Option<u64>, p: &Pipe<Metal>) {
     dropped_for("a dispatch without a host compute pipeline", refused_why(p));
+    super::shared_trace::note_dropped(t, l, refused_why(p));
     trace_flow_compute(t, l, None, "dropped", how, record);
     if pass_on() {
         pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", true, 1);
