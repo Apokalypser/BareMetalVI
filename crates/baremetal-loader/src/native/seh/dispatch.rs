@@ -501,8 +501,8 @@ thread_local! {
 
 /// [`raise_record`] for `RaiseException` called from guest code: returns true when a handler (a vectored one, say,
 /// as for the debugger-name exception `0x406D1388`) continued execution at the instruction after the call, so the
-/// caller can return from the import; every other end is as for [`raise_record`]. A handler's changes to the
-/// registers are not carried back.
+/// caller can return from the import with the handler's changes to the context. Every other end is as for
+/// [`raise_record`].
 ///
 /// # Safety
 /// As [`raise_record`]; `ctx.rip` is the return address of the guest call that is being served.
