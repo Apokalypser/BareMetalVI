@@ -1,10 +1,10 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] <game folder or .exe>
+# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
-#   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
+#   --console MODEL       override the saved console (Automatic: series-s on <=24 GB Macs, else series-x)
 #   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
@@ -42,11 +42,16 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -eq 1 ]] || { sed -n 2,11p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,11p "$0"; exit 2; }
+script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
+source "$script_dir/native-binary.sh"
+settings_dir=$(launcher_settings_dir)
 
-ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-
-target="$1"
+target="${1:-}"
+if [[ $# -eq 0 ]]; then
+  [[ ! -f "$settings_dir/GamePath" ]] || target=$(cat "$settings_dir/GamePath")
+  [[ -n "$target" ]] || { echo "Choose a game folder with --settings or pass a game path." >&2; exit 2; }
+fi
 if [[ -d "$target" ]]; then
   exe=$(find "$target" -maxdepth 1 -iname 'game_*master.exe' | head -1)
   [[ -n "$exe" ]] || { echo "No game_*master.exe found in $target"; exit 2; }
@@ -56,9 +61,18 @@ fi
 [[ -f "$exe" ]] || { echo "Not a file: $exe"; exit 2; }
 # Absolute before moving to the repo root, so a relative game path still works.
 exe="$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")"
-cd "$(dirname "$0")/../.."
+if [[ -d "$target" ]]; then
+  target=$(cd "$target" && pwd) || exit 2
+else
+  target="$exe"
+fi
+cd "$script_dir/../.." || exit 2
 
-source tools/macos/native-binary.sh
+ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+if [[ -z "$console" && -f "$settings_dir/Console" ]]; then
+  saved_console=$(cat "$settings_dir/Console")
+  case "$saved_console" in series-s|series-x) console="$saved_console" ;; esac
+fi
 [[ -n "$console" ]] || console=$(default_console "$ram_gb")
 bin=$(native_binary) || exit 2
 if [[ -n "$lifted" ]]; then
@@ -72,6 +86,10 @@ app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundl
 mkdir -p runs || exit 1
 run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
 log="$run_dir/baremetal.log"
+# Persist an explicit valid launch path. Reading the saved path never rewrites it.
+if [[ $# -eq 1 ]]; then
+  remember_game_path "$target" || echo "Could not remember the game path." >&2
+fi
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"

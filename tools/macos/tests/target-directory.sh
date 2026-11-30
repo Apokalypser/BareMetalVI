@@ -329,7 +329,8 @@ test_launcher_icon_settings() {
   cp /usr/bin/true "$mach"
 
   xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework ImageIO \
-    -framework UniformTypeIdentifiers "$scripts/../../apps/baremetal/src/launcher_settings.m" \
+    -framework GameController -framework UniformTypeIdentifiers \
+    "$scripts/../../apps/baremetal/src/launcher_settings.m" \
     -o "$work/settings"
   /usr/bin/sips -s format png -z 40 80 "$generic" --out "$work/custom.png" > /dev/null
   "$work/settings" --convert-icon "$work/custom.png" "$work/converted.icns"
@@ -379,13 +380,42 @@ test_launcher_icon_settings() {
   cmp "$work/converted.icns" "$saved"
 }
 
+test_launch_preferences() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  local game="$repo/title with spaces"
+  mkdir -p "$settings" "$game"
+  fixture "$default"
+  printf 'fixture\n' > "$game/game_TESTmaster.exe"
+
+  run_script run-native.sh
+  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
+  contains 'Choose a game folder with --settings'
+
+  printf '%s' series-x > "$settings/Console"
+  run_script run-native.sh "$game"
+  [[ "$rc" == 0 ]] || fail "launch with a saved console failed"
+  [[ $(cat "$settings/GamePath") == "$game" ]] || fail "the valid explicit folder was not remembered"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "saved console was not used"
+
+  run_script run-native.sh --console series-s
+  [[ "$rc" == 0 ]] || fail "launch with a saved game path failed"
+  grep -Fx -- "$game/game_TESTmaster.exe" "$RECORD" >/dev/null || fail "saved folder was not used"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "CLI console did not override the preference"
+  [[ $(cat "$settings/Console") == series-x ]] || fail "CLI override replaced the saved console"
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$settings/GamePath") == "$input" ]] || fail "explicit executable path was not remembered"
+  run_script run-native.sh "$game/missing.exe"
+  [[ "$rc" == 2 && $(cat "$settings/GamePath") == "$input" ]] || fail "invalid path replaced the saved path"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

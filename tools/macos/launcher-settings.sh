@@ -72,7 +72,7 @@ revision=$(git rev-parse --short=8 HEAD 2>/dev/null) || revision=""
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/baremetal-settings.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 helper="$scratch/BareMetalVI Settings"
-xcrun clang -fobjc-arc -Wall -Wextra -framework AppKit -framework ImageIO -framework UniformTypeIdentifiers \
+xcrun clang -fobjc-arc -Wall -Wextra -framework AppKit -framework GameController -framework ImageIO -framework UniformTypeIdentifiers \
   apps/baremetal/src/launcher_settings.m -o "$helper"
 "$helper" "$(launcher_settings_dir)/AppIcon.icns" \
   "$settings_script" "$bin" "$version" "$revision"

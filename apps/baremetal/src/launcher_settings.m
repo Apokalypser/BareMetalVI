@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <GameController/GameController.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -102,6 +103,16 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
 @property(strong) NSTextField *iconStatus;
 @property(strong) NSButton *restoreButton;
 @property(strong) NSButton *applyButton;
+@property(strong) NSTextField *gameFolder;
+@property(strong) NSButton *forgetFolderButton;
+@property(strong) NSPopUpButton *consoleMenu;
+@property(strong) NSTextField *logStatus;
+@property(strong) NSButton *openLogButton;
+@property(strong) NSButton *reportButton;
+@property(strong) NSTextField *controllerName;
+@property(strong) NSTextField *controllerButtons;
+@property(strong) NSTextField *controllerSticks;
+@property(strong) NSTimer *controllerTimer;
 @property(copy) NSString *savedIcon;
 @property(copy) NSString *script;
 @property(copy) NSString *binary;
@@ -110,6 +121,17 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
 @property(copy) NSString *revisionLabel;
 @property(strong) NSData *pendingIcon;
 - (void)showSettings:(id)sender;
+@end
+
+@interface SettingsTabs : NSTabViewController
+@property(copy) void (^selectionChanged)(NSString *);
+@end
+
+@implementation SettingsTabs
+- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)item {
+    [super tabView:tabView didSelectTabViewItem:item];
+    if (self.selectionChanged) self.selectionChanged(item.identifier);
+}
 @end
 
 static NSURL *iconScratchDirectory(void) {
@@ -196,6 +218,20 @@ static NSTabViewItem *settingsTab(NSString *identifier, NSString *title, NSStrin
 static void openProjectPage(NSString *path) {
     NSString *url = [@"https://github.com/BareMetalVI/BareMetalVI/" stringByAppendingString:path];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+}
+
+static void copyText(NSString *text) {
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    [pasteboard clearContents];
+    [pasteboard setString:text forType:NSPasteboardTypeString];
+}
+
+static NSString *logField(NSString *text, NSString *pattern) {
+    NSRegularExpression *expression = [NSRegularExpression regularExpressionWithPattern:pattern
+                                                         options:NSRegularExpressionAnchorsMatchLines error:nil];
+    NSTextCheckingResult *match = [expression firstMatchInString:text options:0
+                                                           range:NSMakeRange(0, text.length)];
+    return match ? [text substringWithRange:[match rangeAtIndex:1]] : nil;
 }
 
 @implementation LauncherSettings
@@ -339,9 +375,7 @@ static void openProjectPage(NSString *path) {
 
 - (void)copyVersionInfo:(id)sender {
     (void)sender;
-    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
-    [pasteboard clearContents];
-    [pasteboard setString:self.versionInfo forType:NSPasteboardTypeString];
+    copyText(self.versionInfo);
 }
 
 - (NSView *)versionSettings {
@@ -390,21 +424,302 @@ static void openProjectPage(NSString *path) {
     ], links);
 }
 
+- (NSString *)preferencePath:(NSString *)name {
+    return [self.savedIcon.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
+}
+
+- (NSString *)readPreference:(NSString *)name {
+    return [NSString stringWithContentsOfFile:[self preferencePath:name]
+                                    encoding:NSUTF8StringEncoding error:nil];
+}
+
+- (BOOL)savePreference:(NSString *)name value:(NSString *)value {
+    NSString *path = [self preferencePath:name];
+    NSError *error = nil;
+    if ([[NSFileManager defaultManager] createDirectoryAtPath:path.stringByDeletingLastPathComponent
+                                 withIntermediateDirectories:YES attributes:nil error:&error] &&
+        [value writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        return YES;
+    }
+    [self showError:@"Couldn’t save the setting" details:error.localizedDescription];
+    return NO;
+}
+
+- (void)refreshLaunchPreferences {
+    NSString *path = [self readPreference:@"GamePath"];
+    self.gameFolder.stringValue = path.length ? path : @"No game path saved";
+    self.gameFolder.toolTip = path;
+    self.forgetFolderButton.enabled = path.length > 0;
+    NSInteger console = [self.consoleMenu indexOfItemWithRepresentedObject:[self readPreference:@"Console"]];
+    [self.consoleMenu selectItemAtIndex:MAX(console, 0)];
+}
+
+- (void)chooseGameFolder:(id)sender {
+    (void)sender;
+    NSOpenPanel *picker = [NSOpenPanel openPanel];
+    picker.title = @"Choose the Game Folder";
+    picker.prompt = @"Choose";
+    picker.canChooseFiles = NO;
+    picker.canChooseDirectories = YES;
+    NSString *saved = [self readPreference:@"GamePath"];
+    NSFileManager *files = NSFileManager.defaultManager;
+    BOOL isDirectory = NO;
+    if (saved.length && [files fileExistsAtPath:saved isDirectory:&isDirectory]) {
+        picker.directoryURL = [NSURL fileURLWithPath:isDirectory ? saved : saved.stringByDeletingLastPathComponent];
+    }
+    [picker beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK) return;
+        NSString *folder = picker.URL.path;
+        for (NSString *entry in [files contentsOfDirectoryAtPath:folder error:nil]) {
+            NSString *name = entry.lowercaseString;
+            BOOL directory = NO;
+            if ([name hasPrefix:@"game_"] && [name hasSuffix:@"master.exe"] &&
+                [files fileExistsAtPath:[folder stringByAppendingPathComponent:entry] isDirectory:&directory] &&
+                !directory) {
+                if ([self savePreference:@"GamePath" value:folder]) [self refreshLaunchPreferences];
+                return;
+            }
+        }
+        [self showError:@"Game executable not found"
+                details:@"Choose a folder containing a game_*master.exe file."];
+    }];
+}
+
+- (void)forgetGameFolder:(id)sender {
+    (void)sender;
+    if ([self savePreference:@"GamePath" value:@""]) [self refreshLaunchPreferences];
+}
+
+- (void)changeConsole:(NSPopUpButton *)sender {
+    [self savePreference:@"Console" value:sender.selectedItem.representedObject];
+    [self refreshLaunchPreferences];
+}
+
+- (NSView *)launchSettings {
+    self.gameFolder = [NSTextField labelWithString:@""];
+    self.gameFolder.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [self.gameFolder.widthAnchor constraintLessThanOrEqualToConstant:448].active = YES;
+    [self.gameFolder setAccessibilityLabel:@"Saved game path"];
+    NSButton *choose = [NSButton buttonWithTitle:@"Choose Folder…" target:self
+                                         action:@selector(chooseGameFolder:)];
+    self.forgetFolderButton = [NSButton buttonWithTitle:@"Forget Path" target:self
+                                               action:@selector(forgetGameFolder:)];
+    NSStackView *folderActions = [NSStackView stackViewWithViews:@[choose, self.forgetFolderButton]];
+    folderActions.spacing = 8;
+    self.consoleMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.consoleMenu addItemsWithTitles:@[@"Automatic", @"Series S", @"Series X"]];
+    NSArray<NSString *> *profiles = @[@"automatic", @"series-s", @"series-x"];
+    [self.consoleMenu.itemArray enumerateObjectsUsingBlock:^(NSMenuItem *item, NSUInteger index, BOOL *stop) {
+        (void)stop;
+        item.representedObject = profiles[index];
+    }];
+    self.consoleMenu.target = self;
+    self.consoleMenu.action = @selector(changeConsole:);
+    [self.consoleMenu setAccessibilityLabel:@"Console profile"];
+    NSStackView *consoleRow = [NSStackView stackViewWithViews:@[
+        [NSTextField labelWithString:@"Console profile"], self.consoleMenu,
+    ]];
+    consoleRow.spacing = 12;
+    [self refreshLaunchPreferences];
+    return settingsSection(@[
+        verticalStack(@[sectionTitle(@"Game Location"), self.gameFolder, folderActions], 6),
+        consoleRow,
+        detailLabel(@"Applies on the next launch. Terminal options can override these settings."),
+    ], nil);
+}
+
+- (NSURL *)latestLog {
+    NSURL *script = [NSURL fileURLWithPath:self.script];
+    NSURL *root = script.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
+    NSURL *runs = [root URLByAppendingPathComponent:@"runs" isDirectory:YES];
+    NSArray<NSURL *> *folders = [NSFileManager.defaultManager contentsOfDirectoryAtURL:runs
+                                      includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    NSURL *newest = nil;
+    NSDate *newestDate = nil;
+    for (NSURL *folder in folders) {
+        NSURL *log = [folder URLByAppendingPathComponent:@"baremetal.log"];
+        NSDate *modified = nil;
+        NSNumber *regular = nil;
+        [log getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+        [log getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
+        if (regular.boolValue && modified && (!newestDate || [modified compare:newestDate] == NSOrderedDescending)) {
+            newest = log;
+            newestDate = modified;
+        }
+    }
+    return newest;
+}
+
+- (void)refreshDiagnostics {
+    NSURL *log = self.latestLog;
+    NSDate *date = nil;
+    [log getResourceValue:&date forKey:NSURLContentModificationDateKey error:nil];
+    self.logStatus.stringValue = date ? [NSDateFormatter localizedStringFromDate:date
+                                          dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]
+                                    : @"No session log yet";
+    self.openLogButton.enabled = log != nil;
+    self.reportButton.enabled = log != nil;
+    self.reportButton.title = @"Copy Summary";
+}
+
+- (void)openLatestLog:(id)sender {
+    (void)sender;
+    NSURL *log = self.latestLog;
+    if (log && ![NSWorkspace.sharedWorkspace openURL:log]) {
+        [self showError:@"Couldn’t open the log" details:@"Check that the session log is still available."];
+    }
+    [self refreshDiagnostics];
+}
+
+- (NSString *)summaryForLog:(NSURL *)log {
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:log error:nil];
+    if (!file) return nil;
+    // Copy only known fields from the launcher header and footer. Logs may be
+    // large and their free-form content can contain local paths or game data.
+    unsigned long long size = 0;
+    const NSUInteger sampleSize = 4096;
+    NSData *beginning = [file readDataUpToLength:sampleSize error:nil];
+    BOOL hasEnd = [file seekToEndReturningOffset:&size error:nil] &&
+        [file seekToOffset:(size > sampleSize ? size - sampleSize : 0) error:nil];
+    NSData *ending = hasEnd ? [file readDataUpToLength:sampleSize error:nil] : nil;
+    [file closeAndReturnError:nil];
+    if (!beginning || !ending) return nil;
+    NSString *head = [[NSString alloc] initWithData:beginning encoding:NSISOLatin1StringEncoding];
+    NSString *tail = [[NSString alloc] initWithData:ending encoding:NSISOLatin1StringEncoding];
+    NSString *commit = logField(head, @"^# commit ([a-fA-F0-9]{7,40})$");
+    NSString *console = logField(head, @"^# [^\r\n]*, console=(series-[sx])$");
+    NSString *status = logField(tail, @"^# exit code (-?[0-9]{1,5})[\r\n]*\\z");
+    return [NSString stringWithFormat:
+        @"### Environment\n\n%@\n\n### Last launch\n\nSession commit: %@\nConsole: %@\nExit code: %@\n\n### What happened\n\n<Describe what you saw and how to reproduce it.>",
+        self.versionInfo, commit ?: @"Unavailable", console ?: @"Unavailable", status ?: @"Not recorded"];
+}
+
+- (void)copyDiagnosticSummary:(id)sender {
+    (void)sender;
+    NSURL *log = self.latestLog;
+    NSString *summary = log ? [self summaryForLog:log] : nil;
+    [self refreshDiagnostics];
+    if (summary) {
+        copyText(summary);
+        self.reportButton.title = @"Summary Copied";
+    } else {
+        [self showError:@"Couldn’t read the session log" details:@"Try again after starting a session."];
+    }
+}
+
+- (NSView *)diagnosticsSettings {
+    self.logStatus = detailLabel(@"No session log yet");
+    self.openLogButton = [NSButton buttonWithTitle:@"Open Log" target:self action:@selector(openLatestLog:)];
+    self.reportButton = [NSButton buttonWithTitle:@"Copy Summary" target:self
+                                              action:@selector(copyDiagnosticSummary:)];
+    NSStackView *actions = [NSStackView stackViewWithViews:@[self.openLogButton, self.reportButton]];
+    actions.spacing = 8;
+    [self refreshDiagnostics];
+    return settingsSection(@[
+        verticalStack(@[sectionTitle(@"Latest Session"), self.logStatus], 6),
+        detailLabel(@"Copy version, console profile, and exit status for a GitHub issue."),
+    ], actions);
+}
+
+- (void)updateController {
+    GCController *controller = GCController.current;
+    NSArray<GCController *> *connected = GCController.controllers;
+    if (!controller.extendedGamepad) {
+        for (GCController *candidate in connected) {
+            if (candidate.extendedGamepad) {
+                controller = candidate;
+                break;
+            }
+        }
+    }
+    [self displayController:controller ?: connected.firstObject];
+}
+
+- (void)displayController:(GCController *)controller {
+    GCExtendedGamepad *pad = controller.extendedGamepad;
+    self.controllerName.stringValue = controller ? (controller.vendorName ?: @"Game controller")
+                                                : @"No controller connected";
+    if (!pad) {
+        self.controllerButtons.stringValue = controller
+            ? @"This controller has no extended gamepad profile."
+            : @"Connect a game controller to test its inputs.";
+        self.controllerSticks.stringValue = @"";
+        return;
+    }
+
+    // All controls are read from the active profile. No input is sent to the title.
+    NSArray<GCControllerButtonInput *> *buttons = @[
+        pad.buttonA, pad.buttonB, pad.buttonX, pad.buttonY, pad.leftShoulder, pad.rightShoulder,
+        pad.dpad.up, pad.dpad.down, pad.dpad.left, pad.dpad.right, pad.buttonMenu,
+    ];
+    NSArray<NSString *> *names = @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"↑", @"↓", @"←", @"→", @"Menu"];
+    NSMutableArray<NSString *> *pressed = [NSMutableArray array];
+    for (NSUInteger index = 0; index < buttons.count; index++) {
+        if (buttons[index].isPressed) [pressed addObject:names[index]];
+    }
+    if (pad.leftThumbstickButton.isPressed) [pressed addObject:@"L3"];
+    if (pad.rightThumbstickButton.isPressed) [pressed addObject:@"R3"];
+    if (pad.buttonOptions.isPressed) [pressed addObject:@"Options"];
+    if (pad.buttonHome.isPressed) [pressed addObject:@"Home"];
+    self.controllerButtons.stringValue = pressed.count
+        ? [NSString stringWithFormat:@"Pressed  %@", [pressed componentsJoinedByString:@"  ·  "]]
+        : @"No buttons pressed";
+    self.controllerSticks.stringValue = [NSString stringWithFormat:
+        @"L stick  %+.2f, %+.2f     R stick  %+.2f, %+.2f\nTriggers  L %.2f   R %.2f",
+        pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value,
+        pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value,
+        pad.leftTrigger.value, pad.rightTrigger.value];
+}
+
+- (NSView *)controllerSettings {
+    self.controllerName = sectionTitle(@"No controller connected");
+    self.controllerButtons = detailLabel(@"Connect a game controller to test its inputs.");
+    self.controllerSticks = [NSTextField wrappingLabelWithString:@""];
+    self.controllerSticks.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize
+                                                           weight:NSFontWeightRegular];
+    return settingsSection(@[
+        verticalStack(@[self.controllerName, self.controllerButtons], 8),
+        self.controllerSticks,
+    ], nil);
+}
+
+- (void)settingsTabDidChange:(NSString *)identifier {
+    [self.controllerTimer invalidate];
+    self.controllerTimer = nil;
+    if ([identifier isEqualToString:@"diagnostics"]) [self refreshDiagnostics];
+    if ([identifier isEqualToString:@"launch"]) [self refreshLaunchPreferences];
+    if (![identifier isEqualToString:@"controller"]) return;
+    [self updateController];
+    __weak LauncherSettings *weakSelf = self;
+    self.controllerTimer = [NSTimer scheduledTimerWithTimeInterval:0.10 repeats:YES
+        block:^(NSTimer *timer) {
+            (void)timer;
+            [weakSelf updateController];
+        }];
+}
+
 - (void)showSettings:(id)sender {
     (void)sender;
     if (self.window) {
         [self.window makeKeyAndOrderFront:nil];
         return;
     }
-    NSTabViewController *tabs = [NSTabViewController new];
+    SettingsTabs *tabs = [SettingsTabs new];
     tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
     tabs.canPropagateSelectedChildViewControllerTitle = NO;
     tabs.tabViewItems = @[
+        settingsTab(@"launch", @"Launch", @"play.rectangle", self.launchSettings),
         settingsTab(@"icon", @"Icon", @"app", self.iconSettings),
         settingsTab(@"hud", @"HUD", @"gauge.with.dots.needle.67percent", self.hudSettings),
+        settingsTab(@"diagnostics", @"Diagnostics", @"stethoscope", self.diagnosticsSettings),
+        settingsTab(@"controller", @"Controller", @"gamecontroller", self.controllerSettings),
         settingsTab(@"version", @"Version", @"info.circle", self.versionSettings),
         settingsTab(@"credits", @"Credits", @"person.2", self.creditsSettings),
     ];
+    __weak LauncherSettings *weakSelf = self;
+    tabs.selectionChanged = ^(NSString *identifier) {
+        [weakSelf settingsTabDidChange:identifier];
+    };
 
     self.window = [NSWindow windowWithContentViewController:tabs];
     self.window.title = @"BareMetalVI Settings";
@@ -421,6 +736,8 @@ static void openProjectPage(NSString *path) {
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    [self.controllerTimer invalidate];
+    self.controllerTimer = nil;
     self.pendingIcon = nil;
     self.window = nil;
 }

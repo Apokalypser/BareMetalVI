@@ -19,6 +19,14 @@ picks up the saved icon on its next launch. Scripted runs can set
 `BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
 for that run.
 
+**Launch** saves the game path and an Automatic, Series S, or Series X
+console profile for the next run. Run `tools/macos/run-native.sh` without a
+game argument to use the saved path. An explicit valid path is remembered,
+and `--console` overrides the profile for that launch. **Diagnostics** opens
+the latest local session log or copies the build, console profile, and exit
+status for an issue. **Controller** shows the active extended gamepad and
+its live buttons, stick positions, and triggers.
+
 **Version** shows copyable version and revision details. **Credits** links to
 the project contributors and license. **HUD** shows how to enable the performance
 overlay for a launch until the graphical control is wired up.

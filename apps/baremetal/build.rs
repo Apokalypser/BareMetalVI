@@ -30,7 +30,7 @@ fn main() {
             .define("BAREMETAL_EMBEDDED_SETTINGS", None)
             .flag("-fobjc-arc")
             .compile("launcher_settings");
-        for framework in ["ImageIO", "UniformTypeIdentifiers"] {
+        for framework in ["GameController", "ImageIO", "UniformTypeIdentifiers"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

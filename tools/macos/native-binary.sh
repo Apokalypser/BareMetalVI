@@ -53,6 +53,18 @@ launcher_settings_dir() {
   printf '%s/Library/Application Support/BareMetalVI\n' "$HOME"
 }
 
+remember_game_path() {
+  local directory pending
+  directory=$(launcher_settings_dir) || return 1
+  mkdir -p "$directory" || return 1
+  pending=$(mktemp "$directory/.game-path.XXXXXX") || return 1
+  if printf '%s' "$1" > "$pending" && mv -f "$pending" "$directory/GamePath"; then
+    return 0
+  fi
+  rm -f "$pending"
+  return 1
+}
+
 is_app_icon() {
   [[ -f "$1" && $(/usr/bin/sips -g format "$1" 2>/dev/null | tail -n 1) == "  format: icns" ]]
 }
