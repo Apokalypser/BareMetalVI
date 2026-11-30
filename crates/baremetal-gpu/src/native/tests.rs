@@ -63,10 +63,10 @@ fn host() -> Option<Host> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
-    Some(Host::new(Metal::new().unwrap()))
+    Some(Host::new(Metal::for_shader_test()?))
 }
 
 #[test]

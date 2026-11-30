@@ -571,6 +571,13 @@ impl Metal {
         })
     }
 
+    /// A test backend with both a Metal device and a working shader converter.
+    pub fn for_shader_test() -> Option<Self> {
+        let metal = crate::msc::test_resource(Self::new())?;
+        crate::msc::test_resource(metal.msc())?;
+        Some(metal)
+    }
+
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
         self.msc.as_deref().map_err(Clone::clone)
     }
@@ -1204,7 +1211,7 @@ mod tests {
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
@@ -1224,10 +1231,10 @@ mod tests {
         if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
             && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
         {
-            eprintln!("skipped: Metal Shader Converter not installed");
+            crate::msc::skip_or_fail("Metal Shader Converter not installed");
             return None;
         }
-        Some(Metal::new().unwrap())
+        Metal::for_shader_test()
     }
 
     /// Three arrays in one zero-copy buffer: a, b, c.
