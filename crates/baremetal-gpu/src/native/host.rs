@@ -466,6 +466,18 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
         reported.push((lo, hi));
         let alias_pairs = crate::write_log::aliases(lo, hi - lo);
         let aliases: Vec<String> = alias_pairs.iter().take(8).map(|&(p, o)| format!("{p:#x}->{o:#x}")).collect();
+        // What the write log has at the run's bytes through each alias (exact writes by address).
+        let alias_writes: Vec<String> = alias_pairs
+            .iter()
+            .take(8)
+            .filter_map(|&(page, other)| {
+                let (from, to) = (lo.max(page), hi.min(page + 0x10000));
+                (from < to).then(|| {
+                    let at = other + (from - page);
+                    format!("{at:#x}+{:#x}: {}", to - from, crate::write_log::around(at, to - from))
+                })
+            })
+            .collect();
         // The caught stores into this run: at its own address, or at the same offset of a page
         // that shows the same bytes (an alias), with the arming each came in (one a frame).
         let stores = if sites_on {
@@ -481,7 +493,7 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
         } else {
             String::new()
         };
-        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), ?aliases, stores, sites, "stable asset bytes went to zero");
+        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), ?aliases, ?alias_writes, stores, sites, "stable asset bytes went to zero");
         // `BAREMETAL_TRACE_ASSET_ZEROING_PASS=1` (with `BAREMETAL_TRACE_PASSES=<dir>,0,<n>` and
         // `BAREMETAL_TRACE_PASSES_KEY=1`): a small zeroing (the 400-byte kind) opens a pass-trace
         // window at the next present, at most three times, so a writer that runs again each frame

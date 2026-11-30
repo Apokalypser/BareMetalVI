@@ -97,6 +97,25 @@ pub fn note(kind: &'static str, at: u64, len: u64) {
     }
     count(kind, len);
     let frame = crate::frame::current();
+    // Also by the physical page each address shows: a write through one title address of a page
+    // the title maps at several (an alias) then shows at every one of them in `around`.
+    if let Some(key_at) = KEY_AT.get() {
+        let (first, last) = (at / PAGE, (at + len - 1) / PAGE);
+        if last - first <= 4096 {
+            let keys: Vec<(usize, usize)> = (first..=last).filter_map(|p| key_at((p * PAGE).max(at) as usize)).collect();
+            if !keys.is_empty() {
+                let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+                let pages = pages.get_or_insert_with(HashMap::new);
+                for key in keys {
+                    let q = pages.entry(key).or_default();
+                    if q.len() == PER_PAGE {
+                        q.pop_front();
+                    }
+                    q.push_back((kind, frame));
+                }
+            }
+        }
+    }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     let log = log.get_or_insert_with(HashMap::new);
     let first = at / PAGE;
