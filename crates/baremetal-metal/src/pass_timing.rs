@@ -38,13 +38,7 @@ const TOP_PROGRAMS: usize = 40;
 
 /// Whether the switch is on.
 pub(crate) fn asked() -> bool {
-    asked_value(baremetal_core::switches::PASS_TIMING.var().ok().as_deref())
-}
-
-/// Whether the switch is on for `v`, its value: anything but unset, empty or `0`. A value meant as
-/// an interval or a repeat count (`=12`) turns it on rather than off without a word.
-fn asked_value(v: Option<&str>) -> bool {
-    v.is_some_and(|v| !matches!(v.trim(), "" | "0"))
+    baremetal_core::switches::PASS_TIMING.on()
 }
 
 /// What the timed passes added up to since the last line.
@@ -382,14 +376,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_on_for_any_value_but_zero() {
-        assert!(!asked_value(None), "unset is off");
-        assert!(!asked_value(Some("")), "empty is off");
-        assert!(!asked_value(Some("0")), "0 is off");
-        assert!(!asked_value(Some(" 0 ")), "0 with spaces is off");
-        assert!(asked_value(Some("1")), "1 is on");
-        assert!(asked_value(Some("12")), "a value meant as a count is on, not silently off");
-        assert!(asked_value(Some("true")), "any other value is on");
+    fn the_switch_is_on_for_an_on_value() {
+        let asked = |v: Option<&str>| baremetal_core::switches::PASS_TIMING.on_for(v.map(std::ffi::OsStr::new));
+        assert!(!asked(None) && !asked(Some("")) && !asked(Some("0")) && !asked(Some(" 0 ")), "unset, empty and 0 are off");
+        assert!(asked(Some("1")) && asked(Some("true")) && asked(Some(" on ")), "1, true and on are on");
+        assert!(!asked(Some("12")), "a count is not an on/off value: it warns and stays off");
     }
 
     #[test]

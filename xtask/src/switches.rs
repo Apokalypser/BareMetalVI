@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use baremetal_core::switches::{self, Kind, Rule, Scope, Status, Switch};
+use baremetal_core::switches::{self, Kind, Scope, Status, Switch};
 
 /// The generated page.
 const DOC: &str = "docs/switches.md";
@@ -359,20 +359,19 @@ fn page(root: &Path) -> Result<String> {
         count(Status::Diagnostic),
         count(Status::Deprecated),
     );
-    let _ = writeln!(s, "## How each switch is read\n");
+    let _ = writeln!(s, "## How a switch is read\n");
     let _ = writeln!(
         s,
-        "The \"Rule\" column says which values turn a switch on today. The rules differ from switch to \
-         switch (#513); check the rule before you set `=0` to turn something off.\n"
+        "An on/off switch (kind `bool`) is on for `1`, `true` or `on` and off for `0`, `false` or \
+         `off`; case and spaces do not matter. Unset or empty leaves its default, and any other value \
+         warns once and leaves the default. A switch of another kind takes a value, which \"What it \
+         does\" describes. A `BAREMETAL_*` variable that is not on this page warns once at startup. \
+         Switches marked *translation* change what the shader translator makes, so the translation \
+         cache keys on them.\n"
     );
-    let _ = writeln!(s, "| Rule | On when | Off when |\n| --- | --- | --- |");
-    for rule in RULES {
-        let (on, off) = rule_words(rule);
-        let _ = writeln!(s, "| {} | {on} | {off} |", rule_name(rule));
-    }
     let _ = writeln!(
         s,
-        "\nStatus: **stable** is a supported setting; **experimental** an opt-in feature or tuning knob; \
+        "Status: **stable** is a supported setting; **experimental** an opt-in feature or tuning knob; \
          **kill switch** is on by default, and turning it off brings back the path a landed change replaced; \
          **diagnostic** a trace, dump or test input; **deprecated** is read only by the retired Windows host.\n"
     );
@@ -384,7 +383,7 @@ fn page(root: &Path) -> Result<String> {
         let _ = writeln!(s, "## {} ({})\n", scope_title(scope), here.len());
         let _ = writeln!(
             s,
-            "| Switch | Kind | Default | Rule | Status | What it does |\n| --- | --- | --- | --- | --- | --- |"
+            "| Switch | Kind | Default | Status | What it does |\n| --- | --- | --- | --- | --- |"
         );
         for sw in here {
             let name = if notes.contains_key(sw.name) {
@@ -396,12 +395,14 @@ fn page(root: &Path) -> Result<String> {
             if let Some(req) = sw.requires {
                 let _ = write!(what, " (needs `{req}`)");
             }
+            if sw.translation {
+                what.push_str(" *(translation)*");
+            }
             let _ = writeln!(
                 s,
-                "| {name} | {} | {} | {} | {} | {what} |",
+                "| {name} | {} | {} | {} | {what} |",
                 kind_name(sw.kind),
                 cell(sw.default),
-                rule_name(sw.rule),
                 status_name(sw.status),
             );
         }
@@ -439,15 +440,6 @@ fn cell(text: &str) -> String {
     out
 }
 
-const RULES: [Rule; 7] = [
-    Rule::Number,
-    Rule::Set,
-    Rule::SetNotZero,
-    Rule::SetNotEmptyNotZero,
-    Rule::UnlessZero,
-    Rule::OnlyOne,
-    Rule::Value,
-];
 const SCOPES: [Scope; 8] = [
     Scope::Host,
     Scope::App,
@@ -458,33 +450,6 @@ const SCOPES: [Scope; 8] = [
     Scope::Shader,
     Scope::Diag,
 ];
-
-fn rule_name(rule: Rule) -> &'static str {
-    match rule {
-        Rule::Number => "number",
-        Rule::Set => "set",
-        Rule::SetNotZero => "set, not 0",
-        Rule::SetNotEmptyNotZero => "set, not empty, not 0",
-        Rule::UnlessZero => "unless 0",
-        Rule::OnlyOne => "only 1",
-        Rule::Value => "value",
-    }
-}
-
-fn rule_words(rule: Rule) -> (&'static str, &'static str) {
-    match rule {
-        Rule::Number => (
-            "a non-zero number (`1`, `2`)",
-            "empty or `0`; unset gives the default; other text warns and keeps the default",
-        ),
-        Rule::Set => ("set to anything, `0` and empty included", "unset"),
-        Rule::SetNotZero => ("set to anything but `0`, empty included", "unset or `0`"),
-        Rule::SetNotEmptyNotZero => ("set to anything but empty or `0`", "unset, empty or `0`"),
-        Rule::UnlessZero => ("unset, or anything but `0`", "`0`"),
-        Rule::OnlyOne => ("`1`", "anything else"),
-        Rule::Value => ("the value parses (see What it does)", "unset"),
-    }
-}
 
 fn kind_name(kind: Kind) -> &'static str {
     match kind {

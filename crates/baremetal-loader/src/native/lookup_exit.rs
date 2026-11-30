@@ -58,15 +58,6 @@ static RET: AtomicUsize = AtomicUsize::new(0);
 static EXITS: AtomicU64 = AtomicU64::new(0);
 static STEPS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the exit is wanted: `BAREMETAL_LOOKUP_EXIT=0` turns it off, `1` on; unset, `default`.
-pub fn wanted(value: Option<&str>, default: bool) -> bool {
-    match value.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => default,
-    }
-}
-
 /// The `int3` is in at `base + sites.miss`: from now on the breakpoint there is handled here.
 pub fn arm(base: usize, sites: Sites) {
     MISS.store(sites.miss, Ordering::Relaxed);
@@ -163,12 +154,14 @@ mod tests {
     const BASE_AT: usize = 0x1_4000_0000;
     const SITES: Sites = Sites { miss: 0x50e_b9d1, loop_head: 0x50e_b80f, ret: 0x50e_b910 };
 
+    /// The exit is placed unless switched off: a lookup of an object freed while a job holds it
+    /// no longer freezes the world. A host policy, not console behaviour: what orders the free
+    /// behind the lookups on the console is not known (#9).
     #[test]
-    fn the_switch_is_off_only_for_0_and_on_for_1() {
-        assert!(wanted(None, true) && wanted(Some("1"), false) && wanted(Some(" 1 "), false));
-        assert!(!wanted(Some("0"), true) && !wanted(None, false));
-        // Anything else: the default.
-        assert!(wanted(Some("yes"), true) && !wanted(Some(""), false));
+    fn the_switch_is_on_unless_switched_off() {
+        let wanted = |v: Option<&str>| baremetal_core::switches::LOOKUP_EXIT.on_for(v.map(std::ffi::OsStr::new));
+        assert!(wanted(None) && wanted(Some("1")) && wanted(Some(" 1 ")) && wanted(Some("yes")) && wanted(Some("")));
+        assert!(!wanted(Some("0")) && !wanted(Some("off")) && !wanted(Some("false")));
     }
 
     #[test]

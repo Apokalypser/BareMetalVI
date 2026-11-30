@@ -122,11 +122,8 @@ fn dead_zone(x: f32, y: f32, zone: f32) -> (f32, f32) {
 impl Slow {
     /// The switches from the environment, one log line for each one on.
     pub(super) fn from_env() -> Slow {
-        let on = |switch: baremetal_core::switches::Switch| {
-            switch.var().is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
-        };
         let mut slow = Slow::default();
-        if on(baremetal_core::switches::INPUT_LATCH) {
+        if baremetal_core::switches::INPUT_LATCH.on() {
             tracing::info!(
                 hold_ms = LATCH_HOLD / 1000,
                 "input latch: presses and releases between two readings show in the next (BAREMETAL_INPUT_LATCH)"

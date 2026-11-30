@@ -36,7 +36,7 @@ pub(crate) fn builder_runs() -> bool {
 
 #[cfg(test)]
 fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
+    baremetal_core::switches::BVH_BUILDER.on_for(value)
 }
 
 /// The translation settings of the native host.
@@ -51,7 +51,7 @@ pub fn options() -> Options {
         // Lockstep in the paired form as the retry for compute groups of several console waves
         // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
         // the options, so of the shader cache key.
-        paired_waves: paired_waves(baremetal_core::switches::PAIRED_WAVES.var().ok().as_deref()),
+        paired_waves: baremetal_core::switches::PAIRED_WAVES.on(),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
         ..Options::default()
@@ -73,10 +73,6 @@ fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
     })
 }
 
-/// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
-pub fn paired_waves(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
-}
 
 /// Whether 64-bit image atomics run under lock words (`emit`, "Atomic locks"): on a GPU without
 /// them (Apple7, #117). `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides. Part of the options, so of
@@ -313,7 +309,7 @@ pub fn mesh_fit() -> bool {
 /// size guard; it does not add the missing native mesh dispatch support.
 fn refuse_over_limit_mesh() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::MESH_OVER_LIMIT.var().as_deref() != Ok("1"))
+    *ON.get_or_init(|| !baremetal_core::switches::MESH_OVER_LIMIT.on())
 }
 
 /// Counts of what the shader path did, and why it refused what it did.
@@ -713,24 +709,25 @@ mod builder_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn builder_switch_is_off_unless_a_non_zero_number() {
+    fn builder_switch_is_off_unless_switched_on() {
         assert!(!builder_requested(None));
-        for value in ["", "0", "00", "true", "yes"] {
+        for value in ["", "0", "00", "false", "off", "yes", "2"] {
             assert!(!builder_requested(Some(OsStr::new(value))), "{value:?}");
         }
-        for value in ["1", "01", "1 ", " 1", "2"] {
+        for value in ["1", "1 ", " 1", "true", "on"] {
             assert!(builder_requested(Some(OsStr::new(value))), "{value:?}");
         }
     }
 
     #[test]
-    fn the_paired_retry_is_on_unless_switched_off_with_0() {
-        assert!(paired_waves(None));
-        for value in ["1", "", "true", "01", " 1"] {
-            assert!(paired_waves(Some(value)), "{value:?}");
+    fn the_paired_retry_is_on_unless_switched_off() {
+        let paired = |v: &str| baremetal_core::switches::PAIRED_WAVES.on_for(Some(OsStr::new(v)));
+        assert!(baremetal_core::switches::PAIRED_WAVES.on_for(None));
+        for value in ["1", "", "true", "on", " 1", "01"] {
+            assert!(paired(value), "{value:?}");
         }
-        for value in ["0", " 0", "0 "] {
-            assert!(!paired_waves(Some(value)), "{value:?}");
+        for value in ["0", " 0", "0 ", "false", "off"] {
+            assert!(!paired(value), "{value:?}");
         }
     }
 

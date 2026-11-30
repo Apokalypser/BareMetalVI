@@ -1,19 +1,22 @@
 //! The registry of every `BAREMETAL_*` environment switch.
 //!
 //! Each switch is one entry in [`list`]: its name, the kind of value it takes, what unset means,
-//! the part of the program it changes, its status, the rule that decides whether it is on, and a
-//! one-line purpose. `cargo xtask switches` writes `docs/switches.md` from this table, and
-//! `cargo xtask switches --check` lists names that code reads but the table lacks.
+//! the part of the program it changes, its status and a one-line purpose. `cargo xtask switches`
+//! writes `docs/switches.md` from this table, and `cargo xtask switches --check` lists names that
+//! code reads but the table lacks.
 //!
-//! The [`Rule`] of each entry records how the code reads the switch today, quirks included: the
-//! code base has grown several rules for "on" (#513). Reading a switch through [`Switch::on`] keeps
-//! the recorded rule, so code can move to the registry without a change in behaviour.
+//! Every on/off switch ([`Kind::Bool`]) follows one rule, [`Switch::on`] (#513): `1`, `true` or `on`
+//! turns it on; `0`, `false` or `off` turns it off; unset or empty leaves its default; any other
+//! value warns once and leaves the default. Case and surrounding spaces do not matter. Switches of
+//! the other kinds take a value, which the code that reads them parses.
 //!
 //! Names that are not switches are not here: build-time values that `build.rs` passes to `env!`
 //! (`BAREMETAL_GIT_COMMIT`, `BAREMETAL_SHADER_SOURCE_HASH`) and names that unit tests invent to
 //! exercise environment functions. `xtask/src/switches.rs` lists them.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::sync::{Mutex, OnceLock};
 
 mod list;
 
@@ -22,7 +25,7 @@ pub use list::*;
 /// The kind of value a switch takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// On or off.
+    /// On or off, by the one rule of [`Switch::on`].
     Bool,
     /// A whole number (a count, a size, seconds).
     Int,
@@ -72,41 +75,51 @@ pub enum Status {
     KillSwitch,
 }
 
-/// The rule that decides whether a switch is on, as today's code applies it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rule {
-    /// [`crate::env_flag`]: a non-zero number is on; empty or a zero number is off; unset gives the
-    /// default; any other value warns once and keeps the default.
-    Number,
-    /// On when the variable exists, whatever its value: `=0` and an empty value are on too.
-    Set,
-    /// On when set and not exactly `0`: an empty value is on.
-    SetNotZero,
-    /// On when set, not empty and not exactly `0`.
-    SetNotEmptyNotZero,
-    /// On unless the value is exactly `0`: unset is on.
-    UnlessZero,
-    /// On only when the value is exactly `1`.
-    OnlyOne,
-    /// The code that reads it parses a value; the purpose says which values it takes.
-    Value,
-}
-
 /// One `BAREMETAL_*` switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switch {
     /// The full variable name, `BAREMETAL_` included.
     pub name: &'static str,
     pub kind: Kind,
-    /// What unset means, in words (`off`, `on`, `unset`, `8192`).
+    /// What unset means, in words (`off`, `on`, `unset`, `8192`). A [`Kind::Bool`] switch says
+    /// `on` or `off`.
     pub default: &'static str,
     pub scope: Scope,
     pub status: Status,
-    pub rule: Rule,
     /// What the switch does, in one line.
     pub purpose: &'static str,
     /// A switch this one has no effect without.
     pub requires: Option<&'static str>,
+    /// It changes what the shader translator makes, so the translation cache keys on it
+    /// (`baremetal_shader::emit::translation_switches`).
+    pub translation: bool,
+}
+
+/// What an on/off switch's value says ([`Switch::on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnOff {
+    /// Unset or empty: the switch keeps its default.
+    Unset,
+    /// `1`, `true` or `on`.
+    On,
+    /// `0`, `false` or `off`.
+    Off,
+    /// Anything else: the switch keeps its default, with a warning.
+    Unknown,
+}
+
+/// Reads an on/off value: surrounding spaces and case do not matter.
+pub fn parse(raw: Option<&OsStr>) -> OnOff {
+    let Some(raw) = raw else { return OnOff::Unset };
+    let Some(text) = raw.to_str() else {
+        return OnOff::Unknown;
+    };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" => OnOff::Unset,
+        "1" | "true" | "on" => OnOff::On,
+        "0" | "false" | "off" => OnOff::Off,
+        _ => OnOff::Unknown,
+    }
 }
 
 impl Switch {
@@ -125,28 +138,36 @@ impl Switch {
         std::env::var_os(self.name).is_some()
     }
 
-    /// Whether the switch is on under its [`Rule`]. A [`Rule::Value`] switch is on when it is set.
-    /// Reads the environment at each call; [`switch_on!`](crate::switch_on) reads it once.
+    /// Whether an on/off switch is on: `1`, `true` or `on` is on, `0`, `false` or `off` is off,
+    /// unset or empty is the default, and any other value warns once and is the default. A switch
+    /// of another kind is on when it is set. Reads the environment at each call;
+    /// [`switch_on!`](crate::switch_on) reads it once per call site.
     pub fn on(&self) -> bool {
-        match self.rule {
-            Rule::Number => crate::env_flag(self.name, self.default == "on"),
-            _ => self.on_for(self.var_os().as_deref()),
+        let raw = self.var_os();
+        if self.kind == Kind::Bool && parse(raw.as_deref()) == OnOff::Unknown {
+            warn_once(self.name, || {
+                format!(
+                    "baremetal: {}={:?} is not an on/off value (use 1, true or on; 0, false or off); \
+                     keeping it {}",
+                    self.name,
+                    raw.as_deref().unwrap_or_default(),
+                    self.default,
+                )
+            });
         }
+        self.on_for(raw.as_deref())
     }
 
     /// What [`Switch::on`] answers when the variable holds `raw` (`None`: unset), without reading
     /// the environment and without a warning. Tests use it to try several values in one process.
     pub fn on_for(&self, raw: Option<&OsStr>) -> bool {
-        use crate::switch::Switch as Parsed;
-        let default = self.default == "on";
-        match self.rule {
-            Rule::Number => match crate::switch::parse(raw) {
-                Parsed::On => true,
-                Parsed::Off if raw.is_none() => default,
-                Parsed::Off => false,
-                Parsed::Unknown => default,
-            },
-            rule => decide(rule, raw.map(OsStr::as_encoded_bytes)),
+        if self.kind != Kind::Bool {
+            return raw.is_some();
+        }
+        match parse(raw) {
+            OnOff::On => true,
+            OnOff::Off => false,
+            OnOff::Unset | OnOff::Unknown => self.default == "on",
         }
     }
 }
@@ -160,15 +181,16 @@ macro_rules! switch_on {
     }};
 }
 
-/// [`Switch::on`] for every rule but [`Rule::Number`], which also warns: `raw` is the value's bytes.
-fn decide(rule: Rule, raw: Option<&[u8]>) -> bool {
-    match rule {
-        Rule::Set | Rule::Value => raw.is_some(),
-        Rule::SetNotZero => raw.is_some_and(|v| v != b"0"),
-        Rule::SetNotEmptyNotZero => raw.is_some_and(|v| !v.is_empty() && v != b"0"),
-        Rule::UnlessZero => raw.is_none_or(|v| v != b"0"),
-        Rule::OnlyOne => raw == Some(b"1"),
-        Rule::Number => unreachable!("Number reads through env_flag"),
+/// Prints `message()` on stderr the first time `key` warns.
+fn warn_once(key: &str, message: impl FnOnce() -> String) {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_owned());
+    if first {
+        eprintln!("{}", message());
     }
 }
 
@@ -178,13 +200,38 @@ pub fn find(name: &str) -> Option<&'static Switch> {
     ALL.iter().find(|s| &s.name["BAREMETAL_".len()..] == full)
 }
 
+/// The `BAREMETAL_*` names among `names` that are not switches: typos, retired switches.
+pub fn unknown<'a>(names: impl IntoIterator<Item = &'a OsStr>) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .into_iter()
+        .filter_map(OsStr::to_str)
+        .filter(|n| n.starts_with("BAREMETAL_") && find(n).is_none())
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out
+}
+
+/// Warns once on stderr about each `BAREMETAL_*` variable in the environment that is not a
+/// switch, so a typo or a retired name is not silently ignored. Called at startup.
+pub fn warn_unknown() {
+    let vars: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
+    for name in unknown(vars.iter().map(OsString::as_os_str)) {
+        warn_once(&name, || {
+            format!(
+                "baremetal: {name} is not a switch and does nothing (docs/switches.md lists them)"
+            )
+        });
+    }
+}
+
 /// Declares the registry: one `const` per switch and [`ALL`].
 ///
-/// `NAME: Kind = "default", Scope, Status, Rule, "purpose"` with an optional
-/// `, requires OTHER` before the `;`.
+/// `NAME: Kind = "default", Scope, Status, "purpose"`, then optionally `, requires OTHER` and
+/// `, translation = true` before the `;`.
 macro_rules! switches {
-    ($( $name:ident: $kind:ident = $default:literal, $scope:ident, $status:ident, $rule:ident, $purpose:literal
-        $(, requires $req:ident)? ; )*) => {
+    ($( $name:ident: $kind:ident = $default:literal, $scope:ident, $status:ident, $purpose:literal
+        $(, requires $req:ident)? $(, translation = $tr:literal)? ; )*) => {
         $(
             #[doc = $purpose]
             pub const $name: $crate::switches::Switch = $crate::switches::Switch {
@@ -193,9 +240,9 @@ macro_rules! switches {
                 default: $default,
                 scope: $crate::switches::Scope::$scope,
                 status: $crate::switches::Status::$status,
-                rule: $crate::switches::Rule::$rule,
                 purpose: $purpose,
                 requires: $crate::switches::switches!(@requires $($req)?),
+                translation: $crate::switches::switches!(@flag $($tr)?),
             };
         )*
         /// Every switch, in the order of the table.
@@ -203,13 +250,31 @@ macro_rules! switches {
     };
     (@requires) => { None };
     (@requires $req:ident) => { Some(concat!("BAREMETAL_", stringify!($req))) };
+    (@flag) => { false };
+    (@flag $tr:literal) => { $tr };
 }
 pub(crate) use switches;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+
+    fn os(s: &str) -> Option<&OsStr> {
+        Some(OsStr::new(s))
+    }
+
+    fn switch_for_tests() -> Switch {
+        Switch {
+            name: "BAREMETAL_TEST_REGISTRY",
+            kind: Kind::Bool,
+            default: "off",
+            scope: Scope::Diag,
+            status: Status::Diagnostic,
+            purpose: "Test input",
+            requires: None,
+            translation: false,
+        }
+    }
 
     #[test]
     fn names_are_unique_and_prefixed() {
@@ -248,28 +313,12 @@ mod tests {
                 "{}: purpose ends with a full stop",
                 s.name
             );
-            match s.rule {
-                Rule::Value => {}
-                Rule::UnlessZero => {
-                    assert_eq!(s.default, "on", "{}: unless-zero is on when unset", s.name)
-                }
-                Rule::Set | Rule::SetNotZero | Rule::SetNotEmptyNotZero | Rule::OnlyOne => {
-                    assert_eq!(s.default, "off", "{}: this rule is off when unset", s.name)
-                }
-                Rule::Number => assert!(
+            if s.kind == Kind::Bool {
+                assert!(
                     matches!(s.default, "on" | "off"),
                     "{}: default {}",
                     s.name,
                     s.default
-                ),
-            }
-            if s.rule != Rule::Value {
-                assert_eq!(
-                    s.kind,
-                    Kind::Bool,
-                    "{}: an on/off rule on a {:?} switch",
-                    s.name,
-                    s.kind
                 );
             }
             if s.status == Status::KillSwitch {
@@ -278,60 +327,99 @@ mod tests {
         }
     }
 
+    /// The one rule, pinned for the values testers type.
     #[test]
-    fn switch_on_reads_once_per_site() {
-        const ONCE: Switch = Switch {
-            name: "BAREMETAL_TEST_REGISTRY_ONCE",
-            kind: Kind::Bool,
-            default: "off",
-            scope: Scope::Diag,
-            status: Status::Diagnostic,
-            rule: Rule::Set,
-            purpose: "Test input",
-            requires: None,
-        };
-        let read = || crate::switch_on!(ONCE);
-        // SAFETY: no other test or thread reads this variable.
-        unsafe { std::env::set_var(ONCE.name, "0") };
-        assert!(read(), "a set switch is on");
-        // SAFETY: as above.
-        unsafe { std::env::remove_var(ONCE.name) };
-        assert!(read(), "the first answer stays");
-        assert!(!ONCE.on(), "on() reads again");
+    fn on_off_values() {
+        for v in ["1", "true", "on", "TRUE", "On", " 1 ", "\ton\n"] {
+            assert_eq!(parse(os(v)), OnOff::On, "{v:?}");
+        }
+        for v in ["0", "false", "off", "FALSE", "Off", " 0 "] {
+            assert_eq!(parse(os(v)), OnOff::Off, "{v:?}");
+        }
+        assert_eq!(parse(None), OnOff::Unset);
+        assert_eq!(parse(os("")), OnOff::Unset);
+        assert_eq!(parse(os("  ")), OnOff::Unset);
+        for v in ["2", "00", "yes", "no", "enable", "1x", "-1"] {
+            assert_eq!(parse(os(v)), OnOff::Unknown, "{v:?}");
+        }
     }
 
     #[test]
-    fn on_for_matches_on() {
-        let number_on = Switch {
-            name: "BAREMETAL_TEST_REGISTRY_ON_FOR",
-            rule: Rule::Number,
+    fn defaults_hold_for_unset_empty_and_unknown_values() {
+        let off = switch_for_tests();
+        let on = Switch {
+            default: "on",
+            ..off
+        };
+        for (s, default) in [(off, false), (on, true)] {
+            assert_eq!(s.on_for(None), default);
+            assert_eq!(s.on_for(os("")), default);
+            assert_eq!(s.on_for(os("yes")), default);
+            assert!(s.on_for(os("1")) && s.on_for(os("true")) && s.on_for(os("on")));
+            assert!(!s.on_for(os("0")) && !s.on_for(os("false")) && !s.on_for(os("off")));
+        }
+        let path = Switch {
+            kind: Kind::String,
+            default: "unset",
+            ..off
+        };
+        assert!(
+            path.on_for(os("0")) && path.on_for(os("")) && !path.on_for(None),
+            "a value switch is on when set"
+        );
+    }
+
+    #[test]
+    fn on_reads_the_environment() {
+        // One test owns this name, so setting it cannot race another test.
+        let s = Switch {
+            name: "BAREMETAL_TEST_REGISTRY_ON",
             default: "on",
             ..switch_for_tests()
         };
-        fn os(s: &str) -> Option<&OsStr> {
-            Some(OsStr::new(s))
+        // SAFETY: no other test or thread reads this variable.
+        unsafe {
+            std::env::remove_var(s.name);
+            assert!(s.on() && !s.is_set());
+            std::env::set_var(s.name, "off");
+            assert!(!s.on() && s.is_set());
+            assert_eq!(s.var().as_deref(), Ok("off"));
+            assert_eq!(s.var_os().as_deref(), os("off"));
+            std::env::set_var(s.name, "maybe");
+            assert!(s.on(), "an unknown value keeps the default");
+            std::env::remove_var(s.name);
         }
-        assert!(number_on.on_for(None) && number_on.on_for(os("yes")) && number_on.on_for(os("2")));
-        assert!(!number_on.on_for(os("")) && !number_on.on_for(os("0")));
-        let only_one = Switch {
-            rule: Rule::OnlyOne,
-            default: "off",
-            ..number_on
-        };
-        assert!(only_one.on_for(os("1")) && !only_one.on_for(os("2")) && !only_one.on_for(None));
     }
 
-    fn switch_for_tests() -> Switch {
-        Switch {
-            name: "BAREMETAL_TEST_REGISTRY",
-            kind: Kind::Bool,
-            default: "off",
-            scope: Scope::Diag,
-            status: Status::Diagnostic,
-            rule: Rule::Set,
-            purpose: "Test input",
-            requires: None,
-        }
+    #[test]
+    fn switch_on_reads_once_per_site() {
+        let once = Switch {
+            name: "BAREMETAL_TEST_REGISTRY_ONCE",
+            ..switch_for_tests()
+        };
+        let read = || crate::switch_on!(once);
+        // SAFETY: no other test or thread reads this variable.
+        unsafe { std::env::set_var(once.name, "1") };
+        assert!(read());
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(once.name) };
+        assert!(read(), "the first answer stays");
+        assert!(!once.on(), "on() reads again");
+    }
+
+    #[test]
+    fn unknown_names_are_found() {
+        let names = [
+            "BAREMETAL_GAME_DIR",
+            "BAREMETAL_GAME_DIRR",
+            "HOME",
+            "BAREMETAL_PRESENT_TOP",
+        ]
+        .map(OsStr::new);
+        assert_eq!(
+            unknown(names),
+            ["BAREMETAL_GAME_DIRR", "BAREMETAL_PRESENT_TOP"]
+        );
     }
 
     #[test]
@@ -342,88 +430,5 @@ mod tests {
         );
         assert_eq!(find("GAME_DIR").map(|s| s.name), Some("BAREMETAL_GAME_DIR"));
         assert!(find("BAREMETAL_NOT_A_SWITCH").is_none());
-    }
-
-    /// Each rule's answer for the values testers type, pinned so a change to a rule is deliberate.
-    #[test]
-    fn rules_decide_as_recorded() {
-        let values: [Option<&[u8]>; 7] = [
-            None,
-            Some(b""),
-            Some(b"0"),
-            Some(b"1"),
-            Some(b"2"),
-            Some(b"true"),
-            Some(b"00"),
-        ];
-        let table: [(Rule, [bool; 7]); 6] = [
-            //                          unset  ""     "0"    "1"   "2"    "true" "00"
-            (Rule::Set, [false, true, true, true, true, true, true]),
-            (
-                Rule::SetNotZero,
-                [false, true, false, true, true, true, true],
-            ),
-            (
-                Rule::SetNotEmptyNotZero,
-                [false, false, false, true, true, true, true],
-            ),
-            (
-                Rule::UnlessZero,
-                [true, true, false, true, true, true, true],
-            ),
-            (
-                Rule::OnlyOne,
-                [false, false, false, true, false, false, false],
-            ),
-            (Rule::Value, [false, true, true, true, true, true, true]),
-        ];
-        for (rule, want) in table {
-            for (value, want) in values.iter().zip(want) {
-                assert_eq!(decide(rule, *value), want, "{rule:?} with {value:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn on_reads_the_environment_under_the_rule() {
-        // One test owns these names, so setting them cannot race another test.
-        const UNLESS_ZERO: Switch = Switch {
-            name: "BAREMETAL_TEST_REGISTRY_UNLESS_ZERO",
-            kind: Kind::Bool,
-            default: "on",
-            scope: Scope::Diag,
-            status: Status::Diagnostic,
-            rule: Rule::UnlessZero,
-            purpose: "Test input",
-            requires: None,
-        };
-        const NUMBER: Switch = Switch {
-            name: "BAREMETAL_TEST_REGISTRY_NUMBER",
-            rule: Rule::Number,
-            ..UNLESS_ZERO
-        };
-        // SAFETY: no other test or thread reads these variables.
-        unsafe {
-            std::env::remove_var(UNLESS_ZERO.name);
-            assert!(UNLESS_ZERO.on() && !UNLESS_ZERO.is_set());
-            std::env::set_var(UNLESS_ZERO.name, "0");
-            assert!(!UNLESS_ZERO.on() && UNLESS_ZERO.is_set());
-            assert_eq!(UNLESS_ZERO.var().as_deref(), Ok("0"));
-            assert_eq!(
-                UNLESS_ZERO.var_os().as_deref(),
-                Some(std::ffi::OsStr::new("0"))
-            );
-            std::env::set_var(UNLESS_ZERO.name, "false");
-            assert!(UNLESS_ZERO.on(), "only 0 turns an unless-zero switch off");
-            std::env::remove_var(UNLESS_ZERO.name);
-
-            std::env::remove_var(NUMBER.name);
-            assert!(NUMBER.on(), "unset gives the default");
-            std::env::set_var(NUMBER.name, "");
-            assert!(!NUMBER.on());
-            std::env::set_var(NUMBER.name, "yes");
-            assert!(NUMBER.on(), "an unaccepted value keeps the default");
-            std::env::remove_var(NUMBER.name);
-        }
     }
 }

@@ -24,11 +24,6 @@ use baremetal_pe::ImportSymbol;
 
 use crate::{Console, Unimplemented};
 
-/// Whether the object lookup's exit (#9) is placed when `BAREMETAL_LOOKUP_EXIT` is unset: on, so
-/// a lookup of an object freed while a job holds it no longer freezes the world. A host policy, not
-/// console behaviour: what orders the free behind the lookups on the console is not known.
-const LOOKUP_EXIT_DEFAULT: bool = true;
-
 /// Remembers who served each import, for the listing.
 struct Recording<'a> {
     inner: &'a dyn ImportResolver,
@@ -289,8 +284,7 @@ pub fn run(
         #[cfg(target_arch = "x86_64")]
         {
             let exit = known.and_then(|b| b.lookup_exit);
-            let asked = baremetal_core::switches::LOOKUP_EXIT.var().ok();
-            match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {
+            match exit.filter(|_| baremetal_core::switches::LOOKUP_EXIT.on()) {
                 Some(e) => {
                     let site = Site { at: e.miss.rva as usize, what: "object lookup's miss path", bytes: e.miss.original };
                     // SAFETY: the image is mapped, writable, and not yet executing.

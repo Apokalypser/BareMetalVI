@@ -282,20 +282,34 @@ fn stop_gpu_on_signals() {
 static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
 
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
-/// is set, so older scripts and notes keep working.
+/// is set, so older scripts and notes keep working, and each one warns with the new name.
 fn old_switch_names() {
     for (key, value) in std::env::vars_os() {
         let Some(rest) = key.to_str().and_then(|k| k.strip_prefix("VICTORY_")) else { continue };
         let new = format!("BAREMETAL_{rest}");
-        if std::env::var_os(&new).is_none() {
+        let (copy, message) = renamed(rest, std::env::var_os(&new).is_some());
+        eprintln!("{message}");
+        if copy {
             // SAFETY: first thing in `main`, before any other thread starts.
             unsafe { std::env::set_var(new, value) };
         }
     }
 }
 
+/// For `VICTORY_<rest>`: whether to copy it to `BAREMETAL_<rest>` (not when that is set), and the
+/// deprecation warning.
+fn renamed(rest: &str, new_is_set: bool) -> (bool, String) {
+    if new_is_set {
+        (false, format!("baremetal: VICTORY_{rest} is deprecated and ignored: BAREMETAL_{rest} is set"))
+    } else {
+        (true, format!("baremetal: VICTORY_{rest} is deprecated: use BAREMETAL_{rest} (set from it for this run)"))
+    }
+}
+
 fn main() -> Result<()> {
     old_switch_names();
+    // A typo or a retired name would otherwise do nothing without a word.
+    baremetal_core::switches::warn_unknown();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
