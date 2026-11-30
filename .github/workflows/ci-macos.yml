@@ -2,7 +2,8 @@ name: CI
 
 # GitHub-hosted macOS (Apple Silicon) runners. Hosted minutes are free on a public repository, so
 # draft pull requests run too. Nothing here needs the title, a GPU or Apple's Metal Shader
-# Converter: the GPU and converter suites still run locally with `tools/macos/verify.sh full`.
+# Converter: GPU test targets are compile-checked only (`--no-run`), and running the GPU and
+# converter suites stays local with `tools/macos/verify.sh full`.
 #
 # The file is not called ci.yml: the self-hosted workflow of that name was deleted in #394, and
 # GitHub keeps that path in the deleted state, so a new ci.yml on a branch does not run.
@@ -130,9 +131,10 @@ jobs:
         with:
           shared-key: test
           save-if: ${{ github.event_name != 'pull_request' }}
-      # The crates whose tests need neither a Metal device nor the Metal Shader Converter.
-      # baremetal-gpu, baremetal-metal, baremetal-hle, baremetal-rt and the baremetal app reach
-      # Metal or the converter, so they stay with `tools/macos/verify.sh full` on a real Mac.
+      # The crates whose tests run with neither a Metal device nor the Metal Shader Converter.
+      # Executing baremetal-gpu, baremetal-metal, baremetal-hle, baremetal-rt or the baremetal app
+      # reaches Metal or the converter, so executing them stays with `tools/macos/verify.sh full`
+      # on a real Mac; GPU test targets are compile-checked below without running.
       # RUST_TEST_THREADS=1 comes from .cargo/config.toml.
       - name: cargo test
         run: >-
@@ -144,3 +146,9 @@ jobs:
       # Rosetta for many minutes.
       - name: cargo test (baremetal-recomp unit tests)
         run: cargo test --locked -p baremetal-recomp --lib
+      # Compile-check the GPU test targets without executing them: GPU tests must NOT execute on
+      # CI (they need real Metal hardware and Apple's Metal Shader Converter at runtime, and
+      # running them in parallel can hang a GPU, #20). Compiling with --no-run catches broken
+      # #[cfg(test)] GPU code without fetching the converter or touching a GPU.
+      - name: cargo test --no-run (GPU test targets)
+        run: cargo test --locked -p baremetal-gpu -p baremetal-metal --no-run
