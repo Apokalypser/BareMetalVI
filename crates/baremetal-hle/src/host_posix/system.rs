@@ -2417,9 +2417,10 @@ pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32)
 }
 
 /// `rename` that fails with `EEXIST` when `to` exists: `renamex_np(RENAME_EXCL)`, so no other
-/// thread can create `to` between a check and the rename. A rename onto the same file (a case
-/// change on a case-insensitive volume) is allowed, as on Windows. A volume without exclusive
-/// renames (`ENOTSUP`) gets a check, then `rename`.
+/// thread can create `to` between a check and the rename. A rename onto the same file under its
+/// one name (a case change on a case-insensitive volume) is allowed, as on Windows; two hard
+/// links to one file are two names, so that is a collision. A volume without exclusive renames
+/// (`ENOTSUP`, exFAT) gets a check, then `rename`.
 fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -2433,13 +2434,17 @@ fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Re
         return Ok(());
     }
     let e = std::io::Error::last_os_error();
-    let same_file = || {
-        let id = |p: &std::path::Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
-        matches!((id(from), id(to)), (Ok(a), Ok(b)) if a == b)
+    // `to` names `from`'s file, which has no other name: `to` is `from` in another case. (POSIX
+    // `rename` between two hard links of one file does nothing and succeeds.)
+    let same_name = || {
+        let id = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino(), m.nlink()))
+        };
+        matches!((id(from), id(to)), (Ok(a), Ok(b)) if a == b && a.2 == 1)
     };
     match e.raw_os_error() {
-        Some(libc::EEXIST) if same_file() => std::fs::rename(from, to),
-        Some(libc::ENOTSUP) if std::fs::symlink_metadata(to).is_ok() => {
+        Some(libc::EEXIST) if same_name() => std::fs::rename(from, to),
+        Some(libc::ENOTSUP) if std::fs::symlink_metadata(to).is_ok() && !same_name() => {
             Err(std::io::ErrorKind::AlreadyExists.into())
         }
         Some(libc::ENOTSUP) => std::fs::rename(from, to),
@@ -2485,6 +2490,7 @@ pub extern "system" fn CopyFile2(
     } else {
         // SAFETY: the title's COPYFILE2_EXTENDED_PARAMETERS: `dwSize`, then `dwCopyFlags`.
         let [size, flags] = unsafe { parameters.cast::<[u32; 2]>().read_unaligned() };
+        // A `dwSize` below 8 is read as no flags (Windows would return E_INVALIDARG).
         if size >= 8 { flags } else { 0 }
     };
     let copied = if flags & COPY_FILE_FAIL_IF_EXISTS != 0 {
@@ -3969,6 +3975,15 @@ mod file_collision_tests {
         assert_eq!(MoveFileExW(wide(&c).as_ptr(), wide(&upper).as_ptr(), 0), 1);
         assert_eq!(std::fs::read(&upper).unwrap(), b"new");
         assert_eq!(MoveFileExW(wide(&upper).as_ptr(), wide(&c).as_ptr(), 0), 1);
+
+        // Two hard links to one file are two names: a collision, and both stay.
+        let link = dir.path().join("link.dat");
+        std::fs::hard_link(&c, &link).unwrap();
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&c).as_ptr(), wide(&link).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 183);
+        assert!(c.exists() && link.exists());
+        std::fs::remove_file(&link).unwrap();
 
         // A missing source is still that, flag or not.
         set_error(0);
