@@ -105,6 +105,9 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
 @property(copy) NSString *savedIcon;
 @property(copy) NSString *script;
 @property(copy) NSString *binary;
+@property(copy) NSString *version;
+@property(copy) NSString *revision;
+@property(copy) NSString *revisionLabel;
 @property(strong) NSData *pendingIcon;
 - (void)showSettings:(id)sender;
 @end
@@ -117,6 +120,45 @@ static NSURL *iconScratchDirectory(void) {
                                                             isDirectory:YES relativeToURL:nil] : nil;
     free(temporary);
     return url;
+}
+
+static NSTextField *detailLabel(NSString *text) {
+    NSTextField *label = [NSTextField wrappingLabelWithString:text];
+    label.textColor = NSColor.secondaryLabelColor;
+    return label;
+}
+
+static NSView *settingsSection(NSArray<NSView *> *rows) {
+    NSView *view = [NSView new];
+    NSStackView *stack = [NSStackView stackViewWithViews:rows];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:view.topAnchor constant:24],
+        [stack.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-24],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-24],
+    ]];
+    return view;
+}
+
+static NSTabViewItem *settingsTab(NSString *identifier, NSString *title, NSString *symbol,
+                                  NSView *content) {
+    NSViewController *controller = [NSViewController new];
+    controller.view = content;
+    NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
+    item.identifier = identifier;
+    item.label = title;
+    item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title];
+    return item;
+}
+
+static void openProjectPage(NSString *path) {
+    NSString *url = [@"https://github.com/BareMetalVI/BareMetalVI/" stringByAppendingString:path];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
 }
 
 @implementation LauncherSettings
@@ -195,23 +237,7 @@ static NSURL *iconScratchDirectory(void) {
 #endif
 }
 
-- (void)showSettings:(id)sender {
-    (void)sender;
-    if (self.window) {
-        [self.window makeKeyAndOrderFront:nil];
-        return;
-    }
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 470, 205)
-                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-                                               backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"BareMetalVI Settings";
-    self.window.releasedWhenClosed = NO;
-    self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
-        NSWindowCollectionBehaviorFullScreenAuxiliary;
-    self.window.delegate = self;
-
-    NSTextField *heading = [NSTextField labelWithString:@"App Icon"];
-    heading.font = [NSFont boldSystemFontOfSize:15];
+- (NSView *)iconSettings {
     self.preview = [NSImageView new];
     self.preview.imageScaling = NSImageScaleProportionallyUpOrDown;
     [self.preview setAccessibilityLabel:@"App icon preview"];
@@ -234,28 +260,93 @@ static NSURL *iconScratchDirectory(void) {
     self.applyButton = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applySettings:)];
     self.applyButton.keyEquivalent = @"\r";
     self.applyButton.enabled = NO;
-
-    // Add other settings sections, such as the Stats HUD, to this stack.
-    NSStackView *sections = [NSStackView stackViewWithViews:@[heading, iconRow]];
-    sections.orientation = NSUserInterfaceLayoutOrientationVertical;
-    sections.alignment = NSLayoutAttributeLeading;
-    sections.spacing = 12;
-
-    NSView *content = self.window.contentView;
-    sections.translatesAutoresizingMaskIntoConstraints = NO;
-    self.applyButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:sections];
-    [content addSubview:self.applyButton];
-    [NSLayoutConstraint activateConstraints:@[
-        [sections.topAnchor constraintEqualToAnchor:content.topAnchor constant:20],
-        [sections.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:20],
-        [self.applyButton.topAnchor constraintGreaterThanOrEqualToAnchor:sections.bottomAnchor constant:16],
-        [self.applyButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-20],
-        [self.applyButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16],
-    ]];
-
     [self displayIcon:[[NSImage alloc] initWithContentsOfFile:self.savedIcon]];
     self.restoreButton.enabled = [[NSFileManager defaultManager] fileExistsAtPath:self.savedIcon];
+    return settingsSection(@[iconRow, detailLabel(@"Applies to the Dock and Finder."), self.applyButton]);
+}
+
+- (NSView *)hudSettings {
+    // Keep the HUD controls in this section so they can share the same window.
+    return settingsSection(@[
+        [NSTextField labelWithString:@"Performance overlay"],
+        detailLabel(@"Shows FPS, CPU usage and memory while the game is running."),
+        detailLabel(@"To enable it for a launch, set BAREMETAL_STATS_HUD=1."),
+    ]);
+}
+
+- (NSString *)versionInfo {
+    NSOperatingSystemVersion system = NSProcessInfo.processInfo.operatingSystemVersion;
+    return [NSString stringWithFormat:@"BareMetalVI %@\n%@: %@\nmacOS %ld.%ld.%ld",
+            self.version.length ? self.version : @"(host not built)", self.revisionLabel,
+            self.revision.length ? self.revision : @"Unavailable",
+            system.majorVersion, system.minorVersion, system.patchVersion];
+}
+
+- (void)copyVersionInfo:(id)sender {
+    (void)sender;
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    [pasteboard clearContents];
+    [pasteboard setString:self.versionInfo forType:NSPasteboardTypeString];
+}
+
+- (NSView *)versionSettings {
+    NSTextField *version = [NSTextField wrappingLabelWithString:self.versionInfo];
+    version.selectable = YES;
+    NSButton *copy = [NSButton buttonWithTitle:@"Copy Version Info" target:self
+                                        action:@selector(copyVersionInfo:)];
+    return settingsSection(@[version, copy]);
+}
+
+- (void)openContributors:(id)sender {
+    (void)sender;
+    openProjectPage(@"graphs/contributors");
+}
+
+- (void)openLicense:(id)sender {
+    (void)sender;
+    openProjectPage(@"blob/dev/LICENSE");
+}
+
+- (NSView *)creditsSettings {
+    NSButton *contributors = [NSButton buttonWithTitle:@"Contributors on GitHub" target:self
+                                                action:@selector(openContributors:)];
+    NSButton *license = [NSButton buttonWithTitle:@"GPL-3.0 License" target:self
+                                           action:@selector(openLicense:)];
+    NSStackView *links = [NSStackView stackViewWithViews:@[contributors, license]];
+    links.spacing = 8;
+    return settingsSection(@[
+        [NSTextField labelWithString:@"BareMetalVI"],
+        detailLabel(@"Developed by Lakshan Sivakumar and the BareMetalVI contributors."),
+        detailLabel(@"Based on VIctory by Marvisak and contributors, and VIctory for macOS by Pragyaan Gaur and contributors."),
+        links,
+    ]);
+}
+
+- (void)showSettings:(id)sender {
+    (void)sender;
+    if (self.window) {
+        [self.window makeKeyAndOrderFront:nil];
+        return;
+    }
+    NSTabViewController *tabs = [NSTabViewController new];
+    tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
+    tabs.canPropagateSelectedChildViewControllerTitle = NO;
+    tabs.tabViewItems = @[
+        settingsTab(@"icon", @"Icon", @"app", self.iconSettings),
+        settingsTab(@"hud", @"HUD", @"gauge.with.dots.needle.67percent", self.hudSettings),
+        settingsTab(@"version", @"Version", @"info.circle", self.versionSettings),
+        settingsTab(@"credits", @"Credits", @"person.2", self.creditsSettings),
+    ];
+
+    self.window = [NSWindow windowWithContentViewController:tabs];
+    self.window.title = @"BareMetalVI Settings";
+    self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+    self.window.toolbarStyle = NSWindowToolbarStylePreference;
+    self.window.releasedWhenClosed = NO;
+    self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+        NSWindowCollectionBehaviorFullScreenAuxiliary;
+    self.window.delegate = self;
+    [self.window setContentSize:NSMakeSize(510, 214)];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
 }
@@ -297,7 +388,7 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
 @end
 
 #ifdef BAREMETAL_EMBEDDED_SETTINGS
-void bm_settings_add_menu_item(NSMenu *menu) {
+void bm_settings_add_menu_item(NSMenu *menu, const char *version, const char *revision) {
     NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
     NSString *script = environment[@"BAREMETAL_SETTINGS_SCRIPT"];
     NSString *binary = environment[@"BAREMETAL_SETTINGS_BINARY"];
@@ -309,6 +400,9 @@ void bm_settings_add_menu_item(NSMenu *menu) {
     settings.savedIcon = savedIcon;
     settings.script = script;
     settings.binary = binary;
+    settings.version = @(version);
+    settings.revision = @(revision);
+    settings.revisionLabel = @"Build commit";
     addSettingsItem(menu, settings);
 }
 #else
@@ -319,11 +413,14 @@ int main(int argc, const char *argv[]) {
             NSURL *output = [NSURL fileURLWithPath:@(argv[3])];
             return prepareIcon(input, output, NULL) ? 0 : 1;
         }
-        if (argc != 4) return 2;
+        if (argc != 6) return 2;
         __attribute__((objc_precise_lifetime)) LauncherSettings *settings = [LauncherSettings new];
         settings.savedIcon = @(argv[1]);
         settings.script = @(argv[2]);
         settings.binary = @(argv[3]);
+        settings.version = @(argv[4]);
+        settings.revision = @(argv[5]);
+        settings.revisionLabel = @"Launcher checkout";
         NSApplication *application = [NSApplication sharedApplication];
         application.delegate = settings;
         [application setActivationPolicy:NSApplicationActivationPolicyRegular];

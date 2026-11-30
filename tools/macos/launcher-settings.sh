@@ -63,10 +63,16 @@ fi
 [[ $# -eq 0 ]] || exit 2
 
 bin=$(native_binary)
+version=""
+if [[ -x "$bin" ]]; then
+  version=$("$bin" --version 2>/dev/null) || version=""
+  version="${version#baremetal }"
+fi
+revision=$(git rev-parse --short=8 HEAD 2>/dev/null) || revision=""
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/baremetal-settings.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 helper="$scratch/BareMetalVI Settings"
 xcrun clang -fobjc-arc -Wall -Wextra -framework AppKit -framework ImageIO -framework UniformTypeIdentifiers \
   apps/baremetal/src/launcher_settings.m -o "$helper"
 "$helper" "$(launcher_settings_dir)/AppIcon.icns" \
-  "$settings_script" "$bin"
+  "$settings_script" "$bin" "$version" "$revision"

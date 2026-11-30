@@ -104,9 +104,17 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let _: () = msg_send![&*menubar, addItem: &*item];
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         unsafe extern "C" {
-            fn bm_settings_add_menu_item(menu: *const AnyObject);
+            fn bm_settings_add_menu_item(
+                menu: *const AnyObject,
+                version: *const std::ffi::c_char,
+                revision: *const std::ffi::c_char,
+            );
         }
-        bm_settings_add_menu_item(&*menu);
+        bm_settings_add_menu_item(
+            &*menu,
+            concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
+            concat!(env!("BAREMETAL_GIT_COMMIT"), "\0").as_ptr().cast(),
+        );
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
             initWithTitle: &*NSString::from_str("Quit baremetal"),
