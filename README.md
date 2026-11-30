@@ -46,7 +46,7 @@ The percentages are our own estimates, not measurements. We update them when som
 | Lighting | `███████░░░` | 70% | Bounced light indoors needs the builder (draft #244), which still corrupts geometry; blocky light squares and warm spots remain |
 | Stability in the world | `██████░░░░` | 55% | Crashes 7 to 24 minutes into the world (#366) and during the world load (#227); GPU time-outs |
 | Frame rate in the world | `█░░░░░░░░░` | 10% | About 4 fps against a 30 fps target; costs under the title lock are being measured and cut (#341, #345, #357) |
-| Running without Rosetta (arm64 recompile) | `██░░░░░░░░` | 20% | On `dev` (#160, #263) but paused by the owner and not a supported path; open crashes and memory limits are recorded in #196 |
+| Running without Rosetta (arm64 recompile) | `█████░░░░░` | 50% | Runs natively from statically recompiled code and performs on par with the Rosetta build, but crashes more often; open crashes and memory limits are recorded in #196 |
 | **Overall, toward a playable first hour** | `███████░░░` | **~66%** | |
 
 ### What works
@@ -143,12 +143,12 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 
 - **Tasks are issues.** Every task is one issue in this repository, labelled by area and by priority (P0, P1, P2).
 - **One owner per task.** The assignee owns the issue. You are either handed one, or you assign an open, unassigned issue to yourself.
-- **The board.** [BareMetalVI board](https://github.com/users/LakshanSivakumar/projects/1) shows every task by status, priority and owner.
+- **The board.** [BareMetalVI board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
 - **Branch from `dev`, pull request against `dev`.** Open a draft pull request that says `Refs #<issue>` at your first commit, so others can see the work.
 - **Labels show state.** `in progress` means someone owns it. `needs owner` means it waits on a review or an answer from the maintainer.
 - **Stale tasks are freed.** A task with nothing from its owner for two days gets a nudge. After four days it goes back to the pool.
 
-There is no CI at the moment. Before you open a pull request, run:
+CI ([CONTRIBUTING.md](CONTRIBUTING.md#ci)) runs the policy check, the Windows clippy gate and the tests that need no GPU on every pull request. It does not run the GPU and converter tests, so before you mark a pull request ready, run:
 
 ```bash
 cargo test -p baremetal-hle -p baremetal -p baremetal-gpu -p xtask

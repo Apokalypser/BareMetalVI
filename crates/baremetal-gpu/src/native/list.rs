@@ -148,6 +148,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
     pub images: std::cell::RefCell<Shown>,
+    /// The entries that show a host-memory buffer (`NativeHost::own_buffer`), by buffer key.
+    pub own_buffers: std::cell::RefCell<OwnShown>,
     /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
     /// span, and which of its buffers. Written again when the title maps the range differently.
     pub spanned: std::cell::RefCell<Entries<super::host::SpanRef>>,
@@ -340,6 +342,19 @@ impl Shown {
     }
 }
 
+/// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
+/// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
+pub struct OwnShown {
+    of: Entries<usize>,
+    entries: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl OwnShown {
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self { of: Entries::new(count, dense), entries: Default::default() }
+    }
+}
+
 impl<B: GraphicsBackend> NativeHeap<B> {
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
@@ -417,6 +432,36 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     /// once: the title has made a texture at that address again.
     pub fn take_gone(&self, resource: usize) -> Vec<usize> {
         self.images.borrow_mut().gone.remove(&resource).unwrap_or_default()
+    }
+
+    /// Entry `index` now shows host-memory buffer `resource` (`None`: anything else).
+    pub fn shows_own(&self, index: usize, resource: Option<usize>) {
+        let mut own = self.own_buffers.borrow_mut();
+        match resource {
+            Some(r) => {
+                if own.of.insert(index, r) != Some(r) {
+                    own.entries.entry(r).or_default().push(index);
+                }
+            }
+            None => {
+                if !own.of.is_empty() {
+                    own.of.remove(&index);
+                }
+            }
+        }
+    }
+
+    /// The entries that show host-memory buffer `resource`, which they stop showing.
+    pub fn take_own_entries(&self, resource: usize) -> Vec<usize> {
+        let OwnShown { of, entries } = &mut *self.own_buffers.borrow_mut();
+        let mut listed = entries.remove(&resource).unwrap_or_default();
+        listed.retain(|i| of.get(i) == Some(&resource));
+        listed.sort_unstable();
+        listed.dedup();
+        for i in &listed {
+            of.remove(i);
+        }
+        listed
     }
 }
 
@@ -1508,6 +1553,12 @@ pub enum Cmd<B: GraphicsBackend> {
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
     Barrier,
+    #[cfg(target_os = "macos")]
+    Ambient {
+        request: super::ambient::Request,
+        root: Vec<Option<Root<B>>>,
+        sky: Option<Rc<B::Texture>>,
+    },
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1640,6 +1691,12 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records: *records,
             },
             Cmd::Barrier => Cmd::Barrier,
+            #[cfg(target_os = "macos")]
+            Cmd::Ambient { request, root, sky } => Cmd::Ambient {
+                request: *request,
+                root: root.clone(),
+                sky: sky.clone(),
+            },
         }
     }
 }
@@ -1714,6 +1771,40 @@ pub(crate) fn note_capped(kind: Capped, asked: &dyn std::fmt::Debug) -> bool {
     first
 }
 
+/// Drops empty and oversized direct dispatches. Indirect records use the GPU gate.
+pub(super) fn skip_direct_dispatch(groups: [usize; 3]) -> bool {
+    if groups.contains(&0) {
+        return true;
+    }
+    if groups_over_cap(groups.map(|g| g as u64)) {
+        note_capped(Capped::Dispatch, &groups);
+        return true;
+    }
+    false
+}
+
+/// Drops empty and oversized direct draws and mesh dispatches.
+pub(super) fn skip_direct_draw(call: &DrawCall) -> bool {
+    let empty = match *call {
+        DrawCall::Arrays { vertex_count, instance_count, .. } => {
+            vertex_count == 0 || instance_count == 0
+        }
+        DrawCall::Indexed { index_count, instance_count, .. } => {
+            index_count == 0 || instance_count == 0
+        }
+        DrawCall::Mesh { groups } => groups.contains(&0),
+        DrawCall::Rects | DrawCall::InstancedRect => false,
+    };
+    if empty {
+        return true;
+    }
+    if let Some(kind) = draw_over_cap(call) {
+        note_capped(kind, call);
+        return true;
+    }
+    false
+}
+
 /// Direct dispatches, draws and mesh dispatches the caps dropped so far.
 #[cfg(target_os = "macos")]
 pub(crate) fn capped() -> [u64; 3] {
@@ -1760,6 +1851,27 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 }
 
 impl<B: GraphicsBackend> NativeList<B> {
+    /// Append an ambient pass only when the corresponding draw or dispatch was recorded.
+    #[cfg(target_os = "macos")]
+    pub(super) fn ambient_after(
+        &mut self, request: super::ambient::Request, previous_len: usize, empty_dispatch: bool,
+    ) {
+        let added = &self.cmds[previous_len..];
+        let command = if request.stage.is_sky() {
+            let Some(Cmd::Draw { targets, .. }) = added.last() else { return };
+            let Some(sky) = targets.color.first() else { return };
+            Cmd::Ambient { request, root: Vec::new(), sky: Some(sky.clone()) }
+        } else {
+            let root = added.iter().rev().find_map(|command| match command {
+                Cmd::Dispatch { root, .. } => Some(root),
+                _ => None,
+            }).or_else(|| empty_dispatch.then_some(&self.state.compute_root));
+            let Some(root) = root else { return };
+            Cmd::Ambient { request, root: root.clone(), sky: None }
+        };
+        self.cmds.push(command);
+    }
+
     /// The graphics root parameters and binding the next draw takes (for traces).
     #[cfg(target_os = "macos")]
     pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
@@ -2077,12 +2189,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             .compute
             .clone()
             .ok_or("dispatch without a compute pipeline")?;
-        if indirect.is_none() && groups.contains(&0) {
-            return Ok(());
-        }
-        // An indirect record is capped on the GPU, by the gate.
-        if indirect.is_none() && groups_over_cap(groups.map(|g| g as u64)) {
-            note_capped(Capped::Dispatch, &groups);
+        if indirect.is_none() && skip_direct_dispatch(groups) {
             return Ok(());
         }
         self.cmds.push(Cmd::Dispatch {
@@ -2320,27 +2427,6 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     fn draw_call(&mut self, call: DrawCall) -> Result<(), String> {
-        let empty = match call {
-            DrawCall::Arrays { vertex_count, instance_count, .. } => {
-                vertex_count == 0 || instance_count == 0
-            }
-            DrawCall::Indexed { index_count, instance_count, .. } => {
-                index_count == 0 || instance_count == 0
-            }
-            DrawCall::Mesh { groups } => groups.contains(&0),
-            DrawCall::Rects | DrawCall::InstancedRect => false,
-        };
-        let capped = draw_over_cap(&call);
-        if empty || capped.is_some() {
-            self.state
-                .graphics
-                .as_ref()
-                .ok_or("draw without a graphics pipeline")?;
-            if let (false, Some(kind)) = (empty, capped) {
-                note_capped(kind, &call);
-            }
-            return Ok(());
-        }
         self.draw_from(call, None, None)
     }
 
@@ -2413,12 +2499,15 @@ impl<B: GraphicsBackend> NativeList<B> {
         let (pso, topology) = self
             .state
             .graphics
-            .clone()
+            .as_ref()
             .ok_or("draw without a graphics pipeline")?;
+        if indirect.is_none() && skip_direct_draw(&call) {
+            return Ok(());
+        }
         self.cmds.push(Cmd::Draw {
-            pso,
+            pso: pso.clone(),
             binding: self.state.graphics_binding.clone(),
-            topology,
+            topology: *topology,
             root: self.state.graphics_root.clone(),
             heaps: self.state.heaps.clone(),
             targets: self.state.targets.clone(),
