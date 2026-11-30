@@ -2567,10 +2567,14 @@ pub(crate) struct InferredRoots {
 /// and (for vertex shaders) an undeclared 64-bit vertex buffer table SGPR pair from `p`'s
 /// descriptor loads. Only called by [`crate::emit::graphics`] for guessed pipelines; genuinely
 /// unknown SGPR addresses (non-descriptor loads or 64-bit pointers) are left uninferred.
+/// `heap_sgprs`: the entry SGPRs (and heap kinds) the root signature's flags place a heap in
+/// ([`crate::native::flagged_heaps`]); only these may also be inferred from a load whose high
+/// dword is the carry of the low one's add ([`Tracer::heap_carry`]).
 pub(crate) fn infer_roots(
     p: &Program,
     layout: &[RootParam],
     stage: HwStage,
+    heap_sgprs: &[(u8, RootType)],
 ) -> Result<InferredRoots, ShaderError> {
     let t = Tracer::new(p, layout, stage, None)?;
     // Per descriptor load site: (used_as_resource, used_as_sampler, only_indexed_buffer).
@@ -2632,8 +2636,9 @@ pub(crate) fn infer_roots(
                 ) else {
                     continue;
                 };
-                if t.high_half(hi, None) {
-                    if let Some(n) = t.undeclared_entry_sgpr(lo) {
+                let carried = t.heap_carry(lo, hi, heap_sgprs, res, smp);
+                if t.high_half(hi, None) || carried.is_some() {
+                    if let Some(n) = carried.or_else(|| t.undeclared_entry_sgpr(lo)) {
                         let e = heap_roles.entry(n).or_default();
                         e.0 |= res;
                         e.1 |= smp;
@@ -2712,7 +2717,7 @@ pub(crate) fn vertex_roots_match_rebased(
     let old = Tracer::new(p, absolute, HwStage::Vs, None)?;
     let new = Tracer::new(p, relative, HwStage::Vs, None)?;
     if p.inputs.iter().any(|&(reg, _)| old.param_of(reg).is_some()) {
-        let vt = infer_roots(p, relative, HwStage::Vs)?.vertex_table;
+        let vt = infer_roots(p, relative, HwStage::Vs, &[])?.vertex_table;
         if p.inputs.iter().any(|&(reg, _)| {
             old.param_of(reg) != new.param_of(reg)
                 && old.param_of(reg).is_some()
@@ -2830,6 +2835,36 @@ impl Tracer<'_> {
                 out.push(site);
             }
         }
+    }
+
+    /// The entry SGPR of `lo = s_add_u32 sN, <offset>` whose carry `hi` is ([`Self::scc_carry`]),
+    /// if `heap_sgprs` places a heap of the kind the load is used as (`res`, `smp`) in `sN` and no
+    /// root parameter holds it: the heap address a waterfall loop adds the first lane's byte
+    /// offset to (`s_add_u32 lo, heap, off` then `s_add_u32 hi, 0, src_scc`), as the title's
+    /// compute programs load per-lane descriptors (#11). Only for flag-placed SGPRs: the G-buffer
+    /// mesh programs build the same address on an SGPR that is no heap (`docs/native-host-2.md`).
+    fn heap_carry(
+        &self,
+        lo: Term,
+        hi: Term,
+        heap_sgprs: &[(u8, RootType)],
+        res: bool,
+        smp: bool,
+    ) -> Option<u8> {
+        let Term::Value(lo_v) = lo else { return None };
+        let (_, terms) = self.sop2(lo_v, &["s_add_u32"])?;
+        terms.into_iter().find_map(|x| {
+            let Term::Value(v) = x else { return None };
+            let Some(Reg::S(n)) = self.inputs[v.0 as usize] else { return None };
+            let kind = heap_sgprs.iter().find(|&&(s, _)| s == n)?.1;
+            let used_as = match (res, smp) {
+                (true, false) => RootType::ResourceHeap,
+                (false, true) => RootType::SamplerHeap,
+                _ => return None,
+            };
+            (kind == used_as && self.param_value(v).is_none() && self.scc_carry(lo, hi, v))
+                .then_some(n)
+        })
     }
 
     /// If `t` is an additive expression containing exactly one undeclared entry SGPR (`< 106`,
@@ -5104,7 +5139,7 @@ pub(crate) mod tests {
         .flat_map(|w: &u32| w.to_le_bytes())
         .collect();
         let p = crate::ir::build(&code, true, 256).unwrap();
-        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Vs).unwrap();
+        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Vs, &[]).unwrap();
         assert_eq!(inf.heaps, [(10, ResourceHeap), (11, SamplerHeap)]);
         assert_eq!(inf.vertex_table, None);
 
@@ -5114,7 +5149,7 @@ pub(crate) mod tests {
             .flat_map(|w| w.to_le_bytes())
             .collect();
         let p2 = crate::ir::build(&unknown, true, 256).unwrap();
-        let inf2 = infer_roots(&p2, &[], HwStage::Vs).unwrap();
+        let inf2 = infer_roots(&p2, &[], HwStage::Vs, &[]).unwrap();
         assert!(inf2.heaps.is_empty());
         assert_eq!(inf2.vertex_table, None);
     }

@@ -236,7 +236,7 @@ fn infer_with(
     // shortcut: SM 6.6 ResourceHeap / SamplerHeap SGPRs are inferred from 32-bit descriptor loads
     // (`hi == 0`) feeding resource/sampler instructions; upgrade when the register image or root
     // signature blob is decoded.
-    let inferred_roots = crate::resource::infer_roots(&p, &layout, stage)?;
+    let inferred_roots = crate::resource::infer_roots(&p, &layout, stage, &[])?;
     // The tracer names SGPRs; a mesh program's user data starts at s8 (`HwStage::user_sgpr`).
     let user_data_of = |sgpr: u8| sgpr.checked_sub(stage.user_sgpr(0));
     for (user_data, root) in inferred_roots.heaps {

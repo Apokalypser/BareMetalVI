@@ -1964,6 +1964,19 @@ pub(crate) fn test_compute_container(code: &[u32], records: &[[u8; 32]], user_sg
 /// [`test_compute_container`] of `threads` x 1 x 1 in a group, in 64-lane waves if `wave64`.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn test_compute_container_of(code: &[u32], records: &[[u8; 32]], user_sgprs: u32, threads: u32, wave64: bool) -> Vec<u8> {
+    test_compute_container_rooted(code, records, user_sgprs, threads, wave64, None)
+}
+
+/// [`test_compute_container_of`] with the root signature blob `root`, as the host adds it.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_compute_container_rooted(
+    code: &[u32],
+    records: &[[u8; 32]],
+    user_sgprs: u32,
+    threads: u32,
+    wave64: bool,
+    root: Option<&[u8]>,
+) -> Vec<u8> {
     let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     // Thread-group size `threads`, 1, 1; the wave size; 16 VGPRs (granules of 8, or 4 in wave64).
     let (flags, granules) = if wave64 { (0, 3) } else { (1 << 4 << 16, 1) };
@@ -1982,7 +1995,7 @@ pub(crate) fn test_compute_container_of(code: &[u32], records: &[[u8; 32]], user
         record.extend((p.len() as u64).to_le_bytes());
     }
     // SAFETY: four pairs over live vectors.
-    unsafe { compute_container(None, record.as_ptr()) }.expect("a container")
+    unsafe { compute_container(root, record.as_ptr()) }.expect("a container")
 }
 
 #[cfg(all(test, target_os = "macos"))]

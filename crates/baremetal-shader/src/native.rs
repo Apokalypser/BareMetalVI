@@ -473,10 +473,20 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 /// (high half 0) is the resource or sampler heap. Guess, as for guessed graphics programs
 /// (`emit::graphics`): the metadata declares no heap record, and the root signature blob is not
 /// decoded for it (`docs/native-host.md`, "Compute programs that index the heap themselves").
-fn infer_heaps(layout: &mut Vec<RootParam>, code: &[u8], wave64: bool, user_sgprs: u8) {
+/// `heap_sgprs`: the heaps the root signature's flags place ([`flagged_heaps`]; a compute program's
+/// user data is its SGPRs), which may also be found through a waterfall's carry.
+fn infer_heaps(
+    layout: &mut Vec<RootParam>,
+    code: &[u8],
+    wave64: bool,
+    user_sgprs: u8,
+    heap_sgprs: &[(u8, RootType)],
+) {
     let Ok(p) = crate::ir::build(code, wave64, 256) else { return };
     // A program the tracer cannot follow is refused later, with its own reason.
-    let Ok(inferred) = crate::resource::infer_roots(&p, layout, HwStage::Cs) else { return };
+    let Ok(inferred) = crate::resource::infer_roots(&p, layout, HwStage::Cs, heap_sgprs) else {
+        return;
+    };
     for (user_data, root) in inferred.heaps {
         let r = u32::from(user_data);
         let held = layout.iter().any(|q| r >= u32::from(q.user_data) && r < u32::from(q.user_data) + q.sgprs);
@@ -591,7 +601,10 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             return Err(ShaderError::FspxRoot { root: 0, what });
         }
     }
-    infer_heaps(&mut layout, code, wave64, (rsrc2 >> 1 & 0x1F) as u8);
+    let user_sgprs = (rsrc2 >> 1 & 0x1F) as u8;
+    let flags = roots.and_then(root_signature_flags).unwrap_or(0);
+    let heaps = flagged_heaps(flags, &layout, user_sgprs);
+    infer_heaps(&mut layout, code, wave64, user_sgprs, &heaps);
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -701,10 +714,10 @@ pub(crate) fn expand_constants(layout: &mut [RootParam]) {
     }
 }
 
-/// For each root parameter of a root signature blob (`RTS0`, bare or the part of a DXBC
-/// container), its `Num32BitValues` if it is root constants of 1 to 64 dwords; `None` if the
-/// blob does not read as `RTS0`.
-fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
+/// The serialized root signature of a blob (`RTS0`, bare or the part of a DXBC container), if it
+/// has a version this reader knows: 1.0 to 1.2 (1 to 3) share the header (version, parameter
+/// count and offset, static sampler count and offset, flags) and the parameter layout.
+fn rts0(blob: &[u8]) -> Option<&[u8]> {
     let rts0 = if blob.starts_with(b"DXBC") {
         crate::Container::parse(blob)
             .ok()?
@@ -713,11 +726,60 @@ fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
     } else {
         blob
     };
+    (1..=3).contains(&u32_at(rts0, 0).ok()?).then_some(rts0)
+}
+
+/// `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`: the shaders index the CBV/SRV/UAV
+/// heap themselves (SM 6.6 `ResourceDescriptorHeap`).
+pub const ROOT_RESOURCE_HEAP_INDEXED: u32 = 0x400;
+/// `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`: the same for the sampler heap
+/// (`SamplerDescriptorHeap`).
+pub const ROOT_SAMPLER_HEAP_INDEXED: u32 = 0x800;
+
+/// The `D3D12_ROOT_SIGNATURE_FLAGS` of a root signature blob (bare `RTS0` or a DXBC container):
+/// the header's sixth dword (+20), at the same place in every version [`rts0`] reads; `None` for
+/// a blob too short, not a root signature, or of another version.
+pub fn root_signature_flags(blob: &[u8]) -> Option<u32> {
+    u32_at(rts0(blob)?, 20).ok()
+}
+
+/// The user-data dwords in which a root signature with `flags` passes its descriptor heaps'
+/// 32-bit addresses, each with its heap kind: one per heap the flags let the shaders index
+/// ([`ROOT_RESOURCE_HEAP_INDEXED`], [`ROOT_SAMPLER_HEAP_INDEXED`]), as the last of the program's
+/// `user_sgprs`, the resource heap before the sampler heap. A dword a root parameter of `layout`
+/// holds is left out (the guess does not fit that program).
+///
+/// Guess: the console compiler puts them there. Observed on the 2,680 FSPX compute containers of
+/// a corpus (`docs/native-host-2.md`, "Compute programs that index the heap through a
+/// waterfall (#11)"): the flags add exactly as many user SGPRs after the parameters, and every
+/// heap inferred from its use (`hi == 0`) sits where this places it, with no counterexample.
+pub fn flagged_heaps(flags: u32, layout: &[RootParam], user_sgprs: u8) -> Vec<(u8, RootType)> {
+    let kinds: Vec<RootType> = [
+        (ROOT_RESOURCE_HEAP_INDEXED, RootType::ResourceHeap),
+        (ROOT_SAMPLER_HEAP_INDEXED, RootType::SamplerHeap),
+    ]
+    .into_iter()
+    .filter(|&(flag, _)| flags & flag != 0)
+    .map(|(_, kind)| kind)
+    .collect();
+    let Some(first) = user_sgprs.checked_sub(kinds.len() as u8) else {
+        return Vec::new();
+    };
+    let held = |d: u8| {
+        let d = u32::from(d);
+        layout
+            .iter()
+            .any(|p| d >= u32::from(p.user_data) && d < u32::from(p.user_data) + p.sgprs)
+    };
+    (first..).zip(kinds).filter(|&(d, _)| !held(d)).collect()
+}
+
+/// For each root parameter of a root signature blob (`RTS0`, bare or the part of a DXBC
+/// container), its `Num32BitValues` if it is root constants of 1 to 64 dwords; `None` if the
+/// blob does not read as `RTS0`.
+fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
+    let rts0 = rts0(blob)?;
     let word = |at: usize| u32_at(rts0, at).ok();
-    // Versions 1.0 to 1.2 lay their parameters out alike.
-    if !(1..=3).contains(&word(0)?) {
-        return None;
-    }
     // Metadata slots are bytes: later parameters are never asked for.
     let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
     (0..count)
@@ -2023,6 +2085,61 @@ pub(crate) mod tests {
             past.unwrap_err().to_string(),
             what("root constants past the user SGPRs")
         );
+    }
+
+    /// A root signature's flags are its header's sixth dword in versions 1.0 to 1.2, bare or in a
+    /// DXBC container; a blob too short for them, of another version or no root signature at
+    /// all has none (a program with such a blob: `gfx_refusal_tests::
+    /// a_compute_waterfall_over_the_heap_in_a_flag_placed_sgpr_lowers`).
+    #[test]
+    fn root_signature_flags_are_read_only_from_a_known_header() {
+        let flagged = |version: u32, flags: u32| {
+            let mut root = rts0(&[(0, 0)]);
+            root[0..4].copy_from_slice(&version.to_le_bytes());
+            root[20..24].copy_from_slice(&flags.to_le_bytes());
+            root
+        };
+        for version in 1..=3 {
+            assert_eq!(root_signature_flags(&flagged(version, 0xC00)), Some(0xC00));
+        }
+        let container = crate::dxbc::build(&[(crate::FourCC::RTS0, &flagged(2, 0x400))]);
+        assert_eq!(root_signature_flags(&container), Some(0x400));
+        for blob in [
+            flagged(0, 0x400),
+            flagged(4, 0x400),
+            flagged(2, 0x400)[..20].to_vec(),
+            Vec::new(),
+            crate::dxbc::build(&[]),
+        ] {
+            assert_eq!(root_signature_flags(&blob), None, "{blob:x?}");
+        }
+    }
+
+    /// The heaps the flags let the shaders index are the last user SGPRs, the resource heap
+    /// first; none in a dword a parameter holds, nor with fewer user SGPRs than heaps.
+    #[test]
+    fn flagged_heaps_are_the_last_user_sgprs() {
+        use RootType::{ResourceHeap, SamplerHeap};
+        let table = |user_data| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot: 0,
+        };
+        let layout = [table(4), table(5)];
+        assert_eq!(flagged_heaps(0, &layout, 7), []);
+        assert_eq!(flagged_heaps(0x400, &layout, 7), [(6, ResourceHeap)]);
+        assert_eq!(flagged_heaps(0x800, &layout, 7), [(6, SamplerHeap)]);
+        assert_eq!(flagged_heaps(0xC00, &layout, 8), [(6, ResourceHeap), (7, SamplerHeap)]);
+        // Other flags are not heaps.
+        assert_eq!(flagged_heaps(0x400 | 0x1 | 0x20, &layout, 7), [(6, ResourceHeap)]);
+        // s5 is the table's: only the sampler heap is placed.
+        assert_eq!(flagged_heaps(0xC00, &layout, 7), [(6, SamplerHeap)]);
+        assert_eq!(flagged_heaps(0x400, &layout, 6), []);
+        assert_eq!(flagged_heaps(0xC00, &[], 1), []);
+        assert_eq!(flagged_heaps(0x400, &[], 0), []);
     }
 
     #[test]
