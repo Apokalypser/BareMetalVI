@@ -3711,6 +3711,16 @@ fn gated_args(serial: u64, forget: bool) -> String {
         let w: Vec<u32> = (0..2 * words).map(|k| unsafe { (at as *const u32).add(k).read_unaligned() }).collect();
         let (ran, asked) = w.split_at(words);
         out.push_str(&format!(" | gpu read {name} {asked:?}"));
+        // `BAREMETAL_TRACE_RECT_GATE=1` (with `BAREMETAL_TRACE_GPU_FAILS=names`, #14 diagnostics):
+        // each landed rectangle-list record of a pass of four draws or fewer, asked and run.
+        static RECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if forget
+            && *RECT.get_or_init(|| std::env::var("BAREMETAL_TRACE_RECT_GATE").is_ok_and(|v| v == "1"))
+            && name.starts_with("rect")
+            && name.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n <= 4)
+        {
+            tracing::info!("rect gate: serial {serial} {name} asked {asked:?} ran {ran:?}");
+        }
         // A record past what the gate runs, which ran nothing (not one its count buffer left
         // out, or a rectangle list's, rewritten): each pipeline's first few.
         let total = |n: &[u32]| n.iter().map(|g| u64::from(*g)).fold(1u128, |a, g| a * u128::from(g));
@@ -5002,7 +5012,12 @@ impl Metal {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
-                    let name = format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" });
+                    // #14 diagnostics: a rectangle list's record names its pass size (`BAREMETAL_TRACE_RECT_GATE`).
+                    let name = if r.kind == 1 || r.kind == 3 || r.kind == 5 {
+                        format!("rect{} draw {draw} of {}", r.kind, rp.draws.len())
+                    } else {
+                        format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" })
+                    };
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
             }
