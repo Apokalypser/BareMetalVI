@@ -3404,13 +3404,15 @@ fn compute_root_constants_reach_the_user_data() {
 
 /// The title's compute programs that index the heap in a waterfall loop (`0f6e2b2e2dd4b4f8`,
 /// `15a505084f355e59`, `4125e0d430431df4`, `e51f18f6d1133a8c`; #11): a raw UAV table at user
-/// data 4, 7 user SGPRs, and a root signature flagged `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`. Each
+/// data 4, 7 user SGPRs, and a root signature of two tables (s4, s5 after the reserved s0-s3)
+/// flagged `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`. Each
 /// lane's heap byte offset is added to s6 with the high dword the carry (`s_add_u32 s19, 0,
 /// src_scc`), four dwords are loaded there and made a raw view, and the lane reads through it.
 /// s6 is the resource heap only where the flags place one there (`native::flagged_heaps`): it
 /// stays "a descriptor outside the heaps" without a root signature, with no heap flag, with only
-/// the sampler heap flagged (s6 would be that heap, but the load is a buffer's), and where the
-/// flags place the heap in another SGPR (s7, with 8 user SGPRs), and with a root signature cut
+/// the sampler heap flagged (s6 would be that heap, but the load is a buffer's), where the flags
+/// place the heap in another SGPR (s7: three tables, 8 user SGPRs), where the user SGPRs do not
+/// count the parameters and the heap (two tables, 8 user SGPRs), and with a root signature cut
 /// before its flags.
 #[test]
 fn a_compute_waterfall_over_the_heap_in_a_flag_placed_sgpr_lowers() {
@@ -3456,11 +3458,12 @@ fn a_compute_waterfall_over_the_heap_in_a_flag_placed_sgpr_lowers() {
         0xBF81_0000, // s_endpgm
     ]);
     let records = [fspx_resource(3, 3, 0, 0, 4, 0)];
-    let flagged = |flags: u32| {
-        let mut root = rts0(&[(0, 0)]);
+    let flagged_with = |tables: usize, flags: u32| {
+        let mut root = rts0(&vec![(0, 0); tables]);
         root[20..24].copy_from_slice(&flags.to_le_bytes());
         root
     };
+    let flagged = |flags: u32| flagged_with(2, flags);
     let translate = |user_sgprs: u32, root: Option<Vec<u8>>| {
         let part = fspx_with(&code, user_sgprs << 1, [32, 1, 1], true, &records, root.as_deref());
         translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &part)]), Options::default())
@@ -3473,6 +3476,7 @@ fn a_compute_waterfall_over_the_heap_in_a_flag_placed_sgpr_lowers() {
         (7, None),
         (7, Some(flagged(0))),
         (7, Some(flagged(0x800))),
+        (8, Some(flagged_with(3, 0x400))),
         (8, Some(flagged(0x400))),
         (7, Some(short)),
     ] {

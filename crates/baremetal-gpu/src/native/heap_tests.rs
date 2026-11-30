@@ -532,8 +532,10 @@ fn a_compute_waterfall_reads_each_lanes_heap_entry_through_a_flag_placed_heap_sg
     uav[4..6].copy_from_slice(&[3, 3]);
     uav[16] = 1;
     uav[20..23].copy_from_slice(&[4, 4, 0]);
-    // A version 1.1 root signature header with no parameters, flagged as indexing the heap.
-    let root: Vec<u8> = [2u32, 0, 24, 0, 24, 0x400].iter().flat_map(|w| w.to_le_bytes()).collect();
+    // A version 1.1 root signature of two tables (s4, s5), flagged as indexing the heap: 4
+    // reserved user SGPRs, 2 for the tables, 1 for the heap.
+    let root: Vec<u8> =
+        [2u32, 2, 24, 0, 48, 0x400, 0, 0, 0, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
     let c = crate::pipeline::test_compute_container_rooted(CS_HEAP_WATERFALL, &[uav], 7, 32, false, Some(&root));
     let cs = shaders::translate(&c).unwrap();
     assert!(cs.heap);
