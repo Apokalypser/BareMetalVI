@@ -534,7 +534,7 @@ impl Module {
         }
     }
 
-    /// What the instructions [`Module::write`] writes use, of what the
+    /// What the instructions [`Module::write_with_plan`] writes use, of what the
     /// shader flags declare (which must match it, or the validator refuses
     /// the module: "Flags must match usage").
     #[cfg(test)]
@@ -610,7 +610,7 @@ impl Module {
         }
     }
 
-    /// Calls of functions named `name` that [`Module::write`] writes.
+    /// Calls of functions named `name` that [`Module::write_with_plan`] writes.
     #[cfg(test)]
     pub fn written_calls(&self, name: &str) -> usize {
         let plan = self.plan();
@@ -734,7 +734,7 @@ impl Module {
         true
     }
 
-    /// Binary instructions of this type and opcode that [`Module::write`] writes.
+    /// Binary instructions of this type and opcode that [`Module::write_with_plan`] writes.
     #[cfg(test)]
     pub fn written_bin_ops(&self, ty: Ty, op: Bin) -> usize {
         let plan = self.plan();
@@ -745,7 +745,7 @@ impl Module {
             .count()
     }
 
-    /// The calls [`Module::write`] writes of functions whose name starts
+    /// The calls [`Module::write_with_plan`] writes of functions whose name starts
     /// with `prefix`, in order: the name and each argument's constant value
     /// (a float's bits, through bitcasts), if it is one.
     #[cfg(test)]
@@ -788,7 +788,7 @@ impl Module {
             .collect()
     }
 
-    /// The calls [`Module::write`] writes of functions whose name starts
+    /// The calls [`Module::write_with_plan`] writes of functions whose name starts
     /// with `prefix`, in order: the name, the block, the call's place among
     /// the instructions written, and per argument after the opcode its
     /// integer constant, if it is one, and the place of the instruction that
@@ -831,7 +831,7 @@ impl Module {
             .collect()
     }
 
-    /// The globals and functions [`Module::write`] declares, each kept
+    /// The globals and functions [`Module::write_with_plan`] declares, each kept
     /// one's new index and their number: functions declared and not called,
     /// and constant globals nothing reads, are left out (the validator
     /// refuses them).
@@ -871,7 +871,7 @@ impl Module {
         (globals, funcs)
     }
 
-    /// What [`Module::write`] writes: the instructions ([`Module::live`]),
+    /// What [`Module::write_with_plan`] writes: the instructions ([`Module::live`]),
     /// the blocks reached from the entry through terminators as
     /// [`Module::term`] gives them, in reverse postorder (every block after
     /// its forward predecessors: drivers take a branch to an earlier block
@@ -1256,7 +1256,7 @@ const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
 /// What the written instructions use of the features shader flags declare
-/// ([`Module::uses`]).
+/// ([`Module::uses_with_plan`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Uses {
     /// Handles from the resource heap.
@@ -1269,7 +1269,7 @@ pub struct Uses {
     pub int64: bool,
 }
 
-/// What [`Module::write`] writes ([`Module::plan`]).
+/// What [`Module::write_with_plan`] writes ([`Module::plan`]).
 pub(super) struct Plan {
     /// Per instruction: written.
     live: Vec<bool>,
