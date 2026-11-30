@@ -418,7 +418,7 @@ impl PresentBackend for Metal {
                 .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
                 .collect::<Result<Vec<_>, _>>()?;
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
-            let e = Encoding(
+            let e = Encoding::new(
                 cb.renderCommandEncoderWithDescriptor(&pass)
                     .ok_or("no render encoder")?,
             );
@@ -573,7 +573,8 @@ mod tests {
                  fragment float4 present_fragment(In in [[stage_in]]",
             )
             .replace("source.sample(s, in.uv);", "source.sample(s, in.uv) + in.missing;");
-        assert_ne!(broken, SHADER);
+        assert!(broken.contains("fragment float4 present_fragment(In in [[stage_in]]"));
+        assert!(broken.contains("source.sample(s, in.uv) + in.missing;"));
         let library = std::mem::replace(
             &mut surface.library,
             metal
@@ -584,7 +585,8 @@ mod tests {
         // Before the fix the process aborted here, as the present's autorelease pool drained:
         // "Command encoder released without endEncoding".
         let err = metal.present(&queue, &surface, &[&source]).unwrap_err();
-        assert_ne!(err, "timed out waiting for a drawable");
+        // Metal's link error names the input the vertex function never writes.
+        assert!(err.contains("user(missing)"), "{err}");
         assert_eq!(surface.frames(), 0);
         // The failure left the queue and the surface usable: the next present shows a frame.
         surface.library = library;

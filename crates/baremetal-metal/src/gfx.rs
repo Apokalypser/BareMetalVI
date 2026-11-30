@@ -2972,10 +2972,16 @@ impl Drop for SubmitPool {
 /// command buffer's next encoder, or when [`SubmitPool`] drains. A panic while an encoder was open
 /// unwound to that abort, and the panic's own message was lost (#373); a present whose pipeline
 /// failed returned to it (#477). With the guard, an early return or a panic ends the encoder on
-/// the way out.
-pub(crate) struct Encoding<E: Message + MTLCommandEncoder>(pub(crate) Retained<E>);
+/// the way out. End one with [`Encoding::end`], never `endEncoding()` through `Deref`: `drop` would
+/// end it a second time.
+pub(crate) struct Encoding<E: Message + MTLCommandEncoder>(Retained<E>);
 
 impl<E: Message + MTLCommandEncoder> Encoding<E> {
+    /// Guards a newly made encoder.
+    pub(crate) fn new(e: Retained<E>) -> Self {
+        Self(e)
+    }
+
     /// Ends the encoder (in `drop`), before the command buffer's next encoder is made.
     pub(crate) fn end(self) {}
 }
