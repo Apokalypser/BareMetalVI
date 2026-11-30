@@ -36,8 +36,9 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          # The parent commit too, so a pull request's new files can be listed.
-          fetch-depth: 2
+          # All history: the policy reads the commit messages of the pull request's
+          # branch, and the rustfmt step lists the files it adds.
+          fetch-depth: 0
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy

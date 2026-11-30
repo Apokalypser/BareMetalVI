@@ -47,11 +47,38 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
    type, be under 512 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
-   with a reason in `xtask/src/policy.rs`.
+   with a reason in `xtask/src/policy.rs`. It also fails on a banned term
+   (below).
 3. At runtime, everything that writes derived data calls
    `baremetal_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
+
+## Banned terms
+
+The repository never names the title it runs, nor its executable, its
+publisher, its characters or its places: say "the title", "the player
+character", "the city". `cargo xtask policy` looks for these names in every
+file's text and name, and in the commit messages of the branch (the commits
+after its merge base with the pull request's base branch in CI, or with the
+nearest `dev` locally). A pre-commit hook checks the staged files only.
+
+The words of a term are found through case changes, punctuation,
+underscores, hyphens, and a line break with a comment prefix between them,
+and inside a longer name. The list in `xtask/src/terms.rs` holds only salted
+hashes, and a hit prints the file, the line and the first digits of the
+term's hash, never the term. To see which term it is, hash your guess.
+
+To add a term, print its entry and paste it into `BANNED`:
+
+```sh
+cargo xtask policy --hash-term "<term>"
+```
+
+Run it on your own machine and keep the term out of commit messages, pull
+requests and issues. A term needs 4 to 24 letters and digits; pick one that
+ordinary English and code do not contain, and check that
+`cargo xtask policy` still passes on `dev`.
 
 ## If something slips through
 

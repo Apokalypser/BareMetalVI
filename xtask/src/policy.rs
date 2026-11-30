@@ -10,6 +10,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::terms;
+
 const MAX_FILE_SIZE: usize = 512 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
@@ -84,10 +86,14 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
 pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
-    for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
-            continue;
+    let mut scanner = terms::Scanner::new(terms::BANNED);
+    let mut banned = |what: &str, text: &str, violations: &mut Vec<String>| {
+        for (line, hash) in scanner.scan(text) {
+            violations.push(format!("{what}:{line}: banned term (hash {hash})"));
         }
+    };
+    for path in &files {
+        banned(&format!("{path} (file name)"), path, &mut violations);
         let content = if staged {
             let out = Command::new("git")
                 .args(["show", &format!(":{path}")])
@@ -103,12 +109,35 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
                 Err(_) => continue,
             }
         };
+        // Binary files (the exceptions' fixtures) hold no text to read.
+        if !content.contains(&0) {
+            banned(path, &String::from_utf8_lossy(&content), &mut violations);
+        }
+        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
+            continue;
+        }
         for problem in check(path, &content) {
             violations.push(format!("{path}: {problem}"));
         }
     }
+    // The commit messages of this branch. The message being written is not
+    // known yet in a pre-commit hook.
+    let mut commits = 0;
+    if !staged {
+        for (commit, message) in branch_commits(root) {
+            commits += 1;
+            banned(
+                &format!("commit {commit} message"),
+                &message,
+                &mut violations,
+            );
+        }
+    }
     if violations.is_empty() {
-        println!("asset policy: {} files ok", files.len());
+        println!(
+            "asset policy: {} files and {commits} commit messages ok",
+            files.len()
+        );
         return Ok(());
     }
     for v in &violations {
@@ -119,6 +148,57 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
          see docs/asset-policy.md",
         violations.len()
     )
+}
+
+/// (short hash, message) of each commit in `<base>..HEAD`. The base is where
+/// HEAD left the pull request's base branch (`GITHUB_BASE_REF` in CI), or
+/// else the nearest `dev` among the local and remote branches. Empty when no
+/// base can be found, as in a shallow clone or outside git.
+fn branch_commits(root: &Path) -> Vec<(String, String)> {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let bases: Vec<String> = match std::env::var("GITHUB_BASE_REF") {
+        Ok(base) if !base.is_empty() => vec![format!("refs/remotes/origin/{base}")],
+        _ => git(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/dev",
+            "refs/remotes/*/dev",
+        ])
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect(),
+    };
+    // The merge base with the fewest commits after it: a stale `dev` or an
+    // old fork's would sweep in commits that are not this branch's.
+    let Some(base) = bases
+        .iter()
+        .filter_map(|b| git(&["merge-base", "HEAD", b]))
+        .map(|b| b.trim().to_owned())
+        .min_by_key(|b| {
+            git(&["rev-list", "--count", &format!("{b}..HEAD")])
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .unwrap_or(u32::MAX)
+        })
+    else {
+        println!("asset policy: no base branch found, commit messages not checked");
+        return Vec::new();
+    };
+    git(&["log", "-z", "--format=%h%x01%B", &format!("{base}..HEAD")])
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|c| c.split_once('\x01'))
+        .map(|(h, m)| (h.trim().to_owned(), m.to_owned()))
+        .collect()
 }
 
 fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
