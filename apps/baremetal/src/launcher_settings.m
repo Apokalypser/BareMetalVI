@@ -128,20 +128,57 @@ static NSTextField *detailLabel(NSString *text) {
     return label;
 }
 
-static NSView *settingsSection(NSArray<NSView *> *rows) {
-    NSView *view = [NSView new];
+static NSTextField *sectionTitle(NSString *text) {
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    return label;
+}
+
+static NSStackView *verticalStack(NSArray<NSView *> *rows, CGFloat spacing) {
     NSStackView *stack = [NSStackView stackViewWithViews:rows];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 12;
+    stack.spacing = spacing;
+    return stack;
+}
+
+static NSView *settingsSection(NSArray<NSView *> *rows, NSView *footer) {
+    NSView *view = [NSView new];
+    NSBox *group = [NSBox new];
+    group.boxType = NSBoxCustom;
+    group.titlePosition = NSNoTitle;
+    group.borderWidth = 1;
+    group.borderColor = NSColor.separatorColor;
+    group.fillColor = NSColor.controlBackgroundColor;
+    group.cornerRadius = 12;
+    group.contentViewMargins = NSZeroSize;
+    group.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:group];
+
+    NSStackView *stack = verticalStack(rows, 12);
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [view addSubview:stack];
+    NSView *content = group.contentView;
+    [content addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:view.topAnchor constant:24],
-        [stack.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:24],
-        [stack.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-24],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-24],
+        [group.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
+        [group.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:24],
+        [group.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-24],
+        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16],
     ]];
+    if (footer) {
+        footer.translatesAutoresizingMaskIntoConstraints = NO;
+        [view addSubview:footer];
+        [NSLayoutConstraint activateConstraints:@[
+            [footer.topAnchor constraintEqualToAnchor:group.bottomAnchor constant:14],
+            [footer.trailingAnchor constraintEqualToAnchor:group.trailingAnchor],
+            [footer.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-16],
+        ]];
+    } else {
+        [group.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-16].active = YES;
+    }
     return view;
 }
 
@@ -243,43 +280,61 @@ static void openProjectPage(NSString *path) {
     [self.preview setAccessibilityLabel:@"App icon preview"];
     [self.preview.widthAnchor constraintEqualToConstant:72].active = YES;
     [self.preview.heightAnchor constraintEqualToConstant:72].active = YES;
-    self.iconStatus = [NSTextField labelWithString:@""];
-    NSButton *choose = [NSButton buttonWithTitle:@"Import PNG or ICNS…" target:self
+    self.iconStatus = sectionTitle(@"");
+    NSButton *choose = [NSButton buttonWithTitle:@"Import Icon…" target:self
                                           action:@selector(chooseIcon:)];
     self.restoreButton = [NSButton buttonWithTitle:@"Restore Default" target:self
                                            action:@selector(restoreIcon:)];
     NSStackView *actions = [NSStackView stackViewWithViews:@[choose, self.restoreButton]];
     actions.spacing = 8;
-    NSStackView *iconDetails = [NSStackView stackViewWithViews:@[self.iconStatus, actions]];
-    iconDetails.orientation = NSUserInterfaceLayoutOrientationVertical;
-    iconDetails.alignment = NSLayoutAttributeLeading;
-    iconDetails.spacing = 6;
+    NSStackView *iconDetails = verticalStack(@[
+        self.iconStatus,
+        detailLabel(@"Choose a PNG or ICNS image for the Dock and Finder."),
+        actions,
+    ], 8);
     NSStackView *iconRow = [NSStackView stackViewWithViews:@[self.preview, iconDetails]];
-    iconRow.spacing = 14;
+    iconRow.alignment = NSLayoutAttributeCenterY;
+    iconRow.spacing = 16;
 
     self.applyButton = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applySettings:)];
     self.applyButton.keyEquivalent = @"\r";
     self.applyButton.enabled = NO;
     [self displayIcon:[[NSImage alloc] initWithContentsOfFile:self.savedIcon]];
     self.restoreButton.enabled = [[NSFileManager defaultManager] fileExistsAtPath:self.savedIcon];
-    return settingsSection(@[iconRow, detailLabel(@"Applies to the Dock and Finder."), self.applyButton]);
+    return settingsSection(@[iconRow], self.applyButton);
 }
 
 - (NSView *)hudSettings {
     // Keep the HUD controls in this section so they can share the same window.
+    NSTextField *flag = [NSTextField labelWithString:@"BAREMETAL_STATS_HUD=1"];
+    flag.selectable = YES;
+    flag.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightMedium];
     return settingsSection(@[
-        [NSTextField labelWithString:@"Performance overlay"],
-        detailLabel(@"Shows FPS, CPU usage and memory while the game is running."),
-        detailLabel(@"To enable it for a launch, set BAREMETAL_STATS_HUD=1."),
-    ]);
+        verticalStack(@[
+            sectionTitle(@"Performance Overlay"),
+            detailLabel(@"See frame rate, CPU usage, and memory while playing."),
+        ], 5),
+        verticalStack(@[detailLabel(@"Enable for a launch"), flag], 5),
+    ], nil);
+}
+
+- (NSString *)displayedVersion {
+    return self.version.length ? self.version : @"Host not built";
+}
+
+- (NSString *)displayedRevision {
+    return self.revision.length ? self.revision : @"Unavailable";
+}
+
+- (NSString *)systemVersion {
+    NSOperatingSystemVersion system = NSProcessInfo.processInfo.operatingSystemVersion;
+    return [NSString stringWithFormat:@"%ld.%ld.%ld", system.majorVersion,
+            system.minorVersion, system.patchVersion];
 }
 
 - (NSString *)versionInfo {
-    NSOperatingSystemVersion system = NSProcessInfo.processInfo.operatingSystemVersion;
-    return [NSString stringWithFormat:@"BareMetalVI %@\n%@: %@\nmacOS %ld.%ld.%ld",
-            self.version.length ? self.version : @"(host not built)", self.revisionLabel,
-            self.revision.length ? self.revision : @"Unavailable",
-            system.majorVersion, system.minorVersion, system.patchVersion];
+    return [NSString stringWithFormat:@"BareMetalVI %@\n%@: %@\nmacOS %@",
+            self.displayedVersion, self.revisionLabel, self.displayedRevision, self.systemVersion];
 }
 
 - (void)copyVersionInfo:(id)sender {
@@ -290,11 +345,20 @@ static void openProjectPage(NSString *path) {
 }
 
 - (NSView *)versionSettings {
-    NSTextField *version = [NSTextField wrappingLabelWithString:self.versionInfo];
-    version.selectable = YES;
+    NSTextField *revision = [NSTextField labelWithString:self.displayedRevision];
+    revision.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
+    revision.selectable = YES;
+    NSGridView *details = [NSGridView gridViewWithViews:@[
+        @[detailLabel(@"App version"), [NSTextField labelWithString:self.displayedVersion]],
+        @[detailLabel(self.revisionLabel), revision],
+        @[detailLabel(@"macOS"), [NSTextField labelWithString:self.systemVersion]],
+    ]];
+    details.xPlacement = NSGridCellPlacementLeading;
+    details.columnSpacing = 30;
+    details.rowSpacing = 10;
     NSButton *copy = [NSButton buttonWithTitle:@"Copy Version Info" target:self
                                         action:@selector(copyVersionInfo:)];
-    return settingsSection(@[version, copy]);
+    return settingsSection(@[sectionTitle(@"BareMetalVI"), details], copy);
 }
 
 - (void)openContributors:(id)sender {
@@ -315,11 +379,15 @@ static void openProjectPage(NSString *path) {
     NSStackView *links = [NSStackView stackViewWithViews:@[contributors, license]];
     links.spacing = 8;
     return settingsSection(@[
-        [NSTextField labelWithString:@"BareMetalVI"],
-        detailLabel(@"Developed by Lakshan Sivakumar and the BareMetalVI contributors."),
-        detailLabel(@"Based on VIctory by Marvisak and contributors, and VIctory for macOS by Pragyaan Gaur and contributors."),
-        links,
-    ]);
+        verticalStack(@[
+            sectionTitle(@"BareMetalVI"),
+            detailLabel(@"Lakshan Sivakumar and the BareMetalVI contributors"),
+        ], 5),
+        verticalStack(@[
+            detailLabel(@"Based on VIctory and VIctory for macOS"),
+            [NSTextField labelWithString:@"Marvisak, Pragyaan Gaur, and contributors"],
+        ], 5),
+    ], links);
 }
 
 - (void)showSettings:(id)sender {
@@ -346,7 +414,7 @@ static void openProjectPage(NSString *path) {
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.window.delegate = self;
-    [self.window setContentSize:NSMakeSize(510, 214)];
+    [self.window setContentSize:NSMakeSize(540, 222)];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
 }
