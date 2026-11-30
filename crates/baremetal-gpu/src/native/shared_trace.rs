@@ -380,6 +380,7 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
         }
     }
     note_writes("draw", prog, root, &bufs);
+    note_entries(t, &format!("draw:{prog}"), root, &limits, None);
     let read = |addr: u64, len: u64| -> Option<Vec<u8>> {
         let at = t.host.resolve(addr, len).ok()?.1;
         let mut b = vec![0u8; len as usize];
@@ -477,7 +478,7 @@ pub(super) fn note_dropped(t: &MetalTitle, l: &MetalList, why: &str) {
 
 /// A compute dispatch being recorded (`entries`: its program's table entries per slot): its
 /// unordered-access buffers if it is a named writer.
-pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8, usize)]>) {
+pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8, usize)]>, how: &str) {
     let Some(c) = config() else { return };
     if !COLLECTING.load(Ordering::Relaxed) {
         return;
@@ -486,6 +487,8 @@ pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8
     {
         let prog = hashes.first().map_or("?", |h| short(h));
         frame_prog(prog);
+        let named = c.writers.iter().any(|w| w.starts_with(prog) || prog.starts_with(w.as_str()));
+        note_entries(t, &format!("cs:{prog}"), l.list.compute_args(), entries.unwrap_or_default(), named.then_some(how));
         let bufs = t.host.table_buffers(l.list.compute_args(), entries.unwrap_or_default());
         if note_writes("cs", prog, l.list.compute_args(), &bufs) {
             note_slots(prog, &bufs);
@@ -502,6 +505,78 @@ pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8
             note("cw", label, prog, addr, len);
         }
     }
+}
+
+/// `SHAREDDISP` / `SHAREDREUSE` (#14): the last user of each descriptor heap entry a traced
+/// dispatch or G-buffer draw named, by the entry's address: who, its 12-byte record then, frame.
+static ENTRY_USERS: Mutex<Option<HashMap<u64, (String, [u8; 12], u64)>>> = Mutex::new(None);
+
+/// The table entries `root` names (`limits` as [`super::host::NativeHost::table_buffers`] takes
+/// them) by heap entry address: logged per dispatch as `SHAREDDISP` when `how` is given (a named
+/// writer: grid, root slots, each entry's record and range, `HIT` where it covers a `1.4` range,
+/// and dwords 0x78..0xb0 of each `.0` entry), and `SHAREDREUSE` when an entry holds another record
+/// than its last user saw at most 3 frames before (the GPU heap entry is one for all work in
+/// flight: a later write shows to work recorded before it that has not run yet).
+fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], limits: &[(u8, usize)], how: Option<&str>) {
+    use super::list::Root;
+    let frame = crate::frame::current();
+    let step = u64::from(crate::descriptor::increment(0).unwrap_or(32));
+    let bufs = t.host.table_buffers(root, limits);
+    let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut users = ENTRY_USERS.lock().unwrap_or_else(|e| e.into_inner());
+    let users = users.get_or_insert_default();
+    let (mut slots, mut list) = (Vec::new(), Vec::new());
+    static REUSES: AtomicU64 = AtomicU64::new(0);
+    for (slot, r) in root.iter().enumerate() {
+        match r {
+            Some(Root::Constants(c)) => slots.push(format!("{slot}=C[{}]", c.iter().map(|v| format!("{v:x}")).collect::<Vec<_>>().join(" "))),
+            Some(Root::View(a)) => slots.push(format!("{slot}=V{a:#x}")),
+            Some(Root::Table(h, at)) => {
+                slots.push(format!("{slot}=T{:#x}+{at}", h.start));
+                let n = limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 });
+                for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
+                    let ea = h.start + (*at as u64 + k) * step;
+                    let mut rec = [0u8; 12];
+                    if !super::safe_read(ea as *const u8, &mut rec) {
+                        continue;
+                    }
+                    let label = format!("{slot}.{k}");
+                    let b = bufs.iter().find(|b| b.0 == label);
+                    let me = format!("{who}:{label}:{}", b.map_or("-".to_string(), |b| format!("{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3)));
+                    if let Some((prev, prec, pf)) = users.get(&ea)
+                        && *prec != rec
+                        && frame.saturating_sub(*pf) <= 3
+                        && (how.is_some() || [prev.as_str(), me.as_str()].iter().any(|u| u.starts_with("draw:") && u.contains(":1.4:")))
+                        && REUSES.fetch_add(1, Ordering::Relaxed) < 20_000
+                    {
+                        eprintln!("SHAREDREUSE frame={frame} entry={ea:#x} now={me} rec={} before={prev} rec={} frame={pf}", hex(&rec), hex(prec));
+                    }
+                    users.insert(ea, (me, rec, frame));
+                    if how.is_some() {
+                        let hit = b.and_then(|b| statics.iter().find(|&&(a, l)| b.2 < a + l && b.2 + b.3 > a)).map_or(String::new(), |(a, l)| format!(":HIT{a:#x}+{l}"));
+                        let mut cb = String::new();
+                        if let Some(b) = b.filter(|b| k == 0 && !b.1 && b.3 >= 0xb0)
+                            && let Ok((_, p)) = t.host.resolve(b.2, 0xb0)
+                        {
+                            let mut w = [0u8; 0x38];
+                            if super::safe_read(unsafe { p.add(0x78) }, &mut w) {
+                                cb = format!(":cb78[{}]", w.chunks(4).map(|c| format!("{:x}", u32::from_le_bytes(c.try_into().unwrap()))).collect::<Vec<_>>().join(" "));
+                            }
+                        }
+                        list.push(format!("{label}@{ea:#x}:rec={}:{}{hit}{cb}", hex(&rec), b.map_or("-".to_string(), |b| format!("{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3))));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if let Some(how) = how {
+        eprintln!("SHAREDDISP frame={frame} prog={who} how={how} root={} entries={}", slots.join(","), list.join(","));
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// What a range holds: a hash of all its bytes, and of its dwords the non-zero share, the

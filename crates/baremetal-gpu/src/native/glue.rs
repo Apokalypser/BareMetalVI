@@ -3568,7 +3568,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
-                super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
+                super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), &how);
                 if flow_capturing() {
                     trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
@@ -4767,7 +4767,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
                 }
-                super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
+                super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), &how);
                 if flow_capturing() {
                     trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &how, None);
                 }
@@ -5378,7 +5378,7 @@ pub(crate) fn execute_indirect(
                         if pass_on() {
                             pass_note(t, l, "indirect dispatch", "ran", true, max);
                         }
-                        super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()));
+                        super::shared_trace::note_dispatch(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "indirect");
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
                         super::rec_trace::note(t, l, &stage_hashes(l.pipeline), records, count, "ran");
                         l.list.set_compute_pipeline(&pso);
