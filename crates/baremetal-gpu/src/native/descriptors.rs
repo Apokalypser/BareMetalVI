@@ -382,11 +382,50 @@ pub(super) fn min_lod(d: &[u32; 10], first: u32) -> f32 {
 /// A shader-resource view's `Shader4ComponentMapping` (description word 2) as the components
 /// red, green, blue and alpha read ([`ViewDesc::swizzle`]): three bits each, then the bit D3D12
 /// sets on every valid mapping. A word without that bit (a zeroed record) reads as the identity.
-pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
-    if mapping & 1 << 12 == 0 {
+/// `identity` ([`view_swizzle`]): give every view the identity instead.
+pub(super) fn swizzle(mapping: u32, identity: bool) -> [u8; 4] {
+    if identity || mapping & 1 << 12 == 0 {
         return ViewDesc::IDENTITY;
     }
     std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
+}
+
+/// The host swizzle of a shader view of description `d` (format, dimension, mapping, ...).
+/// `BAREMETAL_VIEW_SWIZZLE=log` logs each mapping other than the default with the view's DXGI
+/// format and dimension, at counts 1, 10, 100 and so on (of decodes, not of views);
+/// `BAREMETAL_VIEW_SWIZZLE=identity` logs them too, and makes every view read its components
+/// unchanged, to test whether a mapping is applied twice (#176).
+fn view_swizzle(d: &[u32; 10]) -> [u8; 4] {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("BAREMETAL_VIEW_SWIZZLE").as_deref() {
+        Ok("identity") => Some(true),
+        Ok("log") => Some(false),
+        _ => None,
+    });
+    let Some(identity) = mode else { return swizzle(d[2], false) };
+    if d[2] & 1 << 12 != 0 && d[2] != 0x1688 {
+        static SEEN: std::sync::Mutex<Vec<([u32; 3], u64)>> = std::sync::Mutex::new(Vec::new());
+        let key = [d[2], d[0], d[1]];
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = match seen.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                seen.push((key, 1));
+                1
+            }
+        };
+        let mut m = n;
+        while m >= 10 && m.is_multiple_of(10) {
+            m /= 10;
+        }
+        if m == 1 {
+            tracing::info!(mapping = format_args!("{:#x}", d[2]), dxgi = d[0], dim = d[1], count = n, identity, "a shader view with a component mapping");
+        }
+    }
+    swizzle(d[2], identity)
 }
 
 /// The view-stride table's dword `HEAP_VIEWS + i` for `view` at index `i`: a texture shader
@@ -474,7 +513,7 @@ fn texture_view(
         slices,
         format,
         min_lod: if unordered { 0.0 } else { min_lod(d, mips.0) },
-        swizzle: if unordered { ViewDesc::IDENTITY } else { swizzle(d[2]) },
+        swizzle: if unordered { ViewDesc::IDENTITY } else { view_swizzle(d) },
     })
 }
 
@@ -559,7 +598,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             format: (d[0] != 0).then(|| format(d[0])).flatten(),
             // The whole texture is bound: its mips are the resource's.
             min_lod: if matches!(view, View::Shader(..)) { min_lod(d, 0) } else { 0.0 },
-            swizzle: if matches!(view, View::Shader(..)) { swizzle(d[2]) } else { ViewDesc::IDENTITY },
+            swizzle: if matches!(view, View::Shader(..)) { view_swizzle(d) } else { ViewDesc::IDENTITY },
         }),
         View::ConsoleSampler(w) => Some(sampler(&crate::sampler::console_fields(w))),
         View::Sampler(w) => Some(sampler(&crate::sampler::d3d12_fields(w))),
@@ -894,6 +933,8 @@ mod tests {
                 };
                 assert_eq!(swizzle, want, "{mapping:#x}");
             }
+            // `BAREMETAL_VIEW_SWIZZLE=identity`: every mapping reads as the identity.
+            assert_eq!(super::swizzle(mapping, true), ViewDesc::IDENTITY, "{mapping:#x}");
         }
     }
 
