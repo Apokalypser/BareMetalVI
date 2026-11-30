@@ -362,6 +362,9 @@ struct File {
 
 impl File {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        // A diagnostic write watch (`BAREMETAL_TRACE_ASSET_ZEROING_SITES`) must not make the
+        // read fail (a read-only page is `EFAULT` to a system call, not a fault).
+        baremetal_platform::watch::host_will_write(buf.as_ptr() as usize, buf.len());
         #[cfg(target_os = "macos")]
         if let Some(cache) = &self.cache {
             return cache.read_at(&self.file, buf, offset);

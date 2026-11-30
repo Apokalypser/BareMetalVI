@@ -304,6 +304,29 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
     unsafe { set(at, page, READ_WRITE) }
 }
 
+/// The host is about to write `[at, at + len)` with a system call (a file read): a watched page
+/// there would make the call fail (`EFAULT`) instead of faulting, so those pages are opened first
+/// (until the next [`watch`]). Not a signal handler call.
+pub fn host_will_write(at: usize, len: usize) {
+    let page = PAGE.load(Ordering::Relaxed);
+    if page == 0 || len == 0 || !active() {
+        return;
+    }
+    let (mut a, mut b) = ([(0, 0); RANGES], [(0, 0); RANGES]);
+    let (na, nb) = read_both(&TABLES, &CURRENT, &mut a, &mut b);
+    let end = at.saturating_add(len);
+    for &(s, e) in a[..na].iter().chain(&b[..nb]) {
+        let (from, to) = (s.max(at), e.min(end));
+        if from >= to {
+            continue;
+        }
+        let first = from & !(page - 1);
+        let last = to.saturating_add(page - 1) & !(page - 1);
+        // SAFETY: pages of a watched range, which the watch made read-only; only reopened.
+        unsafe { set(first, last - first, READ_WRITE) };
+    }
+}
+
 /// Watches `ranges` (each `[start, end)`, read-write memory of the caller's) until the next call:
 /// publishes them, then makes their pages read-only. Pages no range covers any more are made
 /// writable again; an empty list ends the watch.

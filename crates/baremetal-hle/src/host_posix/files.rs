@@ -371,6 +371,8 @@ pub extern "system" fn ReadFile(
         // SAFETY: the title's buffer of `len` bytes.
         unsafe { std::slice::from_raw_parts_mut(buffer, len as usize) }
     };
+    // A diagnostic write watch (`BAREMETAL_TRACE_ASSET_ZEROING_SITES`) must not make the read fail.
+    baremetal_platform::watch::host_will_write(out.as_ptr() as usize, out.len());
     let position = IoPosition::new(&f, overlapped);
     let at = position.offset();
     let mut done = 0;
