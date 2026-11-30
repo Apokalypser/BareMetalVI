@@ -1368,7 +1368,24 @@ fn changed(before: &[u8], after: &[u8]) -> String {
             i += 1;
         }
     }
-    format!("changed={diff:#x} first={first:x?} last={last:x?} zeroed={zeroed:?}")
+    // Runs of 384 to 416 zero bytes between non-zero bytes in what was written (#14: geometry whose
+    // first 400 bytes read zero): offsets, at most 4.
+    let mut z400 = Vec::new();
+    let mut i = 0;
+    while i < after.len() && z400.len() < 4 {
+        if after[i] == 0 {
+            let start = i;
+            while i < after.len() && after[i] == 0 {
+                i += 1;
+            }
+            if (0x180..=0x1a0).contains(&(i - start)) && start > 0 && i < after.len() {
+                z400.push(format!("{start:#x}+{:#x}", i - start));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    format!("changed={diff:#x} first={first:x?} last={last:x?} zeroed={zeroed:?} z400={z400:?}")
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
