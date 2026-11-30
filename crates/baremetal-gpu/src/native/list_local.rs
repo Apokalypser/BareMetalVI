@@ -900,6 +900,9 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -949,6 +952,9 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -1089,6 +1095,9 @@ enum FastGraphics {
 }
 
 fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics {
+    if super::ambient::needs_lock(l.pipeline) {
+        return FastGraphics::Miss;
+    }
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
         return FastGraphics::Dropped;
@@ -1314,6 +1323,9 @@ pub(super) fn try_indirect_dispatch(
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if super::ambient::needs_lock(l.pipeline) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
         }
@@ -1534,6 +1546,13 @@ mod tests {
         glue::install_test_render_pipeline(gfx_key, gfx_pso);
 
         (pso_key, gfx_key)
+    }
+
+    #[test]
+    fn ambient_light_keeps_recording_off_the_title_lock() {
+        assert!(super::super::ambient::on(), "ambient light is on by default");
+        assert!(glue::fast_recording_allowed(), "draws and dispatches still record list-locally");
+        assert!(!super::super::ambient::needs_lock(0), "no pipeline, no ambient pass");
     }
 
     #[test]

@@ -165,6 +165,8 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    AMBIENT_LIST_LOCAL: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 records draws and dispatches of passes without an ambient role list-locally while ambient light is on, not under the title lock";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,

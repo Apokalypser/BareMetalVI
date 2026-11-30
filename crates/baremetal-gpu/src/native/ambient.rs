@@ -290,6 +290,23 @@ pub(crate) fn on() -> bool {
     settings().is_some()
 }
 
+/// `BAREMETAL_AMBIENT_LIST_LOCAL=1`: with ambient light on, draws and dispatches still record
+/// list-locally; only those of a pipeline with an ambient role take the title lock (#23).
+pub(super) fn list_local() -> bool {
+    // Tests record list-locally, ambient on (its default) or not.
+    if cfg!(test) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_AMBIENT_LIST_LOCAL").as_deref() == Ok("1"))
+}
+
+/// Whether a draw or dispatch of `pipeline` must be recorded under the title lock, where
+/// [`after`] appends its ambient pass. Pipelines without a role never get one.
+pub(super) fn needs_lock(pipeline: usize) -> bool {
+    on() && crate::pipeline::ambient_role(pipeline as crate::object::This).is_some()
+}
+
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
     settings()?.role(stage, bytes, hash)
 }
