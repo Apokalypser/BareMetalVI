@@ -619,7 +619,8 @@ pub mod arm64 {
         if !baremetal_rt::is_loaded() {
             return;
         }
-        // SAFETY: the first word is a pointer-sized table pointer.
+        // SAFETY: the first word is a pointer-sized table pointer, which the object's own code also
+        // reads atomically (`baremetal_gpu::object::Object`'s is an `AtomicPtr`).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {

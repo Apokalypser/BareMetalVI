@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -41,21 +41,30 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    /// The first slot of its method table. Atomic: the bridge swaps it in place for a copy the
+    /// title can call ([`Bridge::expose`], through a cast of this word) while other threads read it.
+    functions: AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
 }
-// SAFETY: the table is static and immutable; the count is atomic.
-unsafe impl Sync for Object {}
+
+// The title reads the table pointer as an object's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Object, functions) == 0);
+const _: () = assert!(size_of::<Object>() == 16);
 
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.f.as_ptr(),
+            functions: AtomicPtr::new(table.f.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
+    }
+
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub(crate) fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
     }
 }
 
@@ -178,7 +187,7 @@ fn expose(object: This) {
     // SAFETY: `object` is one of ours; its first word points at the slots of a `Table` unless it
     // was bridged already.
     unsafe {
-        let functions = (*object).functions;
+        let functions = (*object).functions();
         if (bridge.is_bridged)(functions) {
             return;
         }
@@ -503,7 +512,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions().add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }
@@ -522,8 +531,41 @@ mod tests {
         unsafe {
             assert_eq!(table_header(SMALL.f.as_ptr()), (7, "small"));
             assert_eq!(table_header(LARGE.f.as_ptr()), (160, "large"));
-            assert_eq!(table_header((*crate::device::device()).functions), (160, "device"));
+            assert_eq!(
+                table_header((*crate::device::device()).functions()),
+                (160, "device")
+            );
         }
+    }
+
+    /// The bridge swaps an object's table in place, on whichever thread first hands it out, by
+    /// storing through its first word cast to an `AtomicPtr` (`expose_object`). The object's
+    /// own reads of the word are atomic too, so a thread reading it sees the new table.
+    #[test]
+    fn a_table_the_bridge_stores_in_the_first_word_is_seen_by_other_threads() {
+        static OURS: Table<7> = Table::new("ours", [std::ptr::null(); 7]);
+        static BRIDGED: Table<9> = Table::new("bridged", [std::ptr::null(); 9]);
+        static OBJECT: Object = Object::new(&OURS);
+        // SAFETY: the slots of a `Table`.
+        assert_eq!(unsafe { table_header(OBJECT.functions()) }, (7, "ours"));
+        let bridge = std::thread::spawn(|| {
+            let this: This = &OBJECT;
+            // SAFETY: as `expose_object` does: the first word is the table pointer.
+            let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
+            assert_eq!(word.load(Ordering::Acquire).cast_const(), OURS.f.as_ptr());
+            word.store(BRIDGED.f.as_ptr().cast_mut(), Ordering::Release);
+        });
+        let start = std::time::Instant::now();
+        while OBJECT.functions() == OURS.f.as_ptr() {
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "the bridged table is never seen"
+            );
+            std::hint::spin_loop();
+        }
+        bridge.join().unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { table_header(OBJECT.functions()) }, (9, "bridged"));
     }
 
     const TAG: Iid = [1; 16];
