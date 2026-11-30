@@ -52,6 +52,7 @@ pub struct Metal {
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
+    pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -75,12 +76,9 @@ pub struct Metal {
     /// fill's pointer (`ComputeBackend::note_fill`), and the fills encoded since the last commit.
     pub(crate) fill_notes: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     pub(crate) cb_fills: std::cell::RefCell<Vec<String>>,
-    /// What heaps let go, kept until the command buffers made before have finished, with the
-    /// work mark then (`gfx.rs`, `Metal::keep_until_done`).
-    #[allow(clippy::type_complexity)]
-    pub(crate) kept_until_done: std::cell::RefCell<
-        std::collections::VecDeque<(u64, Vec<crate::gfx::Res>, Vec<crate::gfx::TextureObject>)>,
-    >,
+    /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
+    /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
+    pub(crate) kept_until_done: crate::gfx::KeptQueue,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -549,6 +547,7 @@ impl Metal {
                 .unwrap_or(PASSES_PER_BUFFER),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
+            ambient: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
