@@ -152,7 +152,7 @@ static NSTextField *detailLabel(NSString *text) {
 
 static NSTextField *sectionTitle(NSString *text) {
     NSTextField *label = [NSTextField labelWithString:text];
-    label.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    label.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
     return label;
 }
 
@@ -164,42 +164,64 @@ static NSStackView *verticalStack(NSArray<NSView *> *rows, CGFloat spacing) {
     return stack;
 }
 
+static NSView *settingsRow(NSString *title, NSView *field) {
+    NSView *row = [NSView new];
+    NSTextField *label = [NSTextField labelWithString:title];
+    label.textColor = NSColor.secondaryLabelColor;
+    label.alignment = NSTextAlignmentRight;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:label];
+    [row addSubview:field];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [label.widthAnchor constraintEqualToConstant:112],
+        [label.topAnchor constraintEqualToAnchor:row.topAnchor constant:2],
+        [label.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor],
+        [field.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:12],
+        [field.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [field.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+        [field.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+    ]];
+    return row;
+}
+
+static NSBox *settingsSeparator(void) {
+    NSBox *separator = [NSBox new];
+    separator.boxType = NSBoxSeparator;
+    [separator.heightAnchor constraintEqualToConstant:1].active = YES;
+    return separator;
+}
+
 static NSView *settingsSection(NSArray<NSView *> *rows, NSView *footer) {
     NSView *view = [NSView new];
-    NSBox *group = [NSBox new];
-    group.boxType = NSBoxCustom;
-    group.titlePosition = NSNoTitle;
-    group.borderWidth = 1;
-    group.borderColor = NSColor.separatorColor;
-    group.fillColor = NSColor.controlBackgroundColor;
-    group.cornerRadius = 12;
-    group.contentViewMargins = NSZeroSize;
-    group.translatesAutoresizingMaskIntoConstraints = NO;
-    [view addSubview:group];
-
     NSStackView *stack = verticalStack(rows, 12);
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    NSView *content = group.contentView;
-    [content addSubview:stack];
+    [view addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
-        [group.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
-        [group.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:24],
-        [group.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-24],
-        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
-        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16],
+        [stack.topAnchor constraintEqualToAnchor:view.topAnchor constant:18],
+        [stack.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-24],
     ]];
+    for (NSView *row in rows) {
+        [row.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    }
     if (footer) {
+        NSBox *separator = settingsSeparator();
+        separator.translatesAutoresizingMaskIntoConstraints = NO;
         footer.translatesAutoresizingMaskIntoConstraints = NO;
+        [view addSubview:separator];
         [view addSubview:footer];
         [NSLayoutConstraint activateConstraints:@[
-            [footer.topAnchor constraintEqualToAnchor:group.bottomAnchor constant:14],
-            [footer.trailingAnchor constraintEqualToAnchor:group.trailingAnchor],
-            [footer.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-16],
+            [separator.leadingAnchor constraintEqualToAnchor:stack.leadingAnchor],
+            [separator.trailingAnchor constraintEqualToAnchor:stack.trailingAnchor],
+            [separator.topAnchor constraintGreaterThanOrEqualToAnchor:stack.bottomAnchor constant:14],
+            [footer.topAnchor constraintEqualToAnchor:separator.bottomAnchor constant:10],
+            [footer.trailingAnchor constraintEqualToAnchor:stack.trailingAnchor],
+            [footer.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-12],
         ]];
     } else {
-        [group.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-16].active = YES;
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-14].active = YES;
     }
     return view;
 }
@@ -323,7 +345,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     actions.spacing = 8;
     NSStackView *iconDetails = verticalStack(@[
         self.iconStatus,
-        detailLabel(@"Choose a PNG or ICNS image for the Dock and Finder."),
+        detailLabel(@"PNG or ICNS for the Dock and Finder."),
         actions,
     ], 8);
     NSStackView *iconRow = [NSStackView stackViewWithViews:@[self.preview, iconDetails]];
@@ -335,7 +357,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.applyButton.enabled = NO;
     [self displayIcon:[[NSImage alloc] initWithContentsOfFile:self.savedIcon]];
     self.restoreButton.enabled = [[NSFileManager defaultManager] fileExistsAtPath:self.savedIcon];
-    return settingsSection(@[iconRow], self.applyButton);
+    return settingsSection(@[settingsRow(@"App icon", iconRow)], self.applyButton);
 }
 
 - (NSView *)hudSettings {
@@ -344,11 +366,9 @@ static NSString *logField(NSString *text, NSString *pattern) {
     flag.selectable = YES;
     flag.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightMedium];
     return settingsSection(@[
-        verticalStack(@[
-            sectionTitle(@"Performance Overlay"),
-            detailLabel(@"See frame rate, CPU usage, and memory while playing."),
-        ], 5),
-        verticalStack(@[detailLabel(@"Enable for a launch"), flag], 5),
+        settingsRow(@"Overlay", detailLabel(@"Shows frame rate, CPU usage, and memory while playing.")),
+        settingsSeparator(),
+        settingsRow(@"Launch option", flag),
     ], nil);
 }
 
@@ -380,17 +400,14 @@ static NSString *logField(NSString *text, NSString *pattern) {
     NSTextField *revision = [NSTextField labelWithString:self.displayedRevision];
     revision.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
     revision.selectable = YES;
-    NSGridView *details = [NSGridView gridViewWithViews:@[
-        @[detailLabel(@"App version"), [NSTextField labelWithString:self.displayedVersion]],
-        @[detailLabel(self.revisionLabel), revision],
-        @[detailLabel(@"macOS"), [NSTextField labelWithString:self.systemVersion]],
-    ]];
-    details.xPlacement = NSGridCellPlacementLeading;
-    details.columnSpacing = 30;
-    details.rowSpacing = 10;
     NSButton *copy = [NSButton buttonWithTitle:@"Copy Version Info" target:self
                                         action:@selector(copyVersionInfo:)];
-    return settingsSection(@[sectionTitle(@"BareMetalVI"), details], copy);
+    return settingsSection(@[
+        settingsRow(@"BareMetalVI", [NSTextField labelWithString:self.displayedVersion]),
+        settingsRow(self.revisionLabel, revision),
+        settingsSeparator(),
+        settingsRow(@"macOS", [NSTextField labelWithString:self.systemVersion]),
+    ], copy);
 }
 
 - (void)openContributors:(id)sender {
@@ -411,14 +428,12 @@ static NSString *logField(NSString *text, NSString *pattern) {
     NSStackView *links = [NSStackView stackViewWithViews:@[contributors, license]];
     links.spacing = 8;
     return settingsSection(@[
-        verticalStack(@[
-            sectionTitle(@"BareMetalVI"),
-            detailLabel(@"Lakshan Sivakumar and the BareMetalVI contributors"),
-        ], 5),
-        verticalStack(@[
-            detailLabel(@"Based on VIctory and VIctory for macOS"),
+        settingsRow(@"BareMetalVI", detailLabel(@"Lakshan Sivakumar and contributors")),
+        settingsSeparator(),
+        settingsRow(@"Based on", verticalStack(@[
+            sectionTitle(@"VIctory and VIctory for macOS"),
             [NSTextField labelWithString:@"Marvisak, Pragyaan Gaur, and contributors"],
-        ], 5),
+        ], 5)),
     ], links);
 }
 
@@ -514,15 +529,13 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.consoleMenu.target = self;
     self.consoleMenu.action = @selector(changeConsole:);
     [self.consoleMenu setAccessibilityLabel:@"Console profile"];
-    NSStackView *consoleRow = [NSStackView stackViewWithViews:@[
-        [NSTextField labelWithString:@"Console profile"], self.consoleMenu,
-    ]];
-    consoleRow.spacing = 12;
     [self refreshLaunchPreferences];
     return settingsSection(@[
-        verticalStack(@[sectionTitle(@"Game Location"), self.gameFolder, folderActions], 6),
-        consoleRow,
-        detailLabel(@"Applies on the next launch. Terminal options can override these settings."),
+        settingsRow(@"Game location", verticalStack(@[self.gameFolder, folderActions], 6)),
+        settingsSeparator(),
+        settingsRow(@"Console profile", verticalStack(@[
+            self.consoleMenu, detailLabel(@"Applies on the next launch."),
+        ], 6)),
     ], nil);
 }
 
@@ -614,8 +627,9 @@ static NSString *logField(NSString *text, NSString *pattern) {
     actions.spacing = 8;
     [self refreshDiagnostics];
     return settingsSection(@[
-        verticalStack(@[sectionTitle(@"Latest Session"), self.logStatus], 6),
-        detailLabel(@"Copy version, console profile, and exit status for a GitHub issue."),
+        settingsRow(@"Latest session", self.logStatus),
+        settingsSeparator(),
+        settingsRow(@"Issue summary", detailLabel(@"Includes version, console profile, and exit status.")),
     ], actions);
 }
 
@@ -663,7 +677,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
         ? [NSString stringWithFormat:@"Pressed  %@", [pressed componentsJoinedByString:@"  ·  "]]
         : @"No buttons pressed";
     self.controllerSticks.stringValue = [NSString stringWithFormat:
-        @"L stick  %+.2f, %+.2f     R stick  %+.2f, %+.2f\nTriggers  L %.2f   R %.2f",
+        @"Left stick   %+.2f, %+.2f\nRight stick  %+.2f, %+.2f\nTriggers     L %.2f   R %.2f",
         pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value,
         pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value,
         pad.leftTrigger.value, pad.rightTrigger.value];
@@ -676,8 +690,9 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.controllerSticks.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize
                                                            weight:NSFontWeightRegular];
     return settingsSection(@[
-        verticalStack(@[self.controllerName, self.controllerButtons], 8),
-        self.controllerSticks,
+        settingsRow(@"Controller", self.controllerName),
+        settingsSeparator(),
+        settingsRow(@"Live input", verticalStack(@[self.controllerButtons, self.controllerSticks], 8)),
     ], nil);
 }
 
@@ -726,7 +741,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.window.delegate = self;
-    [self.window setContentSize:NSMakeSize(540, 246)];
+    [self.window setContentSize:NSMakeSize(540, 218)];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
 }
