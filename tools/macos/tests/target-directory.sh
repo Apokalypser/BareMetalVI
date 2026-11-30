@@ -399,9 +399,19 @@ test_launcher_icon_settings() {
   cmp "$work/default.icns" "$icon" || fail "bundled icon was not restored"
   /usr/bin/codesign --verify --deep --strict "$bundle"
 
-  rm "$repo/tools/macos/AppIcon.png" "$repo/tools/macos/AppIcon.jpeg"
+  printf 'invalid image\n' > "$repo/tools/macos/AppIcon.png"
   (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
-  [[ ! -e "$icon" ]] || fail "bundle retained an icon after the default artwork was removed"
+  cmp "$work/jpeg.icns" "$icon" || fail "unreadable PNG prevented JPEG fallback"
+
+  run_script launcher-settings.sh --apply-icon "$work/imported.icns" "$mach"
+  [[ "$rc" == 0 ]] || fail "could not apply an icon before testing fallback on restore"
+  run_script launcher-settings.sh --apply-icon "" "$mach"
+  [[ "$rc" == 0 && ! -e "$saved" ]] || fail "could not restore with an unreadable default"
+  cmp "$work/jpeg.icns" "$icon" || fail "restore did not fall back to the readable JPEG"
+
+  rm "$repo/tools/macos/AppIcon.jpeg"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  [[ ! -e "$icon" ]] || fail "bundle retained an icon without readable default artwork"
   /usr/bin/codesign --verify --deep --strict "$bundle"
 
   run_script launcher-settings.sh --apply-icon "$work/jpeg.icns" "$work/not-built"

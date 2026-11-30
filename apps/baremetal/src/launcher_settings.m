@@ -481,11 +481,8 @@ static int pendingHUDMinimalChange = -1;
     // Keep this order in sync with launcher_default_icon in native-binary.sh.
     for (NSString *name in @[@"AppIcon.png", @"AppIcon.webp", @"AppIcon.jpeg", @"AppIcon.jpg", @"AppIcon.icns"]) {
         NSString *path = [directory stringByAppendingPathComponent:name];
-        if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
-            NSImage *image = iconPreview([NSURL fileURLWithPath:path]);
-            if (image) return image;
-            break;
-        }
+        NSImage *image = iconPreview([NSURL fileURLWithPath:path]);
+        if (image) return image;
     }
     return [NSWorkspace.sharedWorkspace iconForContentType:UTTypeApplicationBundle];
 }
@@ -509,7 +506,8 @@ static int pendingHUDMinimalChange = -1;
     NSOpenPanel *picker = [NSOpenPanel openPanel];
     picker.title = @"Choose an App Icon";
     picker.prompt = @"Import";
-    picker.allowedContentTypes = @[UTTypePNG, UTTypeJPEG, [UTType typeWithIdentifier:@"com.apple.icns"]];
+    picker.allowedContentTypes = @[UTTypePNG, UTTypeWebP, UTTypeJPEG,
+                                   [UTType typeWithIdentifier:@"com.apple.icns"]];
     [picker beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response != NSModalResponseOK) return;
         NSURL *directory = iconScratchDirectory();
@@ -520,12 +518,12 @@ static int pendingHUDMinimalChange = -1;
         if (directory) [[NSFileManager defaultManager] removeItemAtURL:directory error:nil];
         if (!data) {
             [self showError:@"Couldn’t import the icon"
-                    details:error.localizedDescription ?: @"Choose a readable PNG, JPEG, or ICNS image."];
+                    details:error.localizedDescription ?: @"Choose a readable PNG, WebP, JPEG, or ICNS image."];
             return;
         }
         NSImage *image = [[NSImage alloc] initWithData:data];
         if (!image.isValid) {
-            [self showError:@"Couldn’t preview the icon" details:@"Choose a readable PNG, JPEG, or ICNS image."];
+            [self showError:@"Couldn’t preview the icon" details:@"Choose a readable PNG, WebP, JPEG, or ICNS image."];
             return;
         }
         self.pendingIcon = data;
@@ -580,7 +578,7 @@ static int pendingHUDMinimalChange = -1;
     actions.spacing = 8;
     NSStackView *iconDetails = verticalStack(@[
         self.iconStatus,
-        detailLabel(@"PNG, JPEG, or ICNS, rounded for macOS."),
+        detailLabel(@"PNG, WebP, JPEG, or ICNS, rounded for macOS."),
         actions,
     ], 8);
     NSStackView *iconRow = [NSStackView stackViewWithViews:@[self.preview, iconDetails]];

@@ -6,11 +6,9 @@ settings_script="$PWD/tools/macos/launcher-settings.sh"
 
 apply_icon() {
   local candidate="$1" bin="$2"
-  local settings_dir saved pending cleanup bundle icon desired previous
+  local settings_dir saved pending cleanup bundle icon desired
   settings_dir=$(launcher_settings_dir) || return 1
   saved="$settings_dir/AppIcon.icns"
-  previous=$(launcher_default_icon)
-  if [[ -f "$saved" ]]; then previous="$saved"; fi
   pending=$(mktemp "$settings_dir/.app-icon.XXXXXX") || return 1
   printf -v cleanup 'rm -f %q' "$pending"
   trap "$cleanup" EXIT
@@ -27,8 +25,7 @@ apply_icon() {
     if [[ -n "$candidate" ]]; then
       desired=$(launcher_resolve_icon "$pending" "$bin") || return 1
     else
-      desired=$(launcher_default_icon)
-      if [[ -n "$desired" ]]; then desired=$(launcher_resolve_icon "$desired" "$bin") || return 1; fi
+      desired=$(launcher_default_icon "$bin") || return 1
     fi
     bundle="$(dirname "$bin")/baremetal.app"
     icon="$bundle/Contents/Resources/AppIcon.icns"
@@ -36,7 +33,7 @@ apply_icon() {
       ! /usr/bin/codesign --verify --strict "$bundle" ||
       { [[ -n "$desired" ]] && ! cmp -s "$desired" "$icon"; } ||
       { [[ -z "$desired" ]] && [[ -e "$icon" ]]; }; then
-      BAREMETAL_APP_ICON="$previous" stage_native_bundle_locked "$bin" >/dev/null
+      (unset BAREMETAL_APP_ICON; stage_native_bundle_locked "$bin" >/dev/null)
       echo "The app bundle could not be updated. Your icon preference was kept." >&2
       return 1
     fi
@@ -48,7 +45,7 @@ apply_icon() {
     rm -f "$saved" && return 0
   fi
   if [[ -n "$bin" && -x "$bin" ]]; then
-    BAREMETAL_APP_ICON="$previous" stage_native_bundle_locked "$bin" >/dev/null
+    (unset BAREMETAL_APP_ICON; stage_native_bundle_locked "$bin" >/dev/null)
   fi
   return 1
 }

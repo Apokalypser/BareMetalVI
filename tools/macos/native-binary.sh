@@ -66,12 +66,14 @@ remember_game_path() {
 }
 
 launcher_default_icon() {
-  local directory name
+  local bin="$1" directory name resolved
   directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
   # Keep this order in sync with defaultIcon in launcher_settings.m.
   for name in AppIcon.png AppIcon.webp AppIcon.jpeg AppIcon.jpg AppIcon.icns; do
-    if [[ -f "$directory/$name" ]]; then
-      printf '%s\n' "$directory/$name"
+    if [[ -f "$directory/$name" ]] &&
+      resolved=$(launcher_resolve_icon "$directory/$name" "$bin") &&
+      is_app_icon "$resolved"; then
+      printf '%s\n' "$resolved"
       return 0
     fi
   done
@@ -125,9 +127,6 @@ stage_native_bundle_locked() {
   local plist="$contents/Info.plist"
   local icon="$contents/Resources/AppIcon.icns"
   local source_icon="${BAREMETAL_APP_ICON-$(launcher_settings_dir)/AppIcon.icns}"
-  if [[ -z "${BAREMETAL_APP_ICON+x}" && ! -f "$source_icon" ]]; then
-    source_icon=$(launcher_default_icon)
-  fi
   local stamp="${bundle}.sha256"
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
@@ -165,7 +164,9 @@ stage_native_bundle_locked() {
 </dict>
 </plist>
 PLIST
-  if [[ -n "$source_icon" && ! -f "$source_icon" ]]; then
+  if [[ -z "${BAREMETAL_APP_ICON+x}" && ! -f "$source_icon" ]]; then
+    source_icon=$(launcher_default_icon "$bin") || return 1
+  elif [[ -n "$source_icon" && ! -f "$source_icon" ]]; then
     [[ -z "${BAREMETAL_APP_ICON+x}" ]] || echo "App icon not found: $source_icon" >&2
     source_icon=""
   fi

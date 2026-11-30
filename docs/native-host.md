@@ -10,12 +10,12 @@ See [switch documentation](switches/) for individual switch entries.
 
 Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
 run. Before starting a game, open the same panel with
-`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG, JPEG, or
-ICNS file, preview it, then click **Apply**. The launcher centers and clips the
+`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG, WebP,
+JPEG, or ICNS file, preview it, then click **Apply**. The launcher centers and clips the
 image to a rounded square with transparent padding for the Dock and Finder.
-**Restore Default** uses the first of these files found in `tools/macos`:
+**Restore Default** uses the first readable file in `tools/macos`:
 `AppIcon.png`, `AppIcon.webp`, `AppIcon.jpeg`, `AppIcon.jpg`, `AppIcon.icns`.
-When none is present, it uses the standard macOS application icon. The saved
+When none can be opened, it uses the standard macOS application icon. The saved
 custom icon is stored in
 `~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
 the launcher prepares the signed app bundle. If the host has already been
