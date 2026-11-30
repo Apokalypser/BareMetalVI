@@ -37,6 +37,7 @@ fn reads_keep_their_rule() {
         (baremetal_core::switches::PATCH_ROSETTA_LOOPS, |v| {
             v.is_none_or(|v| v != "0")
         }),
+        (baremetal_core::switches::STACK_OVERFLOW_CHILD, |v| v.is_some()),
         (baremetal_core::switches::TRACE_CALLBACKS, |v| v.is_some()),
         (baremetal_core::switches::TRACE_IMPORTS, |v| {
             v.is_some_and(|v| v != "0")

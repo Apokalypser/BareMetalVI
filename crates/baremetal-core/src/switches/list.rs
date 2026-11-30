@@ -575,6 +575,8 @@ super::switches! {
         "Test input: file path where the semantics test writes its report";
     SHADER: String = "unset", Diag, Diagnostic, Value,
         "Tool input: path of a dumped shader whose first DXIL-part program the disasm example decodes";
+    STACK_OVERFLOW_CHILD: Bool = "off", Diag, Diagnostic, Set,
+        "Test input: marks the child process of the unhandled stack-overflow test, which then overflows a thread's stack";
     STAGE: Enum = "vs", Diag, Diagnostic, Value,
         "Tool input: stage for the guess example; ps = pixel, anything else = vertex";
     TEST_CLOCK_RATE: Float = "unset", Diag, Diagnostic, Value,

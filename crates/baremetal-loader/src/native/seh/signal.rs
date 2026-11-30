@@ -807,15 +807,12 @@ mod watch_tests {
         assert_eq!(seen[1], (EXCEPTION_ACCESS_VIOLATION, 0x100, 0x100));
     }
 
-    /// Set in the child process of the test below: run the overflow there.
-    const OVERFLOW_CHILD: &str = "BAREMETAL_TEST_STACK_OVERFLOW_CHILD";
-
     /// Title code that runs its thread's stack into the guard page, with no handler to take it
     /// (#541): the process ends with the fault line on stderr and an abort, not a silent
     /// exit 139 or a hang. The overflow ends the process, so it runs in a child.
     #[test]
     fn an_unhandled_stack_overflow_prints_the_fault_line() {
-        if std::env::var_os(OVERFLOW_CHILD).is_some() {
+        if baremetal_core::switches::STACK_OVERFLOW_CHILD.on() {
             super::install();
             let page = mem::page_size();
             // again: sub rsp, 0x1000; mov qword ptr [rsp], 0; jmp again
@@ -849,7 +846,7 @@ mod watch_tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(OVERFLOW_CHILD, "1")
+            .env(baremetal_core::switches::STACK_OVERFLOW_CHILD.name, "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
