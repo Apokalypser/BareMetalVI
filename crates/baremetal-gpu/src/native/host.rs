@@ -2357,8 +2357,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
         #[cfg(target_os = "macos")]
         if heap.kind == HeapKind::Resource && super::shared_trace::is_enabled() {
-            use baremetal_backend::backend::ComputeBackend;
-            super::shared_trace::entry_written(heap.start + index as u64 * Self::step(heap.kind), record, &|| self.backend.work_mark().is_none_or(|m| self.backend.work_done(m)));
+            super::shared_trace::entry_written(heap.start + index as u64 * Self::step(heap.kind), record, &|| self.backend.work_mark().is_none_or(|m| self.backend.work_done(m)), &|m| self.backend.work_done(m));
         }
         // The heap's address and stride tables, if made, as the general path writes them.
         let tables = |words: Option<([u32; 8], u32)>| {
@@ -2439,8 +2438,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         if heap.kind == HeapKind::Resource && super::shared_trace::is_enabled() {
-            use baremetal_backend::backend::ComputeBackend;
-            super::shared_trace::entry_written(heap.start + index as u64 * Self::step(heap.kind), record, &|| self.backend.work_mark().is_none_or(|m| self.backend.work_done(m)));
+            super::shared_trace::entry_written(heap.start + index as u64 * Self::step(heap.kind), record, &|| self.backend.work_mark().is_none_or(|m| self.backend.work_done(m)), &|m| self.backend.work_done(m));
         }
         Self::forget_entry(heap, index);
         let miss = match self.cached_mirror(heap, index, record, memory, epoch) {

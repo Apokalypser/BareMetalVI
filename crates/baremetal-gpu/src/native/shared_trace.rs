@@ -297,6 +297,7 @@ pub(super) fn committed(queue: usize, lists: usize, mark: Option<u64>, done: &dy
     if !COLLECTING.load(Ordering::Relaxed) {
         return;
     }
+    COMMIT_MARKS.lock().unwrap_or_else(|e| e.into_inner()).push(mark);
     watching(|w| {
         let Some(w) = w else { return };
         let now = baremetal_platform::watch::ticks();
@@ -537,7 +538,7 @@ fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<bare
             if draw {
                 DRAW_RECS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(rec, me);
             } else {
-                PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (me, rec, baremetal_platform::watch::ticks(), frame));
+                PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (me, rec, commits(), frame));
             }
         }
         return;
@@ -558,7 +559,7 @@ fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<bare
                     let b = bufs.iter().find(|b| b.0 == label);
                     let range = b.map_or("-".to_string(), |b| format!("{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3));
                     if b.is_some_and(|b| b.1) {
-                        PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (format!("{who}:{label}:{range}"), rec, baremetal_platform::watch::ticks(), frame));
+                        PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (format!("{who}:{label}:{range}"), rec, commits(), frame));
                     }
                     let hit = b.and_then(|b| statics.iter().find(|&&(a, l)| b.2 < a + l && b.2 + b.3 > a)).map_or(String::new(), |(a, l)| format!(":HIT{a:#x}+{l}"));
                     let mut cb = String::new();
@@ -583,6 +584,8 @@ fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<bare
 /// Compute unordered-access entries recorded in the last 3 frames: entry address -> who, record,
 /// ticks and frame when recorded.
 static PENDING: Mutex<Option<HashMap<u64, (String, [u8; 12], u64, u64)>>> = Mutex::new(None);
+/// The backend marks after each commit, by commit number (the last 4,096), for `SHAREDRACE`.
+static COMMIT_MARKS: Mutex<Vec<Option<u64>>> = Mutex::new(Vec::new());
 /// Records G-buffer draws named at a `.4` entry (the meshlets): record -> who.
 static DRAW_RECS: Mutex<Option<HashMap<[u8; 12], String>>> = Mutex::new(None);
 
@@ -590,7 +593,11 @@ static DRAW_RECS: Mutex<Option<HashMap<[u8; 12], String>>> = Mutex::new(None);
 /// dispatch recorded in the last 3 frames named it as unordered access with another record and
 /// the GPU has not finished all work submitted (`idle()` false): that dispatch may still run and
 /// write through the new view. `draw=` names a G-buffer draw whose meshlet entry held that record.
-pub(super) fn entry_written(entry: u64, record: [u8; 12], idle: &dyn Fn() -> bool) {
+fn commits() -> u64 {
+    COMMIT_MARKS.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
+pub(super) fn entry_written(entry: u64, record: [u8; 12], idle: &dyn Fn() -> bool, done: &dyn Fn(u64) -> bool) {
     if !COLLECTING.load(Ordering::Relaxed) {
         return;
     }
@@ -615,7 +622,13 @@ pub(super) fn entry_written(entry: u64, record: [u8; 12], idle: &dyn Fn() -> boo
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 50_000 {
         let draw = DRAW_RECS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|d| d.get(&record).cloned()).unwrap_or_else(|| "-".into());
-        eprintln!("SHAREDRACE frame={frame} entry={entry:#x} by={who} rec={} at_frame={f} us={} new={} draw={draw}", hex(&rec), micros(baremetal_platform::watch::ticks().saturating_sub(at)), hex(&record));
+        // The first commit after the dispatch was recorded: has the GPU finished it?
+        let (since, first) = {
+            let m = COMMIT_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+            let first = m.get(at as usize).map_or("none".to_string(), |k| k.map_or("?".into(), |k| if done(k) { "done".into() } else { "running".into() }));
+            (m.len() as u64 - at, first)
+        };
+        eprintln!("SHAREDRACE frame={frame} entry={entry:#x} by={who} rec={} at_frame={f} commits_since={since} first_after={first} new={} draw={draw}", hex(&rec), hex(&record));
     }
 }
 
