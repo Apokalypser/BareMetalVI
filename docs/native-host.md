@@ -576,7 +576,7 @@ read depth, so this list should be empty or explained.
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `BAREMETAL_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
 
 - `BAREMETAL_COUNT_GREEN=1`: each presented frame has nine pixels copied out after it is drawn (`baremetal_metal::present`); a frame whose pixels are mostly pure green (zero YCbCr planes, a movie frame sampled blank) is counted. Once a second stderr gets `present pacing t=<s> presents=<n> longest_ms=<gap> green=<n> partly_green=<n> green_total=<n>`: presents in that second, the longest gap between two, and green frames. Costs one small blit a frame.
-- `BAREMETAL_STATS_HUD=1`: [macOS stats overlay](native-host-2.md#macos-stats-overlay).
+- `BAREMETAL_STATS_HUD=1` shows the window title's game FPS in the [macOS stats overlay](native-host-2.md#macos-stats-overlay).
 - `BAREMETAL_TITLE_QOS=0|frame|all`: on macOS, opt-in `QOS_CLASS_USER_INTERACTIVE` promotion (#29; default `0`/`off`, `frame` promotes `title-main` and `queue::present`, `all`/`1` promotes `CreateThread` workers too; [native-host-2.md](native-host-2.md#game-mode-bundle-hud-commit-and-opt-in-title-qos-29)).
 - `BAREMETAL_TRACE_FAILS=1`: every title-to-host call of a bridged method table (the COM-style objects) whose result in `eax` is negative is logged with the object area, the slot offset, `this` and the title's calling address as an offset into the image (`from`). A method returning a pointer or a count shows up as noise. `=2` logs every such call.
 - `BAREMETAL_PROFILE=<secs>`: times every title-to-host call (imports and the methods of bridged objects: count, total and longest, by `rdtsc` in the bridge) and logs the 40 with the longest total every that many seconds. Time inside a call includes waiting for the host's locks and any title code it calls back, so methods that are long everywhere (all of `0x118`, `0x428`, `0xc0` at about 150 ms) point at a lock someone else holds (here the native host's `TITLE` lock, held by `sync_textures`).
@@ -642,13 +642,15 @@ Off by default, environment variables of the host process. The native host's swi
 - `BAREMETAL_DUMP_WRITERS=<substr>,...` (with `BAREMETAL_DUMP_TARGETS` set, since it works through the same capture): a buffer written by a pipeline whose shader hash contains one of the substrings has its first 64 MiB read when it is first bound, and the present logs how many of its dwords the pipeline changed and how many are not zero; such a pipeline's textures are dumped with the frame it first runs in (`baremetal-gpu/src/capture.rs`).
 - Diagnostics build only (`--features diagnostics`), also: `BAREMETAL_PIPELINE_LOG=<file>` creates the file and writes one tab-separated line per pipeline key first seen — `created` (its shaders and the state it describes), `used` (its first draw or dispatch) and `built` (its host library's name, also from the pre-build) — so what a run creates can be compared with what the pre-build makes; `BAREMETAL_TRACE_SHADERS=<hash substring>,...` logs a noted command whose shader hash contains one of the substrings with everything it binds (all of them in a listed capture frame, the first 500 elsewhere); and `BAREMETAL_GPU_TIMING=1` reports, since the last frame-rate line, GPU time per kind of command and pipeline (ms and commands) and each list's wall time against the sum of its commands', and names the commands of a list during which the device was found removed.
 
-The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does.
+The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does; each fault also logs module+offset, `[rcx]` and its bytes, and the abort prints the last 8, so the fatal null read cannot hide the fault behind it.
 
 `NativeImage::finalize` (`rosetta_loops`, on by default; `BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out, details in [native-host-2.md](native-host-2.md#load-time-patching-of-rosetta-cache-line-loops-110)) patches `clwb`/`clflushopt` flush loops to `nop` and `clzero` clearing loops to per-site stubs. Anything unpatched (`=0`, standalone hints or `clzero`, `monitorx`/`mwaitx`, SSE4a `insertq`/`extrq`) goes through `seh::signal`: a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, `clzero` zeroes the line or the whole clearing loop, `mwaitx` yields, and `insertq`/`extrq` run on the saved XMM registers.
 
 ## Sweeping a shader corpus
 
 Moved to [native-host-2.md](native-host-2.md#sweeping-a-shader-corpus) (the corpus, the sweep, its result cache and `compare.sh`).
+
+[Lockstep loop bounds (#288)](native-host-2.md#shared-loop-bounds-in-lockstep-compute-288).
 
 ## Lane masks joined with data
 
@@ -3444,73 +3446,6 @@ What each merge of upstream `main` had to reconcile with this branch, the follow
 merges and "Replaying descriptor content" are in [upstream-integrations.md](upstream-integrations.md)
 (moved there to keep this file under the asset policy's size limit).
 
-## Output stores follow their values (#181)
-
-The export lowering (`Lower::export`) makes every channel's value first and then emits the
-`storeOutput`, `storeVertexOutput` or `storePrimitiveOutput` calls of the export back to back. It
-used to store each channel as soon as its value was made, so a float cast or a 16-bit conversion
-of the next channel sat between two stores of one output. Apple's Metal Shader Converter gathers
-the component stores of one output into a vector at the first of them, and the library it wrote
-then used that later value before its definition: `metal-as` refuses such a module ("Instruction
-does not dominate all uses"), and Metal's compiler failed on mesh programs whose outputs a pixel
-stage reads. Only the order of instructions inside the export's block changes, so the DXIL of
-most programs with exports differs byte for byte from before while what they compute does not.
-Tests: `emit::export_tests` (the order, for pixel, vertex and mesh programs) and
-`native::mesh_tests::a_converted_mesh_program_with_run_time_parameters_is_valid_ir` (a converted
-mesh program listed with `metal-objdump` and assembled again with `metal-as`; skipped without the
-converter or the Metal toolchain).
-
-## Vertex-ID rectangle lists (#360)
-
-When `Options::rect_list` translates a guessed vertex program whose `Reg::V(0)` (`SV_VertexID`)
-input is read outside the ignored vertex-index operand of a `VERTEX_TABLE` stage-in fetch
-(`Lower::rect_vertex_id`, `emit/lower/rect.rs`), the program has no fetched position from which
-`Lower::vertex_fetch` alone can extrapolate the fourth corner, and strip instances past the first
-would otherwise see `SV_VertexID = 0..3` again. `Lower::run_rect_by_id` lowers the program body
-three times in one invocation - with `v0 = 3 * SV_InstanceID + 0..2` and `v3` (`SV_InstanceID`)
-fixed at `0` as on the console's non-instanced rectangle list - finds the right-angle corner
-opposite the longest `SV_Position.xy` side, extrapolates the missing fourth corner `p + q - r`
-across every exported float channel (keeping bitwise-equal shared corner values exact), and emits
-the `storeOutput` calls back to back after all values are computed. Programs with unordered-access
-writes are refused rather than replaying side effects.
-
-Tests: `baremetal-shader` `emit::export_tests::a_vertex_id_rect_list_export_makes_every_value_before_its_first_store`,
-`baremetal-gpu` `native::tests::mesh_tests::a_rectangle_of_a_vertex_id_program_covers_half_its_rectangle`
-(64 of 64 texels) and `vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params`
-(32 of 64 half-tile, multi-rectangle direct and indirect draws, and interpolated `TEXCOORD` across
-the fourth corner).
-
-
-## Mip-aware texture probes and pool-coalesced partial reads (#179)
-
-In GFX10 `Addr2` layouts (`Layout::tiled` and `Layout::linear`), mips are packed smallest-first:
-`[0..64 KiB)` holds the mip tail (with bytes `0..1024` left as zero padding for 2D surfaces),
-followed by coarse-to-fine standard mips, with mip 0 occupying the top ~75% of the range. When
-world streaming maps physical pages for coarse mips while fine mips stay unmapped (`NO_ACCESS`):
-
-* `probe_nonzero` previously checked only `(size / 2) & !4095` (inside mip 0), missing coarse-mip
-  writes into blank textures until the scanner's round; `probe_read` sampled `0..256` (zero tail
-  padding) and seven offsets mostly inside mip 1 and mip 0, so coarse-mip updates left
-  `sampled_sees_writes = false` and forced immediate whole-texture re-reads (`every = 1`, up to
-  `WHOLE_BUDGET = 8 MiB` per submission). `probe_nonzero` now also checks the coarsest and
-  first-tail mip centers on multi-mip layouts, and `probe_read` adds one `256`-byte center sample
-  per mip level (`Layout::offset` with XOR and pipe-bank XOR applied), while resetting `skipped`
-  whenever a whole read runs.
-* `PoolTable::read_mapped_with` coalesces adjacent mapped title-address pages across pools and
-  out-of-order 64 KiB physical pages into one `safe_read` per contiguous resident span and zeroes
-  unmapped fine-mip gaps without `mach_vm_region` traps (`read_texture_chunk` also coalesces
-  adjacent readable VM regions for non-pool ranges).
-* `detile_changed` (`Tracked::uploaded_mips`) skips staging allocations, CPU detiling, and
-  `replaceRegion` uploads for never-uploaded blank textures and all-zero non-tail mips (guess:
-  fresh `MTLStorageMode::Shared` textures start zeroed; Metal does not document it), and sampled textures enter `WATCH` once their
-  first submission read populates `seen` rather than being hashed twice at realization.
-
-Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adjacent_pages_across_pools_and_zeroes_gaps`,
-`native::textures::tests::mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout`,
-`native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
-`native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
-
-
 ## World geometry drawn as shards (open)
 
 The world's G-buffer base colour (1280x720, sRGB) is right for most meshes, but some are long
@@ -3575,5 +3510,6 @@ up, a garden wall), not the cell.
 
 To keep this file under the repository's size limit for one file, these sections are in
 [native-host-2.md](native-host-2.md): the shader and pipeline cache on disk, the ray-tracing
-structure builder's defaults, the native loader, the shader corpus sweep, and the shapes the
-translator accepted and computed wrongly (#5).
+structure builder's defaults, the native loader, the shader corpus sweep, the shapes the
+translator accepted and computed wrongly (#5), output store order (#181), vertex-ID rectangle
+lists (#360) and mip-aware texture probes (#179).

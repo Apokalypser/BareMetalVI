@@ -1,7 +1,7 @@
 // Coordinator: include this from baremetal-gpu/src/native/split_wave_tests.rs.
 // Run on arm64: cargo test -j4 --offline --release -p baremetal-gpu communicating_multi_wave -- --nocapture
 mod communicating_multi_wave {
-    use super::{Fixture, VA_A, dispatch, halves, run_io, shaders, title, translate_io};
+    use super::{Fixture, VA_A, dispatch, halves, run_io, shaders, title, translate_io, try_translate_wave};
     mod cases {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -41,6 +41,28 @@ mod communicating_multi_wave {
                 }
             }
         }
+    }
+
+    /// #183: Metal takes at most 32 KiB of thread-group memory. With 31 KiB of LDS, a group of
+    /// 1024 lanes and its 1 KiB of exchange slots fill it exactly, and the converter takes the
+    /// pipeline. With 32 KiB of LDS the paired form (no exchange slots) runs it. The values are
+    /// right in both. With the paired form off, the translation refuses 32 KiB of LDS.
+    #[test]
+    fn title_lds_and_exchange_slots_fill_metals_32_kib() {
+        for kib in [31, 32] {
+            let got = run(&cases::producer(false), 1024, kib * 1024);
+            if got.is_empty() {
+                return;
+            }
+            for (id, &value) in got.iter().enumerate() {
+                let other = id as u32 ^ 64;
+                let want = if other % 64 < 32 { 0 } else { other / 64 * 64 + 41 };
+                assert_eq!(value, want, "{kib} KiB of LDS, lane {id}");
+            }
+        }
+        let unpaired = baremetal_shader::emit::Options { paired_waves: false, ..shaders::options() };
+        let refused = try_translate_wave(&words(&cases::producer(false)), 5, 64 << 15, 1024, true, unpaired);
+        assert!(refused.is_err_and(|e| e.to_string().contains("over Metal's 32 KiB")));
     }
 
     fn check_tickets(threads: u32, iterations: u32) -> bool {
