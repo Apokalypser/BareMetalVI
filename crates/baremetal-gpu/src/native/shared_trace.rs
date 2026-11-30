@@ -125,8 +125,16 @@ static STATIC_WRITERS: Mutex<BTreeMap<(&'static str, String, (u64, u64)), (u64, 
 /// each present and commit, the first store into each page each time): `SHAREDSTATICSTORE
 /// present=<n> addr=<..> range=<addr>+<len> off=<..> site=<image offset, or host address with
 /// bit 63>`, logged at the present after it.
+/// Each also where the host's pool mapping shows it, when that is another address (the title may
+/// write through any view of the pages): `(watched address, title address, bytes)`.
 fn static_heads() -> Vec<(usize, usize)> {
-    STATICS.lock().unwrap_or_else(|e| e.into_inner()).iter().take(32).map(|&(a, l)| (a as usize, (a + l.min(1024)) as usize)).collect()
+    watched().iter().map(|&(w, _, l)| (w as usize, (w + l.min(1024)) as usize)).collect()
+}
+
+static STATIC_VIEWS: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+
+fn watched() -> Vec<(u64, u64, u64)> {
+    STATIC_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).iter().take(32).copied().collect()
 }
 
 /// `ranges` and [`static_heads`], to arm the watch with.
@@ -138,11 +146,11 @@ fn with_heads(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 
 /// Logs the stores in `faults` that fall in a page of [`static_heads`].
 fn log_static_stores(n: u64, faults: &[(u64, u64, u64)]) {
-    let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let views = watched();
     let page = baremetal_platform::mem::page_size() as u64;
     for &(_, addr, site) in faults {
-        if let Some(&(a, l)) = statics.iter().find(|&&(a, l)| addr / page >= a / page && addr / page <= (a + l.min(1024) - 1) / page) {
-            eprintln!("SHAREDSTATICSTORE present={n} addr={addr:#x} range={a:#x}+{l} off={:#x} site={site:#x}", addr as i64 - a as i64);
+        if let Some(&(w, a, l)) = views.iter().find(|&&(w, _, l)| addr / page >= w / page && addr / page <= (w + l.min(1024) - 1) / page) {
+            eprintln!("SHAREDSTATICSTORE present={n} addr={addr:#x} range={a:#x}+{l} view={w:#x} off={:#x} site={site:#x}", addr as i64 - w as i64);
         }
     }
 }
@@ -673,7 +681,19 @@ pub(super) fn present(t: &mut MetalTitle) {
         for ((kind, prog, (base, size)), (count, lo, hi)) in std::mem::take(&mut *STATIC_WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
             eprintln!("SHAREDSTATICW present={n} kind={kind} prog={prog} count={count} range={base:#x}+{size} off={lo:#x} end={hi:#x}");
         }
-        *STATICS.lock().unwrap_or_else(|e| e.into_inner()) = ranges.iter().filter(|((_, l), r)| r.label == "1.4" && *l >= 4096).map(|(k, _)| *k).collect();
+        let statics: Vec<(u64, u64)> = ranges.iter().filter(|((_, l), r)| r.label == "1.4" && *l >= 4096).map(|(k, _)| *k).collect();
+        let mut views = Vec::new();
+        for &(a, l) in statics.iter().take(16) {
+            views.push((a, a, l));
+            if let Ok((_, p)) = t.host.resolve(a, l)
+                && p as u64 != a
+            {
+                views.push((p as u64, a, l));
+            }
+        }
+        eprintln!("SHAREDSTATICVIEWS present={n} {}", views.iter().map(|(w, a, l)| format!("{a:#x}+{l}@{w:#x}")).collect::<Vec<_>>().join(","));
+        *STATIC_VIEWS.lock().unwrap_or_else(|e| e.into_inner()) = views;
+        *STATICS.lock().unwrap_or_else(|e| e.into_inner()) = statics;
         eprintln!("SHAREDSLOTS present={n} sk_ranges={read_slots} with_writer={written_read} writer_slots={}", slots.len());
         eprintln!("SHAREDWATCHSUM present={n} unprotected={} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", UNPROTECTED.load(Ordering::Relaxed), faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
         eprintln!(
