@@ -2818,7 +2818,7 @@ fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return;
     }
     let mut t = Title::new(
@@ -3075,7 +3075,7 @@ fn per_encoder_residency_10k_textures_benchmark() {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return;
     }
     let mut t = Title::new(

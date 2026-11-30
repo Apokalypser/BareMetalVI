@@ -228,7 +228,7 @@ pub(super) fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
     Some(Title::new(
@@ -603,15 +603,12 @@ fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_desc
     let ps = translate(HwStage::Ps, &pixel, &meta);
     use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
     if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return;
     }
     let layout = crate::native::list::Binding::of(&ps).layout().unwrap();
     Msc::open_default().convert_with(&ps.dxil, None, Some(&layout), false).unwrap();
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let f = Fixture::new(&t);
     f.put(20, &[1.0f32]); // base + 4
@@ -709,13 +706,10 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
     use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
     if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "wave maximum") else {
@@ -767,13 +761,10 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
     use baremetal_metal::msc::DEFAULT_DYLIB;
     if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask and data") else {
@@ -824,13 +815,10 @@ fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
     use baremetal_metal::msc::DEFAULT_DYLIB;
     if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask swapped into vcc") else {

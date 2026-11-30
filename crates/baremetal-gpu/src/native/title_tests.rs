@@ -17,7 +17,7 @@ fn available() -> bool {
     {
         return true;
     }
-    eprintln!("skipped: Metal Shader Converter not installed");
+    baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
     false
 }
 

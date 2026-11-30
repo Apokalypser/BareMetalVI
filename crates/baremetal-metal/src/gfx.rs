@@ -8098,7 +8098,7 @@ mod heap_usage_tests {
     #[test]
     fn heap_allocations_give_each_allocation_once_with_its_latest_use() {
         use objc2_foundation::NSObjectProtocol;
-        let Ok(mut m) = Metal::new() else { return };
+        let Some(mut m) = crate::msc::test_resource(Metal::new()) else { return };
         if !m.dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
             return;
         }
@@ -8126,7 +8126,7 @@ mod heap_usage_tests {
 
     #[test]
     fn texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes() {
-        let Ok(m) = Metal::new() else { return };
+        let Some(m) = crate::msc::test_resource(Metal::new()) else { return };
         let mut cube_backing = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
         cube_backing.dim = TexDim::D2Array;
         cube_backing.depth_or_layers = 12;

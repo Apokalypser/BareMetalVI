@@ -927,10 +927,7 @@ mod scheduling_tests {
 
     #[test]
     fn signalling_a_fence_releases_all_its_queued_wait_tokens() {
-        let Ok(metal) = Metal::new() else {
-            eprintln!("skipping fence test: no Metal device");
-            return;
-        };
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         for _ in 0..1024 {
             title.wait_queue(1, 10, 0, 1);
@@ -950,7 +947,7 @@ mod scheduling_tests {
 
     #[test]
     fn a_wait_retains_its_fence_across_release_and_address_reuse() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         title.ensure_queue(1).unwrap();
         let old = title.fence(10, 0).unwrap();
@@ -969,7 +966,7 @@ mod scheduling_tests {
 
     #[test]
     fn a_committed_producer_does_not_put_an_unsatisfied_wait_on_metal() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         let producer = title.queue(1).unwrap();
         title.ensure_queue(2).unwrap();

@@ -29,6 +29,10 @@ Game-free regressions use real Cargo resolution and fixture executables under
 stock macOS Bash 3.2: `/bin/bash tools/macos/tests/target-directory.sh`.
 Setup prerequisites and its build are stubbed; no game or SDK files are needed.
 
+For macOS GPU tests, set `BAREMETAL_REQUIRE_GPU=1` to fail a test that would otherwise
+skip because its Metal device or Metal Shader Converter is unavailable. An unset, empty or
+`0` value allows the skip. Tests that use only a Metal device can run without the converter.
+
 ## Status
 
 | Piece | State |

@@ -1177,7 +1177,7 @@ mod tests {
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
@@ -1197,7 +1197,7 @@ mod tests {
         if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
             && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
         {
-            eprintln!("skipped: Metal Shader Converter not installed");
+            crate::msc::skip_or_fail("Metal Shader Converter not installed");
             return None;
         }
         Some(Metal::new().unwrap())
