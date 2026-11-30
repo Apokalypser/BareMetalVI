@@ -27,6 +27,25 @@ static PAGES: Mutex<Option<PageWrites>> = Mutex::new(None);
 /// The (pool, page) key a title address shows, set by the runtime (`xmem_physical::slice_key_at`).
 static KEY_AT: OnceLock<fn(usize) -> Option<PageKey>> = OnceLock::new();
 
+/// The other title addresses showing the pages of a range: (page address, other address),
+/// set by the runtime (`xmem_physical::aliases`).
+type AliasLookup = fn(usize, usize, &mut Vec<(usize, usize)>);
+static ALIASES: OnceLock<AliasLookup> = OnceLock::new();
+
+/// Sets how the other title addresses showing a range's pages are found.
+pub fn set_alias_lookup(lookup: AliasLookup) {
+    let _ = ALIASES.set(lookup);
+}
+
+/// The other title addresses showing the pages of `[at, at + len)` (page address, other address).
+pub fn aliases(at: u64, len: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if let Some(lookup) = ALIASES.get() {
+        lookup(at as usize, len as usize, &mut out);
+    }
+    out.into_iter().map(|(a, b)| (a as u64, b as u64)).collect()
+}
+
 /// Sets how a title address is turned into the physical page it shows.
 pub fn set_page_key_lookup(lookup: fn(usize) -> Option<(usize, usize)>) {
     let _ = KEY_AT.set(lookup);

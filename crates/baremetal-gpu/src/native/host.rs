@@ -334,7 +334,20 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
             roots.push(root);
         }
         roots.sort_unstable();
-        let ranges: Vec<(usize, usize)> = roots.iter().take(baremetal_platform::watch::RANGES).map(|&r| (r as usize, (r + SPAN) as usize)).collect();
+        let mut ranges: Vec<(usize, usize)> = roots.iter().take(baremetal_platform::watch::RANGES).map(|&r| (r as usize, (r + SPAN) as usize)).collect();
+        // Other title addresses showing the assets' pages (a store through one of them changes
+        // the asset without touching its own address): watched too, as far as the ranges go.
+        for &r in &roots {
+            for (_, other) in crate::write_log::aliases(r, SPAN) {
+                if ranges.len() >= baremetal_platform::watch::RANGES {
+                    break;
+                }
+                let page = other & !0xffff;
+                if !ranges.iter().any(|&(s, e)| (page as usize) >= s && (page as usize) < e) {
+                    ranges.push((page as usize, page as usize + 0x10000));
+                }
+            }
+        }
         baremetal_platform::watch::watch(&ranges);
         // Positive control, once per root: a host store of the byte already there, right after
         // arming. An armed watch records it among the `outside` sites (this function's address);
@@ -420,7 +433,8 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
             hi += 16;
         }
         reported.push((lo, hi));
-        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), sites, "stable asset bytes went to zero");
+        let aliases: Vec<String> = crate::write_log::aliases(lo, hi - lo).iter().take(8).map(|&(p, o)| format!("{p:#x}->{o:#x}")).collect();
+        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), ?aliases, sites, "stable asset bytes went to zero");
         // `BAREMETAL_TRACE_ASSET_ZEROING_PASS=1` (with `BAREMETAL_TRACE_PASSES=<dir>,0,<n>` and
         // `BAREMETAL_TRACE_PASSES_KEY=1`): a small zeroing (the 400-byte kind) opens a pass-trace
         // window at the next present, at most three times, so a writer that runs again each frame
