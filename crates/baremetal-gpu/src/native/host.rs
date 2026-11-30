@@ -3840,12 +3840,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         // Named too, so a table entry the host cannot draw from shows in the trace.
                         None => {
                             let buffer = matches!(self.resources.borrow().get(&r), Some(Res::Buffer(..)));
-                            reads.push(format!("{slot}.{k}={}", untextured_srv(r, buffer, desc)));
+                            // #14 diagnostics: a buffer view's description (format, first element, count, stride).
+                            let vd = desc.as_ref().filter(|_| buffer).map(|v| format!(":vdesc{:?}", &v[..10])).unwrap_or_default();
+                            reads.push(format!("{slot}.{k}={}{vd}", untextured_srv(r, buffer, desc)));
                         }
                     },
-                    Some(View::Unordered(r, _, _)) => {
+                    Some(View::Unordered(r, _, desc)) => {
                         if texture_info_of(r).is_some() { keys.push(r); }
-                        writes.push(format!("{slot}.{k}={}", d(r, texture_info_of(r))));
+                        let vd = desc.as_ref().filter(|_| texture_info_of(r).is_none()).map(|v| format!(":vdesc{:?}", &v[..10])).unwrap_or_default();
+                        writes.push(format!("{slot}.{k}={}{vd}", d(r, texture_info_of(r))));
                     }
                     Some(View::Placed(u, res, v)) if res[0] > 1 => {
                         let address = u64::from(v[10]) | u64::from(v[11]) << 32;
