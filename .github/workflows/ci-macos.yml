@@ -72,6 +72,10 @@ jobs:
           rustfmt --edition 2024 --check $added
       - name: Asset policy
         run: cargo xtask policy
+      # Advisory for now (#513): lists switch names the registry lacks and entries nothing reads,
+      # and whether docs/switches.md is up to date. It never fails the job.
+      - name: Switch registry (advisory)
+        run: cargo xtask switches --check
 
       - name: Cargo target-directory script regressions (Bash 3.2)
         run: /bin/bash tools/macos/tests/target-directory.sh

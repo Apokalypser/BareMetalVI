@@ -5,11 +5,13 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
+//! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
 
 pub mod config;
 pub mod logging;
 pub mod policy;
 pub mod switch;
+pub mod switches;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
