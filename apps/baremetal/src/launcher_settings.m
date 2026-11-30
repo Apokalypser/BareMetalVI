@@ -910,14 +910,28 @@ static NSString *logField(NSString *text, NSString *pattern) {
         [weakSelf settingsTabDidChange:identifier];
     };
 
-    self.window = [NSWindow windowWithContentViewController:tabs];
+    const CGFloat tabTopInset = 12;
+    NSViewController *container = [NSViewController new];
+    container.view = [NSView new];
+    [container addChildViewController:tabs];
+    NSView *tabContent = tabs.view;
+    tabContent.translatesAutoresizingMaskIntoConstraints = NO;
+    [container.view addSubview:tabContent];
+    [NSLayoutConstraint activateConstraints:@[
+        [tabContent.topAnchor constraintEqualToAnchor:container.view.topAnchor constant:tabTopInset],
+        [tabContent.leadingAnchor constraintEqualToAnchor:container.view.leadingAnchor],
+        [tabContent.trailingAnchor constraintEqualToAnchor:container.view.trailingAnchor],
+        [tabContent.bottomAnchor constraintEqualToAnchor:container.view.bottomAnchor],
+    ]];
+
+    self.window = [NSWindow windowWithContentViewController:container];
     self.window.title = @"BareMetalVI Settings";
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
     self.window.releasedWhenClosed = NO;
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.window.delegate = self;
-    [self.window setContentSize:NSMakeSize(540, 218)];
+    [self.window setContentSize:NSMakeSize(540, 218 + tabTopInset)];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
 }
