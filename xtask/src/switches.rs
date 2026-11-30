@@ -159,7 +159,8 @@ fn scan_code(root: &Path) -> Result<Code> {
         registry_uses: BTreeSet::new(),
     };
     for file in tracked(root, &["*.rs"])? {
-        if file.starts_with(TABLE) {
+        // The table, and this file, whose tests hold made-up names.
+        if file.starts_with(TABLE) || file == "xtask/src/switches.rs" {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(root.join(&file)) else {
