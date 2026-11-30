@@ -1351,6 +1351,7 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+        baremetal_gpu::write_log::note("dstorage", request.destination as u64, len as u64);
         return fill(out).map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;

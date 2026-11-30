@@ -366,7 +366,7 @@ fn report_written(shown: &[usize]) {
         #[cfg(windows)]
         drop(baremetal_gpu::kernel_will_write(page, PAGE));
         #[cfg(not(windows))]
-        let _ = page; // the GPU reads title memory itself
+        baremetal_gpu::write_log::note("dstorage-pages", page as u64, PAGE as u64);
     }
 }
 

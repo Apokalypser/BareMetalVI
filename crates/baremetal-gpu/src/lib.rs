@@ -75,6 +75,7 @@ mod switch;
 #[cfg(target_os = "macos")]
 mod variant;
 pub mod native;
+pub mod write_log;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

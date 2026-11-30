@@ -3793,7 +3793,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     let mut w = vec![0u8; (size as usize).clamp(4, 512) & !3];
                                     let ok = addr != 0 && super::safe_read(addr as *const u8, &mut w);
                                     let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
-                                    format!("{slot}.{k}=placed:buf:{addr:#x}+{size}:desc{:?}:{}", if let View::Placed(_, _, d) = &v { &d[..10] } else { &[][..] }, if ok { words.join(",") } else { "unreadable".into() })
+                                    // `BAREMETAL_TRACE_WRITE_LOG`: an all-zero buffer says what last wrote it (#14).
+                                    let zeros = ok && w.iter().all(|&b| b == 0) && crate::write_log::on();
+                                    let zw = if zeros { format!(":zw={}", crate::write_log::around(addr, u64::from(size))) } else { String::new() };
+                                    format!("{slot}.{k}=placed:buf:{addr:#x}+{size}:desc{:?}:{}{zw}", if let View::Placed(_, _, d) = &v { &d[..10] } else { &[][..] }, if ok { words.join(",") } else { "unreadable".into() })
                                 }
                                 _ => format!("{slot}.{k}=placed:buf"),
                             },
@@ -4402,9 +4405,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::Copy { dst, src, len } => {
                 p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
+                crate::write_log::note("gpu-copy", *dst, *len as u64);
             }
             Cmd::Fill { dst, len, .. } => {
                 let r = self.resolve_or_alias(*dst, *len as u64)?;
+                crate::write_log::note("gpu-fill", *dst, *len as u64);
                 if self.backend.traces_fills() {
                     self.backend.note_fill(r.1, self.describe_title(*dst, *len));
                 }
