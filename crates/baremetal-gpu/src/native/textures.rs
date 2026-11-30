@@ -68,13 +68,16 @@ pub(super) mod switch {
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
+    /// Follow exact texture indices loaded from raw table SRVs using draw constants.
+    pub const TABLE_TEXTURE_INDICES: u32 = 64;
+    const NAMES: [(&str, u32); 7] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+        ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
     ];
 
     #[cfg(test)]
