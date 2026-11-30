@@ -1317,8 +1317,10 @@ pub struct Tracked<B: ResourceBackend> {
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
-    /// and UAV textures that GPU passes may write). Clear bits sit at zero in the fresh host
-    /// texture, so all-zero fine mips of streamed textures skip detile and `upload_texture`.
+    /// and UAV textures that GPU passes may write, and for a sampled texture handed back to the
+    /// CPU after the GPU wrote it: [`Title::follow_memory`], [`Title::cpu_wrote_texture`]). Clear
+    /// bits sit at zero in the fresh host texture, so all-zero fine mips of streamed textures skip
+    /// detile and `upload_texture`.
     uploaded_mips: u32,
     /// Submission serial (`Title::sync_serial`) through which its memory is probed at submission
     /// rather than left to the scanner (0: cold; `u64::MAX`: until its first write,

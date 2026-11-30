@@ -2761,8 +2761,8 @@ the GPU wrote its levels. With `BAREMETAL_BARRIER_OWNERSHIP=1`, an `Unmap` with 
 (`cpu_wrote_texture(.., true)`) gave a sampled texture back to title memory with `uploaded_mips`
 still 0. The blank-texture shortcut in `Job::read` and the zero-mip skip in `detile_changed` then
 dropped the zeros the CPU wrote, and the old GPU texels stayed. That branch now sets `u32::MAX`, as
-`follow_memory` (the `Map` path) does. Test: `native::textures::barrier_ownership_tests::unmap_of_a_gpu_written_texture_uploads_its_zero_levels`
-(the `Recording` backend now records texture uploads).
+`follow_memory` (the `Map` path) does. The `Recording` backend now records texture uploads. Test:
+`native::textures::barrier_ownership_tests::unmap_of_a_gpu_written_texture_uploads_its_zero_levels`.
 
 ## Exact Wave64 pair lookups for selects and carry-ins (#13, #12)
 
