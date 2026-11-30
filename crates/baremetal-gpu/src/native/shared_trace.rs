@@ -21,8 +21,8 @@
 //!
 //! `rv` (#14): the first 4 KiB at each root view of those dispatches (label `r<parameter>`).
 //! `SHAREDSTATICW present=<n> kind=<kind> prog=<program> count=<n> range=<addr>+<len> off=<..>
-//! end=<..>`: GPU copies and unordered-access buffers that wrote into a `1.4` or `1.3` range of 1 KiB or more (the
-//! meshlets and indices of the beam's `3ca7b326` and `8bb97616`) the last summed present saw.
+//! end=<..>`: GPU copies and unordered-access buffers that wrote into a `1.4` range of 4 KiB or more (the meshlets and
+//! indices of the beam's `3ca7b326`) the last summed present saw.
 //!
 //! `sk` (#14, the beam): the skinned positions a character mesh program reads. Its table entry
 //! `1.0` holds at dword 0x54 an offset (low 24 bits, in 16 bytes) into `0.33` or `0.84` (bits
@@ -113,8 +113,9 @@ static GLOBALS: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 /// buffer, lowest offset and highest end.
 static WRITERS: Mutex<BTreeMap<(&'static str, String, String), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 
-/// The `1.4` and `1.3` ranges of 1 KiB or more the last summed present saw (address, bytes):
-/// the meshlets and indices of `3ca7b326` and `8bb97616`.
+/// The `1.4` ranges of 4 KiB or more the last summed present saw (address, bytes): the meshlets
+/// and indices of `3ca7b326` (smaller ones are other programs' constants, which the title writes
+/// with masked stores that Rosetta cannot resume when they fault).
 static STATICS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// GPU work writing into one of [`STATICS`] since the last summed present: (kind, program,
 /// range) -> count, lowest offset and highest end.
@@ -672,7 +673,7 @@ pub(super) fn present(t: &mut MetalTitle) {
         for ((kind, prog, (base, size)), (count, lo, hi)) in std::mem::take(&mut *STATIC_WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
             eprintln!("SHAREDSTATICW present={n} kind={kind} prog={prog} count={count} range={base:#x}+{size} off={lo:#x} end={hi:#x}");
         }
-        *STATICS.lock().unwrap_or_else(|e| e.into_inner()) = ranges.iter().filter(|((_, l), r)| (r.label == "1.4" || r.label == "1.3") && *l >= 1024).map(|(k, _)| *k).collect();
+        *STATICS.lock().unwrap_or_else(|e| e.into_inner()) = ranges.iter().filter(|((_, l), r)| r.label == "1.4" && *l >= 4096).map(|(k, _)| *k).collect();
         eprintln!("SHAREDSLOTS present={n} sk_ranges={read_slots} with_writer={written_read} writer_slots={}", slots.len());
         eprintln!("SHAREDWATCHSUM present={n} unprotected={} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", UNPROTECTED.load(Ordering::Relaxed), faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
         eprintln!(
