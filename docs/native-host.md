@@ -2532,6 +2532,11 @@ Two title pages, mapped for real at a title address from pool pages 2 then 1, ho
 the page boundary. A compute shader reads them through a heap view: it now gets them, and was
 refused the view before.
 
+When the GPU observer holds a released pool, XMem places its mapping in the held-pool table
+before notifying the observer (#528). If the GPU has already finished with the pool, its
+acknowledgement can remove the mapping as soon as the notification arrives. Recording the hold
+after notification could leave an acknowledged pool mapped for the rest of the run.
+
 What a wrap costs: it shows the title's own physical pages, so it adds no memory to the process
 and takes no process address space (Metal gives it a GPU address range of its size). Measured on a
 174 MiB view of title pages mapped in descending pool order (a local test): the process footprint
