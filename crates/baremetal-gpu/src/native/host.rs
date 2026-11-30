@@ -496,14 +496,16 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
         tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), own_details = ?crate::write_log::details(lo, hi - lo), views = ?std::iter::once(crate::write_log::describe(lo)).chain(alias_pairs.iter().filter(|&&(p, _)| p == lo & !0xffff).map(|&(p, o)| crate::write_log::describe(o + (lo - p)))).collect::<Vec<_>>(), ?aliases, ?alias_writes, stores, sites, "stable asset bytes went to zero");
         // `BAREMETAL_TRACE_ASSET_ZEROING_PASS=1` (with `BAREMETAL_TRACE_PASSES=<dir>,0,<n>` and
         // `BAREMETAL_TRACE_PASSES_KEY=1`): a small zeroing (the 400-byte kind) opens a pass-trace
-        // window at the next present, at most three times, so a writer that runs again each frame
-        // shows in its `wr=` listings.
-        static PASS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // window at the next present, at most three times (or the number the switch gives, when
+        // more than 1), so a writer that runs again each frame shows in its `wr=` listings.
+        static PASS_ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if zeroed.len() <= 4
-            && *PASS_ON.get_or_init(|| env_set!("BAREMETAL_TRACE_ASSET_ZEROING_PASS"))
-            && OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
-        {
+        let windows = *PASS_ON.get_or_init(|| match std::env::var("BAREMETAL_TRACE_ASSET_ZEROING_PASS").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(0) | None => 0,
+            Some(1) => 3,
+            Some(n) => n,
+        });
+        if zeroed.len() <= 4 && OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < windows {
             super::glue::pass_key();
         }
     }
@@ -4053,6 +4055,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     let lead = w.iter().take_while(|&&b| b == 0).count();
                                     let zeros = ok && lead >= 64 && crate::write_log::on();
                                     let zw = if zeros { format!(":zlead={lead}:zw={}", crate::write_log::around(addr, lead as u64)) } else { String::new() };
+                                    // A lead of 400 bytes or so (#14's broken geometry): once per address, what
+                                    // reached those bytes at their own address and at every other title address
+                                    // showing them (DirectStorage requests, page mappings), and who made each view.
+                                    if zeros && lead >= 0x180 {
+                                        static TOLD: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                                        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !told.contains(&addr) && told.len() < 256 {
+                                            told.push(addr);
+                                            drop(told);
+                                            let len = lead as u64;
+                                            let pairs = crate::write_log::aliases(addr, len);
+                                            let through: Vec<String> = pairs
+                                                .iter()
+                                                .take(8)
+                                                .filter_map(|&(page, other)| {
+                                                    let (from, to) = (addr.max(page), (addr + len).min(page + 0x10000));
+                                                    (from < to).then(|| {
+                                                        let at = other + (from - page);
+                                                        format!("{at:#x}+{:#x}: {} {:?} [{}]", to - from, crate::write_log::around(at, to - from), crate::write_log::details(at, to - from), crate::write_log::describe(at))
+                                                    })
+                                                })
+                                                .collect();
+                                            tracing::warn!(
+                                                view = format!("{slot}.{k}"),
+                                                at = format!("{addr:#x}+{size:#x}"),
+                                                lead,
+                                                own = ?crate::write_log::details(addr, len),
+                                                own_view = %crate::write_log::describe(addr),
+                                                ?through,
+                                                frame = crate::frame::current(),
+                                                "a listed buffer view starts with 400 or more zero bytes (#14)"
+                                            );
+                                        }
+                                    }
                                     format!("{slot}.{k}=placed:buf:{addr:#x}+{size}:desc{:?}:{}{zw}", if let View::Placed(_, _, d) = &v { &d[..10] } else { &[][..] }, if ok { words.join(",") } else { "unreadable".into() })
                                 }
                                 _ => format!("{slot}.{k}=placed:buf"),
