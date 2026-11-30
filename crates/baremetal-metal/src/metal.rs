@@ -443,6 +443,12 @@ pub fn image_atomics_64() -> bool {
     *HAS.get_or_init(|| MTLCreateSystemDefaultDevice().is_some_and(|d| d.supportsFamily(MTLGPUFamily::Apple8)))
 }
 
+/// Whether the default GPU has raster order groups: pixels that overlap at a rasterizer-ordered
+/// view run one after another.
+pub fn raster_order_groups() -> bool {
+    MTLCreateSystemDefaultDevice().is_some_and(|d| d.areRasterOrderGroupsSupported())
+}
+
 fn sets_supported(dev: &Dev) -> bool {
     dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:))
 }
@@ -914,6 +920,47 @@ impl ComputeBackend for Metal {
             resident: Default::default(),
             views: Default::default(),
         })
+    }
+
+    fn wrap_title_memory_tracked(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
+        let done = released.clone();
+        // Wait-free signal only: the deallocator can run on a Metal GCD thread, so it must never
+        // take host locks or invoke title allocators.
+        let dealloc = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            done.store(true, Ordering::Release);
+        });
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped until `released` becomes true.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    Some(&dealloc),
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Short-lived host buffers stay encoder-named instead of joining the queue pool set,
+            // so each command buffer retains the allocation directly and `Buffer::drop` never
+            // mutates `pool_set` while prior work is still in flight.
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
+    }
+
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
     }
 
     fn wrap_title_span(&self, len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(Buffer, *mut u8), String> {
