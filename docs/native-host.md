@@ -2713,6 +2713,12 @@ and title tests' `pool` helpers now refuse an id that another test already took
 (`take_pool_id` in `native/tests.rs`). Test:
 `a_panic_in_an_open_compute_encoder_reports_its_own_message`.
 
+The present's render encoder (`present.rs`) had no guard, and its copy pipeline was made inside
+the encoder. A pipeline that failed (an unexpected drawable format, the first HDR pipeline)
+returned with the encoder open, and Metal aborted the process (#477). The pipelines are now made
+before the encoder, and the encoder is held in the same `Encoding` guard. Test:
+`a_present_whose_pipeline_fails_returns_the_error`.
+
 ## Reverb and convolution DSP (`chad.dll`), a CPU fallback (`BAREMETAL_GUESS_DSP=1`)
 
 The title's audio DSP coprocessor convolves blocks of float samples with an impulse response
