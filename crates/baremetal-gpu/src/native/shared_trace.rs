@@ -380,7 +380,7 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
         }
     }
     note_writes("draw", prog, root, &bufs);
-    note_entries(t, &format!("draw:{prog}"), root, &limits, None);
+    note_entries(t, &format!("draw:{prog}"), root, &limits, &bufs, None);
     let read = |addr: u64, len: u64| -> Option<Vec<u8>> {
         let at = t.host.resolve(addr, len).ok()?.1;
         let mut b = vec![0u8; len as usize];
@@ -488,8 +488,8 @@ pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8
         let prog = hashes.first().map_or("?", |h| short(h));
         frame_prog(prog);
         let named = c.writers.iter().any(|w| w.starts_with(prog) || prog.starts_with(w.as_str()));
-        note_entries(t, &format!("cs:{prog}"), l.list.compute_args(), entries.unwrap_or_default(), named.then_some(how));
         let bufs = t.host.table_buffers(l.list.compute_args(), entries.unwrap_or_default());
+        note_entries(t, &format!("cs:{prog}"), l.list.compute_args(), entries.unwrap_or_default(), &bufs, named.then_some(how));
         if note_writes("cs", prog, l.list.compute_args(), &bufs) {
             note_slots(prog, &bufs);
         }
@@ -507,26 +507,43 @@ pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8
     }
 }
 
-/// `SHAREDDISP` / `SHAREDREUSE` (#14): the last user of each descriptor heap entry a traced
-/// dispatch or G-buffer draw named, by the entry's address: who, its 12-byte record then, frame.
-static ENTRY_USERS: Mutex<Option<HashMap<u64, (String, [u8; 12], u64)>>> = Mutex::new(None);
-
-/// The table entries `root` names (`limits` as [`super::host::NativeHost::table_buffers`] takes
-/// them) by heap entry address: logged per dispatch as `SHAREDDISP` when `how` is given (a named
-/// writer: grid, root slots, each entry's record and range, `HIT` where it covers a `1.4` range,
-/// and dwords 0x78..0xb0 of each `.0` entry), and `SHAREDREUSE` when an entry holds another record
-/// than its last user saw at most 3 frames before (the GPU heap entry is one for all work in
-/// flight: a later write shows to work recorded before it that has not run yet).
-fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], limits: &[(u8, usize)], how: Option<&str>) {
+/// `SHAREDDISP` (#14): for a named writer (`how` given), per dispatch its grid, root slots and
+/// each table entry (heap entry address, 12-byte record, range, `HIT` where it covers a `1.4`
+/// range, dwords 0x78..0xb0 of each `.0` entry). For every compute dispatch, its unordered-access
+/// entries go to [`PENDING`]; for a G-buffer draw, its `.4` records to [`DRAW_RECS`].
+fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], limits: &[(u8, usize)], bufs: &[(String, bool, u64, u64)], how: Option<&str>) {
     use super::list::Root;
     let frame = crate::frame::current();
     let step = u64::from(crate::descriptor::increment(0).unwrap_or(32));
-    let bufs = t.host.table_buffers(root, limits);
+    let draw = who.starts_with("draw:");
+    let entry = |slot: usize, k: u64| match root.get(slot) {
+        Some(Some(Root::Table(h, at))) => Some(h.start + (*at as u64 + k) * step),
+        _ => None,
+    };
+    let record = |ea: u64| {
+        let mut rec = [0u8; 12];
+        super::safe_read(ea as *const u8, &mut rec).then_some(rec)
+    };
+    if how.is_none() {
+        for (label, uav, _, _) in bufs {
+            if (draw && !label.ends_with(".4")) || (!draw && !uav) {
+                continue;
+            }
+            let Some((slot, k)) = label.split_once('.').and_then(|(s, k)| Some((s.parse().ok()?, k.parse().ok()?))) else { continue };
+            let Some(ea) = entry(slot, k) else { continue };
+            let Some(rec) = record(ea) else { continue };
+            let b = bufs.iter().find(|b| &b.0 == label).unwrap();
+            let me = format!("{who}:{label}:{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3);
+            if draw {
+                DRAW_RECS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(rec, me);
+            } else {
+                PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (me, rec, baremetal_platform::watch::ticks(), frame));
+            }
+        }
+        return;
+    }
     let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut users = ENTRY_USERS.lock().unwrap_or_else(|e| e.into_inner());
-    let users = users.get_or_insert_default();
     let (mut slots, mut list) = (Vec::new(), Vec::new());
-    static REUSES: AtomicU64 = AtomicU64::new(0);
     for (slot, r) in root.iter().enumerate() {
         match r {
             Some(Root::Constants(c)) => slots.push(format!("{slot}=C[{}]", c.iter().map(|v| format!("{v:x}")).collect::<Vec<_>>().join(" "))),
@@ -536,49 +553,31 @@ fn note_entries(t: &MetalTitle, who: &str, root: &[Option<super::list::Root<bare
                 let n = limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 });
                 for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
                     let ea = h.start + (*at as u64 + k) * step;
-                    let mut rec = [0u8; 12];
-                    if !super::safe_read(ea as *const u8, &mut rec) {
-                        continue;
-                    }
+                    let Some(rec) = record(ea) else { continue };
                     let label = format!("{slot}.{k}");
                     let b = bufs.iter().find(|b| b.0 == label);
-                    let me = format!("{who}:{label}:{}", b.map_or("-".to_string(), |b| format!("{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3)));
-                    if let Some((prev, prec, pf)) = users.get(&ea)
-                        && *prec != rec
-                        && frame.saturating_sub(*pf) <= 3
-                        && how.is_some()
-                        && REUSES.fetch_add(1, Ordering::Relaxed) < 20_000
+                    let range = b.map_or("-".to_string(), |b| format!("{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3));
+                    if b.is_some_and(|b| b.1) {
+                        PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (format!("{who}:{label}:{range}"), rec, baremetal_platform::watch::ticks(), frame));
+                    }
+                    let hit = b.and_then(|b| statics.iter().find(|&&(a, l)| b.2 < a + l && b.2 + b.3 > a)).map_or(String::new(), |(a, l)| format!(":HIT{a:#x}+{l}"));
+                    let mut cb = String::new();
+                    if let Some(b) = b.filter(|b| k == 0 && !b.1 && b.3 >= 0xb0)
+                        && let Ok((_, p)) = t.host.resolve(b.2, 0xb0)
                     {
-                        eprintln!("SHAREDREUSE frame={frame} entry={ea:#x} now={me} rec={} before={prev} rec={} frame={pf}", hex(&rec), hex(prec));
-                    }
-                    if who.starts_with("cs:") && b.is_some_and(|b| b.1) {
-                        PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ea, (me.clone(), rec, baremetal_platform::watch::ticks(), frame));
-                    }
-                    if who.starts_with("draw:") && label.ends_with(".4") {
-                        DRAW_RECS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(rec, me.clone());
-                    }
-                    users.insert(ea, (me, rec, frame));
-                    if how.is_some() {
-                        let hit = b.and_then(|b| statics.iter().find(|&&(a, l)| b.2 < a + l && b.2 + b.3 > a)).map_or(String::new(), |(a, l)| format!(":HIT{a:#x}+{l}"));
-                        let mut cb = String::new();
-                        if let Some(b) = b.filter(|b| k == 0 && !b.1 && b.3 >= 0xb0)
-                            && let Ok((_, p)) = t.host.resolve(b.2, 0xb0)
-                        {
-                            let mut w = [0u8; 0x38];
-                            if super::safe_read(unsafe { p.add(0x78) }, &mut w) {
-                                cb = format!(":cb78[{}]", w.chunks(4).map(|c| format!("{:x}", u32::from_le_bytes(c.try_into().unwrap()))).collect::<Vec<_>>().join(" "));
-                            }
+                        let mut w = [0u8; 0x38];
+                        // SAFETY: inside the resolved 0xb0 bytes; read through safe_read.
+                        if super::safe_read(unsafe { p.add(0x78) }, &mut w) {
+                            cb = format!(":cb78[{}]", w.chunks(4).map(|c| format!("{:x}", u32::from_le_bytes(c.try_into().unwrap()))).collect::<Vec<_>>().join(" "));
                         }
-                        list.push(format!("{label}@{ea:#x}:rec={}:{}{hit}{cb}", hex(&rec), b.map_or("-".to_string(), |b| format!("{}{:#x}+{}", if b.1 { "uav" } else { "srv" }, b.2, b.3))));
                     }
+                    list.push(format!("{label}@{ea:#x}:rec={}:{range}{hit}{cb}", hex(&rec)));
                 }
             }
             None => {}
         }
     }
-    if let Some(how) = how {
-        eprintln!("SHAREDDISP frame={frame} prog={who} how={how} root={} entries={}", slots.join(","), list.join(","));
-    }
+    eprintln!("SHAREDDISP frame={frame} prog={who} how={} root={} entries={}", how.unwrap_or("-"), slots.join(","), list.join(","));
 }
 
 /// Compute unordered-access entries recorded in the last 3 frames: entry address -> who, record,
@@ -598,7 +597,13 @@ pub(super) fn entry_written(entry: u64, record: [u8; 12], idle: &dyn Fn() -> boo
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(p) = p.as_mut() else { return };
     let frame = crate::frame::current();
-    p.retain(|_, v| frame.saturating_sub(v.3) <= 3);
+    static PRUNED: AtomicU64 = AtomicU64::new(0);
+    if PRUNED.swap(frame, Ordering::Relaxed) != frame {
+        p.retain(|_, v| frame.saturating_sub(v.3) <= 3);
+    }
+    if p.get(&entry).is_some_and(|v| frame.saturating_sub(v.3) > 3) {
+        return;
+    }
     let Some((who, rec, at, f)) = p.get(&entry).cloned() else { return };
     if rec == record {
         return;
