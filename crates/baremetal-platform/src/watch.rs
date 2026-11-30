@@ -224,6 +224,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static IMAGE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 static SITES_SEEN: Sites<SITES> = Sites::new();
+/// Stores into watched ranges from outside the image, by raw instruction address.
+static OUTSIDE_SEEN: Sites<SITES> = Sites::new();
 
 /// The title image, whose instructions count as store sites (from the loader, at the start).
 pub fn set_image(base: usize, len: usize) {
@@ -250,9 +252,17 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
     let (mut a, mut b) = ([(0, 0); RANGES], [(0, 0); RANGES]);
     let (na, nb) = read_both(&TABLES, &CURRENT, &mut a, &mut b);
     let ranges = a[..na].iter().chain(&b[..nb]).copied();
+    let inside = a[..na].iter().chain(&b[..nb]).any(|&(s, e)| (s..e).contains(&addr));
     let at = match classify(addr, rip, ranges, image, page) {
         Fault::NotOurs => return false,
-        Fault::Open { page } => page,
+        Fault::Open { page } => {
+            // A store into a watched range by code outside the image (a title DLL, or the host):
+            // kept by its raw instruction address (`outside_sites`).
+            if inside {
+                OUTSIDE_SEEN.add(rip as u64);
+            }
+            page
+        }
         Fault::Count { page, site } => {
             SITES_SEEN.add(site);
             page
@@ -287,7 +297,13 @@ pub fn watch(ranges: &[(usize, usize)]) {
     for &r in ranges {
         let p = pages(r);
         // SAFETY: the caller's read-write memory; a write to it faults and reopens its page.
-        unsafe { set(p.start, p.end - p.start, READ) };
+        // A range with unmapped pages fails as a whole: then each page that can be is protected.
+        if !unsafe { set(p.start, p.end - p.start, READ) } {
+            for at in p.step_by(page) {
+                // SAFETY: as above, one page.
+                unsafe { set(at, page, READ) };
+            }
+        }
     }
     // Only now, with both tables readable, the pages the new ranges leave out.
     for &r in old.iter().filter(|r| !ranges.contains(r)) {
@@ -307,6 +323,12 @@ pub fn watch(ranges: &[(usize, usize)]) {
 /// could not hold.
 pub fn sites() -> (Vec<(u64, u64)>, u64) {
     (SITES_SEEN.sorted(), SITES_SEEN.overflow())
+}
+
+/// Stores into a watched range by instructions outside the image (raw addresses: a title DLL's
+/// code or the host's), most first, and those the full table could not hold.
+pub fn outside_sites() -> (Vec<(u64, u64)>, u64) {
+    (OUTSIDE_SEEN.sorted(), OUTSIDE_SEEN.overflow())
 }
 
 #[cfg(test)]

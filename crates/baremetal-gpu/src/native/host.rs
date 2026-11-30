@@ -386,7 +386,8 @@ fn watch_asset_zeroing(name: &str, root: u64) {
         let from = was.as_ref().map_or(0, |w| w.0);
         let sites = if sites_on {
             let (all, overflow) = baremetal_platform::watch::sites();
-            format!("{:x?} overflow {overflow}", &all[..all.len().min(16)])
+            let (out, out_overflow) = baremetal_platform::watch::outside_sites();
+            format!("image {:x?} overflow {overflow}; outside {:x?} overflow {out_overflow}", &all[..all.len().min(16)], &out[..out.len().min(16)])
         } else {
             String::new()
         };
