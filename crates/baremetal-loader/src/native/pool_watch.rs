@@ -45,15 +45,13 @@ const RING: usize = 4096;
 /// Threads that can be between a write fault and its step at once.
 const PENDING: usize = 128;
 
-/// One ring entry: its state, and the write it holds, which only the claimant of the state
-/// (a fault's thread from 1 to 3, the reader at 3) touches.
+/// One ring entry: its state, and the write it holds. Only the thread that claimed the entry
+/// through `state` borrows `write`: a fault's thread from 1 to 3, the reader at 3.
 struct Hit {
     /// 0 free, 1 being written, 2 fault taken (waiting for the step), 3 done.
     state: AtomicU32,
     write: UnsafeCell<Seen>,
 }
-// SAFETY: `write` is borrowed only by the thread that claimed the entry through `state`.
-unsafe impl Sync for Hit {}
 
 /// One write, as the signal handler saw it.
 #[repr(C)]
@@ -557,7 +555,7 @@ mod tests {
 
     /// Threads faulting at once each claim their own ring entry (the claim is the state's CAS;
     /// the entry's write is borrowed only after it) while the reader drains: no write is lost or
-    /// filed twice.
+    /// filed twice. Fewer writes per word than [`KEPT`], so a write filed twice is not trimmed.
     #[test]
     fn writes_of_threads_faulting_at_once_are_each_kept_once() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -565,10 +563,12 @@ mod tests {
         // SAFETY: fresh memory of this test's.
         let p = unsafe { mem::alloc(None, page, Protect::READ_WRITE) }.unwrap() as usize;
         arm(p, p + 0x100);
+        const WRITES: usize = 3;
+        const { assert!(WRITES < KEPT) };
         let threads: Vec<_> = (0..8)
             .map(|t| {
                 std::thread::spawn(move || {
-                    for _ in 0..KEPT {
+                    for _ in 0..WRITES {
                         // Made-up registers, as in the tests above.
                         let mut regs = [0u64; 21];
                         regs[T_RIP] = 0x1000;
@@ -585,10 +585,14 @@ mod tests {
         let ports: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         for (t, port) in ports.into_iter().enumerate() {
             let h = history(p + 8 * t);
-            assert_eq!(h.len(), KEPT, "thread {t}'s writes");
+            assert_eq!(h.len(), WRITES, "thread {t}'s writes, each once");
             assert!(
                 h.iter().all(|w| w.port == port),
                 "thread {t}'s writes name it"
+            );
+            assert!(
+                h.windows(2).all(|w| w[0].time < w[1].time),
+                "thread {t}'s writes are distinct"
             );
         }
         disarm();
