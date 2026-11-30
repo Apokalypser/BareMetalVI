@@ -298,6 +298,7 @@ fn pool_may_go(mark: Option<u64>, done: impl FnOnce(u64) -> bool) -> bool {
 /// reads all zero is logged with the frames between and what `crate::write_log` has for its bytes
 /// (with `BAREMETAL_TRACE_WRITE_LOG`), at most 256 lines: the frame a character's geometry was
 /// overwritten with zeros, and whether a host path wrote it.
+#[cfg(target_os = "macos")]
 fn watch_asset_zeroing(name: &str, root: u64) {
     static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
@@ -363,7 +364,31 @@ fn watch_asset_zeroing(name: &str, root: u64) {
             String::new()
         };
         let first = root + zeroed[0];
-        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), from_frame = from, to_frame = frame, writes = %crate::write_log::around(first, 16), sites, "stable asset bytes went to zero");
+        // The zero run around the first zeroed sample, in 16-byte steps (at most 4 KiB each way).
+        let zero16 = |at: u64| {
+            let mut b = [0u8; 16];
+            super::safe_read(at as *const u8, &mut b) && b.iter().all(|&x| x == 0)
+        };
+        let (mut lo, mut hi) = (first, first + 16);
+        while first - lo < 4096 && lo >= 16 && zero16(lo - 16) {
+            lo -= 16;
+        }
+        while hi - first < 4096 && zero16(hi) {
+            hi += 16;
+        }
+        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), sites, "stable asset bytes went to zero");
+        // `BAREMETAL_TRACE_ASSET_ZEROING_PASS=1` (with `BAREMETAL_TRACE_PASSES=<dir>,0,<n>` and
+        // `BAREMETAL_TRACE_PASSES_KEY=1`): a small zeroing (the 400-byte kind) opens a pass-trace
+        // window at the next present, at most three times, so a writer that runs again each frame
+        // shows in its `wr=` listings.
+        static PASS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if zeroed.len() <= 4
+            && *PASS_ON.get_or_init(|| env_set!("BAREMETAL_TRACE_ASSET_ZEROING_PASS"))
+            && OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+        {
+            super::glue::pass_key();
+        }
     }
     seen.insert(root, (frame, now));
 }
@@ -3197,6 +3222,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
                         if u.dword == 0 {
+                            #[cfg(target_os = "macos")]
                             watch_asset_zeroing(&b.name, *a);
                         }
                         if u.dword == 0 && super::silent::on() {

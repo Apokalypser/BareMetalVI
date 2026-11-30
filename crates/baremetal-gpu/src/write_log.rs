@@ -19,10 +19,13 @@ static LOG: Mutex<Option<HashMap<u64, VecDeque<Write>>>> = Mutex::new(None);
 
 /// Writes into physical pages by their (pool, page) key, whatever address shows them now:
 /// (kind, frame).
-static PAGES: Mutex<Option<HashMap<(usize, usize), VecDeque<(&'static str, u64)>>>> = Mutex::new(None);
+/// A physical page's key: (pool, page index).
+type PageKey = (usize, usize);
+type PageWrites = HashMap<PageKey, VecDeque<(&'static str, u64)>>;
+static PAGES: Mutex<Option<PageWrites>> = Mutex::new(None);
 
 /// The (pool, page) key a title address shows, set by the runtime (`xmem_physical::slice_key_at`).
-static KEY_AT: OnceLock<fn(usize) -> Option<(usize, usize)>> = OnceLock::new();
+static KEY_AT: OnceLock<fn(usize) -> Option<PageKey>> = OnceLock::new();
 
 /// Sets how a title address is turned into the physical page it shows.
 pub fn set_page_key_lookup(lookup: fn(usize) -> Option<(usize, usize)>) {
