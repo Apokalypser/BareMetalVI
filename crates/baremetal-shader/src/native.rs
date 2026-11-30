@@ -759,20 +759,38 @@ pub const COMPUTE_RESERVED_USER_DATA: u32 = 4;
 /// `Num32BitValues`, a root CBV, SRV or UAV 2 (its address). `None` for a blob [`rts0`] does not
 /// read, a parameter it cannot read, or a parameter of another type.
 pub fn root_signature_dwords(blob: &[u8]) -> Option<u32> {
+    root_parameters(blob)?.iter().try_fold(0u32, |sum, p| sum.checked_add(p.dwords))
+}
+
+/// One parameter of a root signature blob, as [`root_parameters`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootParameter {
+    /// `D3D12_SHADER_VISIBILITY` (0 is ALL).
+    pub visibility: u32,
+    /// The user-data dwords it takes, as [`root_signature_dwords`] counts them.
+    pub dwords: u32,
+}
+
+/// The parameters of a root signature blob, in order: the one reader behind
+/// [`root_signature_dwords`] and [`graphics_heaps`]. `None` as for [`root_signature_dwords`].
+pub(crate) fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
     let rts0 = rts0(blob)?;
     let word = |at: usize| u32_at(rts0, at).ok();
     let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
-    (0..count).try_fold(0u32, |sum, i| {
-        let param = at.checked_add(12 * i)?;
-        let dwords = match word(param)? {
-            0 => 1,
-            // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: register, space, Num32BitValues.
-            1 => word((word(param + 8)? as usize).checked_add(8)?)?,
-            2..=4 => 2,
-            _ => return None,
-        };
-        sum.checked_add(dwords)
-    })
+    (0..count)
+        .map(|i| {
+            // Each parameter: type, visibility, offset of its body.
+            let param = at.checked_add(12 * i)?;
+            let dwords = match word(param)? {
+                0 => 1,
+                // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: register, space, Num32BitValues.
+                1 => word((word(param + 8)? as usize).checked_add(8)?)?,
+                2..=4 => 2,
+                _ => return None,
+            };
+            Some(RootParameter { visibility: word(param + 4)?, dwords })
+        })
+        .collect()
 }
 
 /// The user-data dwords in which a root signature with `flags` passes its descriptor heaps'
@@ -840,30 +858,6 @@ pub(crate) fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
         .collect()
 }
 
-/// For each root parameter of a root signature blob, the user-data dwords it takes: 1 for a
-/// descriptor table, 2 for a root CBV, SRV or UAV (an address), `Num32BitValues` for root
-/// constants (1 to 64). `None` if the blob does not read as `RTS0` or a parameter is of another
-/// type.
-pub(crate) fn root_parameter_dwords(blob: &[u8]) -> Option<Vec<u32>> {
-    let rts0 = rts0(blob)?;
-    let word = |at: usize| u32_at(rts0, at).ok();
-    let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
-    (0..count)
-        .map(|i| {
-            let param = at.checked_add(12 * i)?;
-            match word(param)? {
-                0 => Some(1),
-                1 => {
-                    let values = word((word(param + 8)? as usize).checked_add(8)?)?;
-                    (1..=64).contains(&values).then_some(values)
-                }
-                2..=4 => Some(2),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
 /// The user-data dwords of a guessed graphics program (vertex, mesh or pixel) before its root
 /// parameters': user data 8 (s8 of a vertex or pixel program, s16 of a mesh program). Observed:
 /// every metadata record of the 18,697 guessed graphics containers with records in a corpus
@@ -875,30 +869,36 @@ pub const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
 /// ([`flagged_heaps`]), as user-data dwords: right after the root parameters, which start at
 /// [`GRAPHICS_RESERVED_USER_DATA`]. None unless every metadata record of `layout` sits where the
 /// root signature lays its parameter out from there (each record's dword is 8 plus the dwords of
-/// the parameters before its slot), and the heaps end the program's user SGPRs: `user_sgprs` when
-/// the register image gives them (a pixel program's, [`crate::emit::graphics::ps_user_sgprs`]);
-/// else, for a vertex or mesh program, they are taken to (at most 32).
+/// the parameters before its slot), every parameter is visible to all stages, and the heaps end
+/// the program's user SGPRs: `user_sgprs` when the register image gives them (a pixel program's,
+/// [`crate::emit::graphics::ps_user_sgprs`]); else, for a vertex or mesh program, they are taken
+/// to (at most 32).
 ///
 /// Guess, the graphics side of [`flagged_heaps`]. Observed on that corpus: every pixel program's
 /// user SGPR count (9,959) is 8 plus its root signature's parameter dwords plus one per flagged
-/// heap, and so is a vertex or mesh program's, read the same way from another word of the
-/// register image (+0x64 of an image of kind 6, all 11,831; +0x3c of one of kind 4, all 9,968,
-/// which is also the pixel program's word there); every heap inferred from its use (`hi == 0`;
-/// 20,962 in vertex, mesh and pixel programs) sits where this places it; no counterexample.
+/// heap, and every heap inferred from its use (`hi == 0`; 20,962: 13,523 in pixel programs, 6,880
+/// in mesh programs, 559 in vertex programs) sits where this places it; no counterexample. A
+/// vertex or mesh program's own user SGPR count is not known (the register image words that
+/// matched it are copies of the pixel program's, which shares the root signature), so for those
+/// the placement rests on the heaps inferred from use alone. Every parameter in that corpus was
+/// visible to all stages: how the console lays out one visible to some stages only is not known,
+/// so such a root signature places nothing.
 pub(crate) fn graphics_heaps(blob: &[u8], layout: &[RootParam], user_sgprs: Option<u8>) -> Vec<(u8, RootType)> {
-    let (Some(flags), Some(dwords), Some(each)) =
-        (root_signature_flags(blob), root_signature_dwords(blob), root_parameter_dwords(blob))
-    else {
+    let (Some(flags), Some(params)) = (root_signature_flags(blob), root_parameters(blob)) else {
         return Vec::new();
     };
+    if params.iter().any(|p| p.visibility != 0) {
+        return Vec::new();
+    }
     let laid = |p: &RootParam| {
-        each.get(..usize::from(p.slot)).is_some_and(|before| {
-            u32::from(p.user_data) == GRAPHICS_RESERVED_USER_DATA + before.iter().sum::<u32>()
+        params.get(..usize::from(p.slot)).is_some_and(|before| {
+            u32::from(p.user_data) == GRAPHICS_RESERVED_USER_DATA + before.iter().map(|q| q.dwords).sum::<u32>()
         })
     };
     if !layout.iter().all(laid) {
         return Vec::new();
     }
+    let Some(dwords) = root_signature_dwords(blob) else { return Vec::new() };
     let params_end = GRAPHICS_RESERVED_USER_DATA + dwords;
     let heaps = u32::from(flags & ROOT_RESOURCE_HEAP_INDEXED != 0) + u32::from(flags & ROOT_SAMPLER_HEAP_INDEXED != 0);
     let user_sgprs = match user_sgprs {
@@ -2280,6 +2280,12 @@ pub(crate) mod tests {
         assert_eq!(graphics_heaps(&wide, &[param(Constants, 8, 0, 30)], None), []);
         assert_eq!(graphics_heaps(&[], &layout, None), []);
         assert_eq!(graphics_heaps(&[7; 24], &layout, None), []);
+        // A parameter visible to one stage only (the table of slot 2, to the pixel stage, 5):
+        // how the console lays those out is not known, so nothing is placed.
+        let mut pixel_only = root(2, 0x400);
+        let at = 24 + 12 * 2 + 4;
+        pixel_only[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(graphics_heaps(&pixel_only, &layout, None), []);
     }
 
     /// A root signature's parameters take a dword per table, their values' count per root
