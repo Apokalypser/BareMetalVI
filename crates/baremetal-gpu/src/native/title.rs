@@ -727,6 +727,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
+                    #[cfg(target_os = "macos")]
+                    super::shared_trace::committed(queue, refs.len(), host.backend.work_mark(), &|m| host.backend.work_done(m));
                     back.submitted(host, textures, ours);
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;

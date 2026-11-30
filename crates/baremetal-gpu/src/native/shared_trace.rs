@@ -18,6 +18,19 @@
 //!
 //! `BAREMETAL_TRACE_SHARED_DUMP=<dir>,<label>[,<label>...]` also writes each range of those labels
 //! (4 MiB or less) whose hash is new to it, as `<dir>/p<present>_<label>_<address>.bin`.
+//!
+//! `sk` (#14, the beam): the skinned positions a character mesh program reads. Its table entry
+//! `1.0` holds at dword 0x54 an offset (low 24 bits, in 16 bytes) into `0.33` or `0.84` (bits
+//! 24-25: zero picks `0.33`); there a vertex count, and from byte 32 one position a vertex of 12,
+//! 8 or 4 bytes (bits 29 and 28). Each such range is read three times: when the draw is
+//! recorded (`rec=`), at the present, before the host waits for the GPU (`pre=`), and once the
+//! GPU is done (`hash=`). From the frame's first such draw to its present, the title's stores into
+//! `0.33` and `0.84` are watched (`baremetal_platform::watch`, the pages closed again at each
+//! piece of work the host commits): `wf=` counts the stores into the range's pages, `SHAREDWATCH`
+//! lines give each (microseconds from the first draw, buffer and offset, site as image offset),
+//! `SHAREDRUN` lines each commit (queue, lists, and by when the host had seen it complete), so
+//! a store into a range between the commit that reads it and its completion shows. With `sk` among
+//! the dump labels, a range is also written as `..._rec.bin` or `..._pre.bin` when those differ.
 
 use super::glue::{MetalList, MetalTitle};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +80,71 @@ struct Range {
     kind: &'static str,
     label: String,
     progs: Vec<String>,
+    /// `sk`: the dword 0x54, count and stride it was found from, and its bytes when recorded.
+    info: String,
+    rec: Option<Vec<u8>>,
+}
+
+/// The skinned-position watch of the frame being collected: the two buffers' pages (host
+/// pointers, and their labels and title addresses), its start ([`baremetal_platform::watch::ticks`]),
+/// and the commits since (ticks, queue, lists, backend mark, when first seen complete).
+#[derive(Default)]
+struct Watch {
+    ranges: Vec<(usize, usize)>,
+    names: Vec<(String, u64)>,
+    start: u64,
+    runs: Vec<(u64, usize, usize, Option<u64>, Option<u64>)>,
+}
+
+static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
+fn watching<R>(f: impl FnOnce(&mut Option<Watch>) -> R) -> R {
+    f(&mut WATCH.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The host committed `lists` lists of queue `queue` (`mark`: the backend's mark after it;
+/// `done`: whether a mark is complete): logged while a watch is on, whose pages close again.
+pub(super) fn committed(queue: usize, lists: usize, mark: Option<u64>, done: &dyn Fn(u64) -> bool) {
+    if !COLLECTING.load(Ordering::Relaxed) {
+        return;
+    }
+    watching(|w| {
+        let Some(w) = w else { return };
+        let now = baremetal_platform::watch::ticks();
+        for r in w.runs.iter_mut().filter(|r| r.4.is_none()) {
+            if r.3.is_none_or(&done) {
+                r.4 = Some(now);
+            }
+        }
+        w.runs.push((now, queue, lists, mark, None));
+        baremetal_platform::watch::watch(&w.ranges);
+    });
+}
+
+/// Ticks to microseconds.
+fn micros(ticks: u64) -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+    }
+    let mut tb = Timebase::default();
+    // SAFETY: writes the struct given.
+    unsafe { mach_timebase_info(&mut tb) };
+    let (n, d) = if tb.denom == 0 { (1, 1) } else { (u64::from(tb.numer), u64::from(tb.denom)) };
+    (u128::from(ticks) * u128::from(n) / u128::from(d) / 1000) as u64
+}
+
+/// Ends the watch: its commits and stores, for a frame summed, else nothing.
+fn end_watch() -> Option<(Watch, Vec<(u64, u64, u64)>, usize)> {
+    let w = watching(Option::take)?;
+    baremetal_platform::watch::watch(&[]);
+    let (faults, n) = baremetal_platform::watch::take_faults();
+    Some((w, faults, n))
 }
 
 /// (address, bytes) -> what names it, for the frame collected.
@@ -74,7 +152,7 @@ static RANGES: Mutex<BTreeMap<(u64, u64), Range>> = Mutex::new(BTreeMap::new());
 
 fn note(kind: &'static str, label: String, prog: &str, addr: u64, len: u64) {
     let mut ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let r = ranges.entry((addr, len)).or_insert(Range { kind, label, progs: Vec::new() });
+    let r = ranges.entry((addr, len)).or_insert(Range { kind, label, progs: Vec::new(), info: String::new(), rec: None });
     if !r.progs.iter().any(|p| p == prog) {
         r.progs.push(prog.to_owned());
     }
@@ -105,7 +183,36 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
     if limits.is_empty() {
         limits.push((255, 0));
     }
-    for (label, uav, addr, len) in t.host.table_buffers(root, &limits) {
+    let bufs = t.host.table_buffers(root, &limits);
+    let read = |addr: u64, len: u64| -> Option<Vec<u8>> {
+        let at = t.host.resolve(addr, len).ok()?.1;
+        let mut b = vec![0u8; len as usize];
+        super::safe_read(at, &mut b).then_some(b)
+    };
+    if let Some((addr, len, info)) = skin_range(&bufs, &read) {
+        watching(|w| {
+            if w.is_some() {
+                return;
+            }
+            let mut n = Watch { start: baremetal_platform::watch::ticks(), ..Default::default() };
+            for (label, _, a, l) in bufs.iter().filter(|b| b.0 == "0.33" || b.0 == "0.84") {
+                if let Ok((_, p)) = t.host.resolve(*a, *l) {
+                    n.ranges.push((p as usize, p as usize + *l as usize));
+                    n.names.push((label.clone(), *a));
+                }
+            }
+            let _ = baremetal_platform::watch::take_faults();
+            baremetal_platform::watch::watch(&n.ranges);
+            *w = Some(n);
+        });
+        let rec = read(addr, len);
+        let mut ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let r = ranges.entry((addr, len)).or_insert(Range { kind: "sk", label: "sk".into(), progs: Vec::new(), info, rec });
+        if !r.progs.iter().any(|p| p == prog) {
+            r.progs.push(prog.to_owned());
+        }
+    }
+    for (label, uav, addr, len) in bufs {
         note(if uav { "wr" } else { "rd" }, label, prog, addr, len);
     }
     if let Some(r) = record {
@@ -115,6 +222,27 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
     if let Some(c) = count {
         note("cnt", "-".into(), prog, c, 4);
     }
+}
+
+/// The skinned-position range a draw with tables `bufs` reads (see `sk` above): address, length
+/// and what it was found from. `read` gives title memory.
+fn skin_range(bufs: &[(String, bool, u64, u64)], read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -> Option<(u64, u64, String)> {
+    let find = |l: &str| bufs.iter().find(|b| b.0 == l).map(|b| (b.2, b.3));
+    let (cb, cb_len) = find("1.0")?;
+    if cb_len < 0x58 {
+        return None;
+    }
+    let word = u32::from_le_bytes(read(cb + 0x54, 4)?.try_into().ok()?);
+    let (base, size) = find(if word & 0x0300_0000 == 0 { "0.33" } else { "0.84" })?;
+    let off = u64::from(word & 0x00ff_ffff) << 4;
+    if off + 32 > size {
+        return None;
+    }
+    let count = u32::from_le_bytes(read(base + off, 4)?.try_into().ok()?);
+    let stride = if word & 1 << 29 != 0 { 12 } else if word & 1 << 28 != 0 { 4 } else { 8 };
+    // Positions, then one dword a vertex (the second stream), capped at 1 MiB.
+    let len = (32 + u64::from(count) * (stride + 4)).clamp(64, 1 << 20).min(size - off);
+    Some((base + off, len, format!("w54={word:08x} n={count} stride={stride} cb={cb:#x}")))
 }
 
 /// A compute dispatch being recorded (`entries`: its program's table entries per slot): its
@@ -241,8 +369,18 @@ pub(super) fn present(t: &mut MetalTitle) {
     if !COLLECTING.swap(true, Ordering::Relaxed) {
         // The first present: no frame collected yet.
     } else if !sums(n, c.every, dumped) {
+        let _ = end_watch();
         RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     } else {
+        let read_at = |at: u64, len: u64| {
+            let mut b = vec![0u8; len as usize];
+            super::safe_read(at as *const u8, &mut b).then_some(b)
+        };
+        let ptr = |addr: u64, len: u64| t.host.resolve(addr, len).map_or(addr, |(_, p)| p as u64);
+        let pre: HashMap<(u64, u64), Option<Vec<u8>>> = {
+            let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.iter().filter(|(_, r)| r.kind == "sk").map(|((a, l), _)| ((*a, *l), read_at(ptr(*a, *l), *l))).collect()
+        };
         let began = std::time::Instant::now();
         let mark = t.host.backend.work_mark();
         let mut done = true;
@@ -257,6 +395,9 @@ pub(super) fn present(t: &mut MetalTitle) {
             }
         }
         let waited = began.elapsed().as_millis();
+        let presented = baremetal_platform::watch::ticks();
+        let mark_now = t.host.backend.work_mark();
+        let (watch, faults, stores) = end_watch().unwrap_or_default();
         super::glue::dump_pending_targets(t);
         let ranges = std::mem::take(&mut *RANGES.lock().unwrap_or_else(|e| e.into_inner()));
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -281,10 +422,46 @@ pub(super) fn present(t: &mut MetalTitle) {
             }
             changed += usize::from(chg);
             bytes += len;
-            eprintln!("SHARED present={n} t={secs} kind={} label={} progs={} at={addr:#x} len={len} {}", r.kind, r.label, progs_text(&r.progs), s.line(&hash, chg));
+            let mut extra = String::new();
+            if r.kind == "sk" {
+                let h = |b: &Option<Vec<u8>>| b.as_ref().map_or_else(|| "-".to_string(), |b| blake3::hash(b).to_hex()[..16].to_string());
+                let pre = pre.get(&(*addr, *len)).cloned().flatten();
+                let page = baremetal_platform::mem::page_size() as u64;
+                // Pages, not bytes: the watch logs the first store into each page.
+                let wf = faults.iter().filter(|(_, f, _)| (at / page..=(at + len - 1) / page).contains(&(*f / page))).count();
+                let (rh, ph) = (h(&r.rec), h(&pre));
+                extra = format!(" {} rec={rh} pre={ph} wf={wf}", r.info);
+                if let Some((dir, labels)) = dump_config()
+                    && labels.contains(&r.label)
+                {
+                    for (tag, b, bh) in [("rec", &r.rec, &rh), ("pre", &pre, &ph)] {
+                        if let Some(b) = b
+                            && *bh != hash
+                        {
+                            super::glue::write_dump(dir, &format!("p{n}_sk_{addr:x}_{tag}.bin"), b);
+                        }
+                    }
+                }
+            }
+            eprintln!("SHARED present={n} t={secs} kind={} label={} progs={} at={addr:#x} len={len} {}{extra}", r.kind, r.label, progs_text(&r.progs), s.line(&hash, chg));
         }
+        let since = |k: u64| micros(k.saturating_sub(watch.start));
+        for (k, (at, q, lists, _, done)) in watch.runs.iter().enumerate() {
+            let done = done.map_or_else(|| "-".to_string(), |d| since(d).to_string());
+            eprintln!("SHAREDRUN present={n} k={k} us={} queue={q:#x} lists={lists} seen_done_us={done}", since(*at));
+        }
+        for (when, f, site) in &faults {
+            let (buf, off) = watch
+                .ranges
+                .iter()
+                .zip(&watch.names)
+                .find(|((s, e), _)| (*s..*e).contains(&(*f as usize)))
+                .map_or(("?".to_string(), 0), |((s, _), (l, _))| (l.clone(), *f - *s as u64));
+            eprintln!("SHAREDWATCH present={n} us={} buf={buf} off={off:#x} site={site:#x}", since(*when));
+        }
+        eprintln!("SHAREDWATCHSUM present={n} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
         eprintln!(
-            "SHAREDSUM present={n} t={secs} dumped={dumped} ranges={} changed={changed} bytes={bytes} gpu_done={done} held={} waited_ms={waited} ms={}",
+            "SHAREDSUM present={n} t={secs} dumped={dumped} ranges={} changed={changed} bytes={bytes} gpu_done={done} held={} waited_ms={waited} stores={stores} ms={}",
             ranges.len(),
             t.holds(),
             began.elapsed().as_millis()
@@ -349,6 +526,26 @@ mod tests {
         assert!(!sums(31, 30, false));
         assert!(sums(31, 30, true));
         assert!(sums(7, 1, false));
+    }
+
+    #[test]
+    fn the_skinned_range_follows_dword_0x54_into_the_buffer_it_picks() {
+        let mut mem = HashMap::new();
+        // Entry 1.0 at 0x1000: dword 0x54 picks 0.84, offset 0x20 * 16, 12-byte positions.
+        mem.insert(0x1054u64, 0x6100_0020u32);
+        mem.insert(0x9000 + 0x200, 100);
+        let bufs = vec![("1.0".to_string(), false, 0x1000, 0x80), ("0.33".into(), false, 0x5000, 0x1000), ("0.84".into(), false, 0x9000, 0x10000)];
+        let read = |a: u64, _| mem.get(&a).map(|w| w.to_le_bytes().to_vec());
+        let (at, len, info) = skin_range(&bufs, &read).unwrap();
+        assert_eq!((at, len), (0x9200, 32 + 100 * 16));
+        assert_eq!(info, "w54=61000020 n=100 stride=12 cb=0x1000");
+        // Bits 24-25 clear: 0.33; bit 28 alone: 4-byte positions.
+        mem.insert(0x1054, 0x1000_0001);
+        mem.insert(0x5010, 2);
+        let read = |a: u64, _| mem.get(&a).map(|w| w.to_le_bytes().to_vec());
+        assert_eq!(skin_range(&bufs, &read).unwrap().0, 0x5010);
+        assert_eq!(skin_range(&bufs, &read).unwrap().1, 64);
+        assert!(skin_range(&bufs[1..], &read).is_none());
     }
 
     #[test]

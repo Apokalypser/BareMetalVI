@@ -252,9 +252,14 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
     let ranges = a[..na].iter().chain(&b[..nb]).copied();
     let at = match classify(addr, rip, ranges, image, page) {
         Fault::NotOurs => return false,
-        Fault::Open { page } => page,
+        Fault::Open { page } => {
+            // Host code or a store beside the ranges: logged with its absolute address, top bit set.
+            FAULTS.add(ticks(), addr as u64, rip as u64 | 1 << 63);
+            page
+        }
         Fault::Count { page, site } => {
             SITES_SEEN.add(site);
+            FAULTS.add(ticks(), addr as u64, site);
             page
         }
     };
@@ -303,6 +308,67 @@ pub fn watch(ranges: &[(usize, usize)]) {
     }
 }
 
+/// The first title store into each watched page per [`watch`] call: when ([`ticks`]), its
+/// address and site, for diagnostics that need where and when, not only who
+/// (`BAREMETAL_TRACE_SHARED`, #14). Signal safe.
+pub struct FaultLog<const N: usize> {
+    entries: [[AtomicU64; 3]; N],
+    next: AtomicUsize,
+}
+
+impl<const N: usize> FaultLog<N> {
+    pub const fn new() -> Self {
+        FaultLog { entries: [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; N], next: AtomicUsize::new(0) }
+    }
+
+    /// One store; past `N` since the last [`Self::take`] it is only counted.
+    pub fn add(&self, when: u64, addr: u64, site: u64) {
+        let i = self.next.fetch_add(1, Ordering::AcqRel);
+        if let Some(e) = self.entries.get(i) {
+            e[0].store(when, Ordering::Relaxed);
+            e[1].store(addr, Ordering::Relaxed);
+            e[2].store(site, Ordering::Release);
+        }
+    }
+
+    /// The stores logged since the last call (ticks, address, site) and how many there were.
+    pub fn take(&self) -> (Vec<(u64, u64, u64)>, usize) {
+        let n = self.next.swap(0, Ordering::AcqRel);
+        let out = self.entries[..n.min(N)]
+            .iter()
+            .map(|e| (e[0].load(Ordering::Relaxed), e[1].load(Ordering::Relaxed), e[2].load(Ordering::Acquire)))
+            .collect();
+        (out, n)
+    }
+}
+
+impl<const N: usize> Default for FaultLog<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static FAULTS: FaultLog<16384> = FaultLog::new();
+
+/// The title stores logged since the last call: (ticks, address, site), and the count in all.
+pub fn take_faults() -> (Vec<(u64, u64, u64)>, usize) {
+    FAULTS.take()
+}
+
+/// A signal-safe clock for [`take_faults`]: `mach_absolute_time` (0 elsewhere).
+pub fn ticks() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn mach_absolute_time() -> u64;
+        }
+        // SAFETY: no arguments, async-signal safe.
+        unsafe { mach_absolute_time() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
 /// Every store site counted so far (image offsets), most first, and the stores the full table
 /// could not hold.
 pub fn sites() -> (Vec<(u64, u64)>, u64) {
@@ -312,6 +378,16 @@ pub fn sites() -> (Vec<(u64, u64)>, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fault_log_keeps_the_first_stores_and_counts_the_rest() {
+        let log = FaultLog::<2>::new();
+        log.add(1, 0x1000, 7);
+        log.add(2, 0x2000, 8);
+        log.add(3, 0x3000, 9);
+        assert_eq!(log.take(), (vec![(1, 0x1000, 7), (2, 0x2000, 8)], 3));
+        assert_eq!(log.take(), (vec![], 0));
+    }
 
     #[test]
     fn sites_count_and_overflow() {
