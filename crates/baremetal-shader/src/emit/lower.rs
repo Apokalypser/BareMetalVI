@@ -520,6 +520,20 @@ thread_local! {
     pub(crate) static STALE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+fn prove_descriptor_relays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PROVE_DESCRIPTOR_RELAYS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_PROVE_DESCRIPTOR_RELAYS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROVE_DESCRIPTOR_RELAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether `why` says a value is a descriptor dword the host has no number for (the refusals of
 /// `Lower::descriptor_data` and of a descriptor read only as data). Not a descriptor the
 /// resources could not follow ("a descriptor chosen by control flow", "a descriptor load"...):
@@ -14961,6 +14975,30 @@ impl<'a> Lower<'a> {
         (m != Bool::FALSE && m != Bool::TRUE).then(|| vec![(m, false)])
     }
 
+    /// What the wave knows at a join edge, including a branch that reached it through
+    /// blocks with one incoming edge and an unconditional jump. A back edge can
+    /// change the values in the branch's condition, so stop before following one.
+    fn wave_join_edge(&self, mut q: usize, mut b: usize) -> Vec<(Bool, bool)> {
+        let p = self.x.p;
+        let st = self.x.st;
+        loop {
+            if let Some(facts) = self.wave_edge(q, b) {
+                return facts;
+            }
+            let [previous] = p.blocks[q].preds.as_slice() else {
+                return Vec::new();
+            };
+            if !prove_descriptor_relays()
+                || st.exits[q] != LaneExit::Jump(b)
+                || self.rpo[*previous] >= self.rpo[q]
+            {
+                return Vec::new();
+            }
+            b = q;
+            q = *previous;
+        }
+    }
+
     /// What holds in a lane that goes from IR block `q` to `b`.
     fn lane_edge(&self, q: usize, b: usize) -> Vec<(Bool, bool)> {
         let st = self.x.st;
@@ -18921,7 +18959,7 @@ impl<'a> Lower<'a> {
         // ...but a wave takes a branch on a mask being 0 only when no lane's bit is set: what
         // that says holds in every lane (the wave's facts), and so for every stale bit.
         let wave = match bits && st.lockstep && self.rpo[pred] < self.rpo[b] {
-            true => self.wave_edge(pred, b).unwrap_or_default(),
+            true => self.wave_join_edge(pred, b),
             false => Facts::new(),
         };
         if !wave.is_empty() {
@@ -23110,13 +23148,14 @@ mod tests {
     /// Dword 7 of an eight-dword load of a buffer's descriptor (no host value) stays in s15 where
     /// an if skips the compare that reuses s15 as a mask, and after the if s15 is ANDed with the
     /// if's condition into a new EXEC. In lockstep the wave skips only when no lane is in the
-    /// if's EXEC, so every lane's stale bit is cleared by that AND (`Lower::wave_edge`). With
+    /// if's EXEC, so every lane's stale bit is cleared by that AND. The same is true when
+    /// the skip reaches the join through a relay block with no other entry. With
     /// `s_mov_b32 s18, s15` instead, EXEC takes the stale bits of the lanes back on, and it stays
     /// refused.
     #[test]
     fn a_stale_dword_anded_with_the_skipped_ifs_mask_into_exec_lowers_in_lockstep() {
-        let program = |op: u32| {
-            [
+        let program = |op: u32, relay: bool| {
+            let mut words = vec![
                 0xBE84_0300, // s_mov_b32 s4, s0
                 0xBE85_0380, // s_mov_b32 s5, 0
                 0xF40C_0202,
@@ -23128,9 +23167,17 @@ mod tests {
                 0xD4C4_0010,
                 0x0202_0085, // v_cmp_gt_u32 s16, 5, v0
                 0xBE91_3C10, // s_and_saveexec_b32 s17, s16
-                0xBF88_0002, // s_cbranch_execz JOIN
+                if relay { 0xBF88_0003 } else { 0xBF88_0002 }, // s_cbranch_execz JOIN or RELAY
                 0xD4C4_000F,
                 0x0202_0082, // v_cmp_gt_u32 s15, 2, v0
+            ];
+            if relay {
+                words.extend([
+                    0xBF82_0001, // s_branch JOIN
+                    0xBE9F_0380, // RELAY: s_mov_b32 s31, 0
+                ]);
+            }
+            words.extend([
                 0xBEFE_0311, // JOIN: s_mov_b32 exec_lo, s17
                 op,          // s_and_b32 s18, s15, s16 (or s_mov_b32 s18, s15)
                 0xBE93_3C12, // s_and_saveexec_b32 s19, s18
@@ -23140,19 +23187,25 @@ mod tests {
                 0xDC70_8000,
                 0x0002_0201, // global_store_dword v1, v2, s[2:3]
                 S_ENDPGM,
-            ]
+            ]);
+            words
         };
         let (layout, used) = two_buffers();
-        let lowered = |op: u32, dead_lanes: bool| {
+        let lowered = |op: u32, dead_lanes: bool, relay: bool, relay_proof: bool| {
             super::DEAD_LANES.set(dead_lanes);
-            let r = lower_lockstep(&program(op), layout.clone(), used.clone());
+            super::PROVE_DESCRIPTOR_RELAYS.set(Some(relay_proof));
+            let r = lower_lockstep(&program(op, relay), layout.clone(), used.clone());
+            super::PROVE_DESCRIPTOR_RELAYS.set(None);
             super::DEAD_LANES.set(false);
             r
         };
-        assert!(lowered(0x8712_100F, false).is_err());
-        let made = lowered(0x8712_100F, true);
-        assert!(made.is_ok(), "{:?}", made.err());
-        assert!(lowered(0xBE92_030F, true).is_err());
+        assert!(lowered(0x8712_100F, true, true, false).is_err());
+        for relay in [false, true] {
+            assert!(lowered(0x8712_100F, false, relay, true).is_err());
+            let made = lowered(0x8712_100F, true, relay, true);
+            assert!(made.is_ok(), "relay={relay}: {:?}", made.err());
+            assert!(lowered(0xBE92_030F, true, relay, true).is_err());
+        }
     }
 
     /// The console compiler's flag for an if it may skip: `s16` is -1 where the then-part reused
