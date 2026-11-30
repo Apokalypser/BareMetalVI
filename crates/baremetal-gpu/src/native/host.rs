@@ -318,6 +318,20 @@ fn watch_asset_zeroing(name: &str, root: u64) {
     if seen.get(&root).is_some_and(|(f, _)| *f == frame) {
         return;
     }
+    // `BAREMETAL_TRACE_ASSET_ZEROING_SITES=1`: the assets' pages are also write-watched
+    // (`baremetal_platform::watch`, the first title store a page and a frame), so a zeroing comes
+    // with the title instructions that stored into these assets.
+    static SITES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sites_on = *SITES_ON.get_or_init(|| env_set!("BAREMETAL_TRACE_ASSET_ZEROING_SITES"));
+    if sites_on {
+        let mut roots: Vec<u64> = seen.keys().copied().collect();
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+        roots.sort_unstable();
+        let ranges: Vec<(usize, usize)> = roots.iter().take(baremetal_platform::watch::RANGES).map(|&r| (r as usize, (r + SPAN) as usize)).collect();
+        baremetal_platform::watch::watch(&ranges);
+    }
     let mut now = vec![false; SAMPLES];
     for (i, n) in now.iter_mut().enumerate() {
         let mut b = [0u8; 16];
@@ -329,7 +343,13 @@ fn watch_asset_zeroing(name: &str, root: u64) {
         for (i, (&before, &after)) in was.iter().zip(&now).enumerate() {
             if before && !after && LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
                 let at = root + i as u64 * STEP;
-                tracing::warn!(program = name, root = format!("{root:#x}"), offset = format!("{:#x}", i as u64 * STEP), from_frame = was_frame, to_frame = frame, writes = %crate::write_log::around(at, 16), "asset bytes went from non-zero to zero");
+                let sites = if sites_on {
+                    let (all, overflow) = baremetal_platform::watch::sites();
+                    format!("{:x?} overflow {overflow}", &all[..all.len().min(16)])
+                } else {
+                    String::new()
+                };
+                tracing::warn!(program = name, root = format!("{root:#x}"), offset = format!("{:#x}", i as u64 * STEP), from_frame = was_frame, to_frame = frame, writes = %crate::write_log::around(at, 16), sites, "asset bytes went from non-zero to zero");
             }
         }
     }
