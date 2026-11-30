@@ -11,8 +11,8 @@ run. Before starting a game, open the same panel with
 `tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG or ICNS file,
 preview it, then click **Apply**. The launcher centers and clips the image to a
 rounded square with transparent padding for the Dock and Finder.
-**Restore Default** returns to the bundled
-default icon. The saved icon is stored in
+**Restore Default** returns to the standard macOS application icon. The
+saved icon is stored in
 `~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
 the launcher prepares the signed app bundle. If the host has already been
 built, Apply also updates its Finder icon without starting the game. The
