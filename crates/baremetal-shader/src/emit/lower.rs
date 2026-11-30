@@ -526,7 +526,7 @@ fn prove_descriptor_relays() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_PROVE_DESCRIPTOR_RELAYS"))
+    *ON.get_or_init(|| baremetal_core::env_flag("BAREMETAL_PROVE_DESCRIPTOR_RELAYS", true))
 }
 
 #[cfg(test)]
