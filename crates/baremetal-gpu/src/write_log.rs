@@ -17,6 +17,32 @@ type Write = (&'static str, u64, u64, u64);
 
 static LOG: Mutex<Option<HashMap<u64, VecDeque<Write>>>> = Mutex::new(None);
 
+/// Writes into physical pages by their (pool, page) key, whatever address shows them now:
+/// (kind, frame).
+static PAGES: Mutex<Option<HashMap<(usize, usize), VecDeque<(&'static str, u64)>>>> = Mutex::new(None);
+
+/// The (pool, page) key a title address shows, set by the runtime (`xmem_physical::slice_key_at`).
+static KEY_AT: OnceLock<fn(usize) -> Option<(usize, usize)>> = OnceLock::new();
+
+/// Sets how a title address is turned into the physical page it shows.
+pub fn set_page_key_lookup(lookup: fn(usize) -> Option<(usize, usize)>) {
+    let _ = KEY_AT.set(lookup);
+}
+
+/// Notes a write into the physical page `key`, mapped anywhere or nowhere yet.
+pub fn note_page(kind: &'static str, key: (usize, usize)) {
+    if !on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let q = pages.get_or_insert_with(HashMap::new).entry(key).or_default();
+    if q.len() == PER_PAGE {
+        q.pop_front();
+    }
+    q.push_back((kind, frame));
+}
+
 /// Whether `BAREMETAL_TRACE_WRITE_LOG` is set.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -50,12 +76,31 @@ pub fn around(at: u64, len: u64) -> String {
         return String::new();
     }
     let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(log) = log.as_ref() else { return "none".into() };
     let mut found: Vec<Write> = Vec::new();
+    let empty = HashMap::new();
+    let pages_by_address = log.as_ref().unwrap_or(&empty);
     for page in at / PAGE..=(at + len - 1) / PAGE {
-        for &w in log.get(&page).into_iter().flatten() {
+        for &w in pages_by_address.get(&page).into_iter().flatten() {
             if w.2 < at + len && at < w.2 + w.3 && !found.contains(&w) {
                 found.push(w);
+            }
+        }
+    }
+    drop(log);
+    // Writes into the physical pages the range shows now, wherever they were mapped then.
+    if let Some(key_at) = KEY_AT.get() {
+        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pages) = pages.as_ref() {
+            for page in at / PAGE..=(at + len - 1) / PAGE {
+                let va = (page * PAGE).max(at);
+                if let Some(key) = key_at(va as usize) {
+                    for &(kind, frame) in pages.get(&key).into_iter().flatten() {
+                        let w = (kind, frame, page * PAGE, PAGE);
+                        if !found.contains(&w) {
+                            found.push(w);
+                        }
+                    }
+                }
             }
         }
     }

@@ -357,6 +357,28 @@ fn shown_at(pages: &[usize]) -> Vec<usize> {
         .collect()
 }
 
+/// The (pool, page) keys of physical pages, for `baremetal_gpu::write_log` (#14).
+fn note_written_pages(pages: &[usize]) {
+    if !baremetal_gpu::write_log::on() {
+        return;
+    }
+    let keys: Vec<(usize, usize)> = {
+        let physical = physical();
+        pages.iter().filter_map(|p| physical.pages.get(p)).map(|s| s.key(0)).collect()
+    };
+    for key in keys {
+        baremetal_gpu::write_log::note_page("dstorage-pages", key);
+    }
+}
+
+/// The (pool, page) key of the physical page title address `at` shows, if any: how
+/// `baremetal_gpu::write_log` finds DirectStorage writes made before the title mapped the page.
+pub fn slice_key_at(at: usize) -> Option<(usize, usize)> {
+    let physical = physical();
+    let (&base, (len, slice)) = physical.views.range(..=at).next_back()?;
+    (at < base + len).then(|| slice.key((at - base) / PAGE))
+}
+
 /// Reports writes into physical pages through our own views at every title
 /// view showing them (DirectStorage's page destinations).
 fn report_written(shown: &[usize]) {
@@ -879,6 +901,7 @@ pub fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
         view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         (within, done) = (0, done + k);
     }
+    note_written_pages(pages.get(offset / PAGE..(offset + data.len()).div_ceil(PAGE)).unwrap_or(&[]));
     // Where the pages show once written (see `PageWindow`).
     report_written(&shown_at(
         pages
@@ -906,6 +929,7 @@ pub struct PageWindow {
 
 impl Drop for PageWindow {
     fn drop(&mut self) {
+        note_written_pages(&self.pages);
         report_written(&shown_at(&self.pages));
     }
 }

@@ -517,6 +517,7 @@ fn connect_gpu() {
     baremetal_gpu::native::set_event_hook(baremetal_hle::posix::set_event);
     // A released pool's mapping stays until the GPU work submitted before has finished.
     baremetal_gpu::native::set_pool_release_hook(baremetal_hle::modules::xmem_physical::let_go_of_pool);
+    baremetal_gpu::write_log::set_page_key_lookup(baremetal_hle::modules::xmem_physical::slice_key_at);
 }
 
 /// `baremetal_gpu`'s pool observer behind the runtime's (baremetal-gpu does not know baremetal-hle).
