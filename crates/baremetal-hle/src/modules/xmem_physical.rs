@@ -346,7 +346,7 @@ pub fn aliases(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
 
 /// The addresses of title views showing `pages` (page numbers): writes into
 /// them through our own views must be reported there.
-fn shown_at(pages: &[usize]) -> Vec<usize> {
+pub fn shown_at(pages: &[usize]) -> Vec<usize> {
     let physical = physical();
     pages
         .iter()
@@ -967,6 +967,12 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         }
     }
+    // `BAREMETAL_TRACE_DSTORAGE_DEST` (#14): where the title moves pages, beside DirectStorage's writes.
+    if super::dstorage::trace_dest() {
+        // SAFETY: the title passes `n` page numbers.
+        let first = (!pages.is_null() && n > 0).then(|| unsafe { *pages });
+        eprintln!("XMAP at={base:#x} n={n} first={:#x}", first.unwrap_or(0));
+    }
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -1009,6 +1015,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     let _call = enter("XMemMapPhysicalPagesScatter");
+    if super::dstorage::trace_dest() && n > 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = unsafe { std::slice::from_raw_parts(addresses, n) };
+        let (lo, hi) = all.iter().fold((usize::MAX, 0), |(l, h), &a| (l.min(a as usize), h.max(a as usize)));
+        eprintln!("XMAPS n={n} lo={lo:#x} hi={hi:#x} unmap={}", u8::from(pages.is_null()));
+    }
     let mut i = 0;
     while i < n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` page numbers.

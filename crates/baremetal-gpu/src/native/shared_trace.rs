@@ -19,6 +19,11 @@
 //! `BAREMETAL_TRACE_SHARED_DUMP=<dir>,<label>[,<label>...]` also writes each range of those labels
 //! (4 MiB or less) whose hash is new to it, as `<dir>/p<present>_<label>_<address>.bin`.
 //!
+//! `rv` (#14): the first 4 KiB at each root view of those dispatches (label `r<parameter>`).
+//! `SHAREDSTATICW present=<n> kind=<kind> prog=<program> count=<n> range=<addr>+<len> off=<..>
+//! end=<..>`: GPU copies and unordered-access buffers that wrote into a `1.4` or `1.3` range of 1 KiB or more (the
+//! meshlets and indices of the beam's `3ca7b326` and `8bb97616`) the last summed present saw.
+//!
 //! `sk` (#14, the beam): the skinned positions a character mesh program reads. Its table entry
 //! `1.0` holds at dword 0x54 an offset (low 24 bits, in 16 bytes) into `0.33` or `0.84` (bits
 //! 24-25: zero picks `0.33`); there a vertex count, and from byte 32 one position a vertex of 12,
@@ -108,9 +113,32 @@ static GLOBALS: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 /// buffer, lowest offset and highest end.
 static WRITERS: Mutex<BTreeMap<(&'static str, String, String), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 
+/// The `1.4` and `1.3` ranges of 1 KiB or more the last summed present saw (address, bytes):
+/// the meshlets and indices of `3ca7b326` and `8bb97616`.
+static STATICS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// GPU work writing into one of [`STATICS`] since the last summed present: (kind, program,
+/// range) -> count, lowest offset and highest end.
+static STATIC_WRITERS: Mutex<BTreeMap<(&'static str, String, (u64, u64)), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Notes `[addr, addr + len)` against the `1.4` ranges (`len` 0, a root view's, is not).
+fn note_static_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(base, size) in statics.iter().filter(|&&(b, l)| addr < b + l && addr + len > b) {
+        let mut w = STATIC_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = w.entry((kind, prog.to_owned(), (base, size))).or_insert((0, u64::MAX, 0));
+        e.0 += 1;
+        e.1 = e.1.min(addr.saturating_sub(base));
+        e.2 = e.2.max((addr + len - base).min(size));
+    }
+}
+
 /// Work being recorded writes `[addr, addr + len)` (`len` 0: from a root view, length unknown):
 /// noted if it falls in `0.33` or `0.84`.
 fn note_writer(kind: &'static str, prog: &str, addr: u64, len: u64) -> bool {
+    note_static_writer(kind, prog, addr, len);
     let mut hit = false;
     let globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
     for (label, base, size) in globals.iter() {
@@ -325,6 +353,11 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
     }
     for (label, uav, addr, len) in bufs {
         note(if uav { "wr" } else { "rd" }, label, prog, addr, len);
+    }
+    for (i, r) in root.iter().enumerate() {
+        if let Some(super::list::Root::View(a)) = r {
+            note("rv", format!("r{i}"), prog, *a, 4096);
+        }
     }
     if let Some(r) = record {
         // A mesh record is three dwords (group counts).
@@ -610,6 +643,10 @@ pub(super) fn present(t: &mut MetalTitle) {
         for ((kind, prog, buf), (count, lo, hi)) in std::mem::take(&mut *WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
             eprintln!("SHAREDWRITER present={n} kind={kind} prog={prog} count={count} buf={buf} off={lo:#x} end={hi:#x}");
         }
+        for ((kind, prog, (base, size)), (count, lo, hi)) in std::mem::take(&mut *STATIC_WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
+            eprintln!("SHAREDSTATICW present={n} kind={kind} prog={prog} count={count} range={base:#x}+{size} off={lo:#x} end={hi:#x}");
+        }
+        *STATICS.lock().unwrap_or_else(|e| e.into_inner()) = ranges.iter().filter(|((_, l), r)| (r.label == "1.4" || r.label == "1.3") && *l >= 1024).map(|(k, _)| *k).collect();
         eprintln!("SHAREDSLOTS present={n} sk_ranges={read_slots} with_writer={written_read} writer_slots={}", slots.len());
         eprintln!("SHAREDWATCHSUM present={n} unprotected={} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", UNPROTECTED.load(Ordering::Relaxed), faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
         eprintln!(
@@ -698,6 +735,19 @@ mod tests {
         assert_eq!(skin_range(&bufs, &read).unwrap().0, 0x5010);
         assert_eq!(skin_range(&bufs, &read).unwrap().1, 64);
         assert!(skin_range(&bufs[1..], &read).is_none());
+    }
+
+    #[test]
+    fn writes_into_a_static_range_are_noted_with_their_extent() {
+        *STATICS.lock().unwrap() = vec![(0x1000, 0x100)];
+        note_static_writer("copy", "-", 0x1080, 0x200);
+        note_static_writer("copy", "-", 0x1010, 0x10);
+        note_static_writer("cs", "abc", 0x2000, 0x10);
+        note_static_writer("draw-root", "abc", 0x1000, 0);
+        let w = std::mem::take(&mut *STATIC_WRITERS.lock().unwrap());
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[&("copy", "-".to_string(), (0x1000, 0x100))], (2, 0x10, 0x100));
+        STATICS.lock().unwrap().clear();
     }
 
     #[test]

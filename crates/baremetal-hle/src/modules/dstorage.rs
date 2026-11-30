@@ -1351,7 +1351,11 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let r = fill(out).map(drop);
+        if r.is_ok() && trace_dest() {
+            dest_line(request, len, &format!("raw:{:#x}", request.destination as usize));
+        }
+        return r;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1365,13 +1369,22 @@ fn into_destination(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
-        return fill(window.bytes()).map(drop);
+    let first = list();
+    if let Some(mut window) = super::xmem::page_window(&first, offset, len) {
+        let r = fill(window.bytes()).map(drop);
+        drop(window);
+        if r.is_ok() && trace_dest() {
+            dest_line(request, len, &pages_text(&first, offset, len, &list()));
+        }
+        return r;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
     let mut pages = list();
     if super::xmem::write_physical(&pages, offset, &data[..n]) {
+        if trace_dest() {
+            dest_line(request, len, &pages_text(&pages, offset, len, &list()));
+        }
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1413,6 +1426,57 @@ fn into_destination(
         "dstorage: a destination's physical pages could not be written; its request fails"
     );
     Err(E_INVALIDARG)
+}
+
+/// `BAREMETAL_TRACE_DSTORAGE_DEST=1` (diagnostic, off unless set; #14): a `DSDEST` line per read
+/// once it has written its destination: `ms` since the first such line, options, file and offset,
+/// bytes, and `dest=raw:<address>` or `dest=pages:<first page>+<count>@<offset in the first>`
+/// with `shown=` the title addresses showing those pages once written (`<address>+<64 KiB
+/// pages>` runs) and `relist=1` when the page list, read again after the write, names other
+/// pages than the ones written: the title filled it after the read started.
+pub(crate) fn trace_dest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_DSTORAGE_DEST").is_some_and(|v| v != "0"))
+}
+
+fn dest_line(request: &Request, len: usize, dest: &str) {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis();
+    eprintln!(
+        "DSDEST ms={ms} opt={:#x} file={} foff={:#x} len={len} dest={dest}",
+        request.options,
+        source_name(request),
+        request.offset
+    );
+}
+
+/// A page destination for `DSDEST`: the pages written (`written`), where they show, and whether
+/// the list reads differently now (`now`).
+fn pages_text(written: &[usize], offset: usize, len: usize, now: &[usize]) -> String {
+    let reached = written.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or(&[]);
+    format!(
+        "pages:{:#x}+{}@{:#x} shown={} relist={}",
+        reached.first().copied().unwrap_or(0),
+        reached.len(),
+        offset % PAGE,
+        runs_text(&super::xmem::shown_at(reached)),
+        u8::from(written != now)
+    )
+}
+
+/// Addresses of 64 KiB pages as `<first>+<pages>` runs, comma separated (`-` for none).
+fn runs_text(addresses: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &a in addresses {
+        match runs.last_mut() {
+            Some((first, n)) if *first + *n * PAGE == a => *n += 1,
+            _ => runs.push((a, 1)),
+        }
+    }
+    if runs.is_empty() {
+        return "-".into();
+    }
+    runs.iter().map(|(a, n)| format!("{a:#x}+{n}")).collect::<Vec<_>>().join(",")
 }
 
 /// The file a request reads, as the title named it, or "memory".
@@ -1474,6 +1538,13 @@ mod tests {
     use crate::modules::xgameruntime::method;
 
     /// A read interrupted by a signal is tried again, and short reads go on, until `out` is full.
+    #[test]
+    fn page_addresses_are_written_as_runs() {
+        assert_eq!(runs_text(&[]), "-");
+        assert_eq!(runs_text(&[0x10000, 0x20000, 0x30000, 0x90000]), "0x10000+3,0x90000+1");
+        assert_eq!(runs_text(&[0x20000, 0x10000]), "0x20000+1,0x10000+1");
+    }
+
     #[test]
     fn reads_go_on_past_signals_and_short_reads() {
         let file: Vec<u8> = (0..10).collect();
