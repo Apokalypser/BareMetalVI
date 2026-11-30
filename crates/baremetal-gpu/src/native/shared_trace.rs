@@ -120,11 +120,35 @@ static STATICS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// range) -> count, lowest offset and highest end.
 static STATIC_WRITERS: Mutex<BTreeMap<(&'static str, String, (u64, u64)), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 
-/// Notes `[addr, addr + len)` against the `1.4` ranges (`len` 0, a root view's, is not).
-fn note_static_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
-    if len == 0 {
-        return;
+/// The title stores into the first 1 KiB of each of [`STATICS`] are watched (pages armed again at
+/// each present and commit, the first store into each page each time): `SHAREDSTATICSTORE
+/// present=<n> addr=<..> range=<addr>+<len> off=<..> site=<image offset, or host address with
+/// bit 63>`, logged at the present after it.
+fn static_heads() -> Vec<(usize, usize)> {
+    STATICS.lock().unwrap_or_else(|e| e.into_inner()).iter().take(32).map(|&(a, l)| (a as usize, (a + l.min(1024)) as usize)).collect()
+}
+
+/// `ranges` and [`static_heads`], to arm the watch with.
+fn with_heads(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut v = ranges.to_vec();
+    v.extend(static_heads());
+    v
+}
+
+/// Logs the stores in `faults` that fall in a page of [`static_heads`].
+fn log_static_stores(n: u64, faults: &[(u64, u64, u64)]) {
+    let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let page = baremetal_platform::mem::page_size() as u64;
+    for &(_, addr, site) in faults {
+        if let Some(&(a, l)) = statics.iter().find(|&&(a, l)| addr / page >= a / page && addr / page <= (a + l.min(1024) - 1) / page) {
+            eprintln!("SHAREDSTATICSTORE present={n} addr={addr:#x} range={a:#x}+{l} off={:#x} site={site:#x}", addr as i64 - a as i64);
+        }
     }
+}
+
+/// Notes `[addr, addr + len)` against the `1.4` ranges (`len` 0, a root view's: its first byte).
+fn note_static_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
+    let len = len.max(1);
     let statics = STATICS.lock().unwrap_or_else(|e| e.into_inner());
     for &(base, size) in statics.iter().filter(|&&(b, l)| addr < b + l && addr + len > b) {
         let mut w = STATIC_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,7 +260,7 @@ pub(super) fn committed(queue: usize, lists: usize, mark: Option<u64>, done: &dy
             }
         }
         w.runs.push((now, queue, lists, mark, None));
-        UNPROTECTED.fetch_add(baremetal_platform::watch::watch(&w.ranges) as u64, Ordering::Relaxed);
+        UNPROTECTED.fetch_add(baremetal_platform::watch::watch(&with_heads(&w.ranges)) as u64, Ordering::Relaxed);
     });
 }
 
@@ -261,7 +285,7 @@ fn micros(ticks: u64) -> u64 {
 /// Ends the watch: its commits and stores, for a frame summed, else nothing.
 fn end_watch() -> Option<(Watch, Vec<(u64, u64, u64)>, usize)> {
     let w = watching(Option::take)?;
-    baremetal_platform::watch::watch(&[]);
+    baremetal_platform::watch::watch(&static_heads());
     let (faults, n) = baremetal_platform::watch::take_faults();
     Some((w, faults, n))
 }
@@ -328,7 +352,7 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
                 }
             }
             let _ = baremetal_platform::watch::take_faults();
-            UNPROTECTED.store(baremetal_platform::watch::watch(&n.ranges) as u64, Ordering::Relaxed);
+            UNPROTECTED.store(baremetal_platform::watch::watch(&with_heads(&n.ranges)) as u64, Ordering::Relaxed);
             *w = Some(n);
         });
         // A control: the entry naming the range is title memory the CPU writes each frame. Its
@@ -538,7 +562,8 @@ pub(super) fn present(t: &mut MetalTitle) {
     if !COLLECTING.swap(true, Ordering::Relaxed) {
         // The first present: no frame collected yet.
     } else if !sums(n, c.every, dumped) {
-        let _ = end_watch();
+        let faults = end_watch().map_or_else(|| baremetal_platform::watch::take_faults().0, |(_, f, _)| f);
+        log_static_stores(n, &faults);
         WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         WRITTEN_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -570,7 +595,8 @@ pub(super) fn present(t: &mut MetalTitle) {
         let waited = began.elapsed().as_millis();
         let presented = baremetal_platform::watch::ticks();
         let mark_now = t.host.backend.work_mark();
-        let (watch, faults, stores) = end_watch().unwrap_or_default();
+        let (watch, faults, stores) = end_watch().unwrap_or_else(|| { let (f, k) = baremetal_platform::watch::take_faults(); (Watch::default(), f, k) });
+        log_static_stores(n, &faults);
         super::glue::dump_pending_targets(t);
         let ranges = std::mem::take(&mut *RANGES.lock().unwrap_or_else(|e| e.into_inner()));
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -655,6 +681,9 @@ pub(super) fn present(t: &mut MetalTitle) {
             t.holds(),
             began.elapsed().as_millis()
         );
+    }
+    if watching(|w| w.is_none()) {
+        baremetal_platform::watch::watch(&static_heads());
     }
 }
 
@@ -743,9 +772,10 @@ mod tests {
         note_static_writer("copy", "-", 0x1080, 0x200);
         note_static_writer("copy", "-", 0x1010, 0x10);
         note_static_writer("cs", "abc", 0x2000, 0x10);
-        note_static_writer("draw-root", "abc", 0x1000, 0);
+        note_static_writer("cs-root", "abc", 0x1000, 0);
         let w = std::mem::take(&mut *STATIC_WRITERS.lock().unwrap());
-        assert_eq!(w.len(), 1);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[&("cs-root", "abc".to_string(), (0x1000, 0x100))], (1, 0, 1));
         assert_eq!(w[&("copy", "-".to_string(), (0x1000, 0x100))], (2, 0x10, 0x100));
         STATICS.lock().unwrap().clear();
     }
