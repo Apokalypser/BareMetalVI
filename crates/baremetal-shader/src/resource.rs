@@ -5153,4 +5153,65 @@ pub(crate) mod tests {
         assert!(inf2.heaps.is_empty());
         assert_eq!(inf2.vertex_table, None);
     }
+
+    /// A wave64 mesh program (it exports a primitive) whose lanes read a dword each through a heap
+    /// buffer descriptor in a waterfall loop, as the title's `2a3a85a9ac995a85` does (#11): the
+    /// first lane's heap byte offset (`(3 + (v0 & 1)) << 5`) is added to `s<base>`, the high dword
+    /// the carry, four dwords are loaded there and made a raw view. Temporaries from s40 up, so
+    /// any user SGPR may be the base.
+    pub(crate) fn mesh_heap_waterfall(base: u8) -> Vec<u32> {
+        vec![
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x3602_0081, // v_and_b32 v1, 1, v0
+            0x4A02_0283, // v_add_nc_u32 v1, 3, v1
+            0x3402_0285, // v_lshlrev_b32 v1, 5, v1
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xBEA8_047E, // s_mov_b64 s[40:41], exec
+            0xBEAA_047E, // s_mov_b64 s[42:43], exec
+            // loop:
+            0x7E58_0501,                       // v_readfirstlane_b32 s44, v1
+            0x7DA4_022C,                       // v_cmpx_eq_u32 s44, v1
+            0x802E_2C00 | u32::from(base),     // s_add_u32 s46, s<base>, s44
+            0x802F_FD80,                       // s_add_u32 s47, 0, src_scc
+            0xF408_0C17, 0xFA00_0000,          // s_load_dwordx4 s[48:51], s[46:47], 0x0
+            0xBF8C_C07F,                       // s_waitcnt lgkmcnt(0)
+            0x93AD_FF31, 0x000E_0010,          // s_bfe_u32 s45, s49, 0xe0010
+            0x84AD_812D,                       // s_max_u32 s45, s45, 1
+            0x8733_FF33, 0xCFFF_FFFF,          // s_and_b32 s51, s51, 0xcfffffff
+            0x9332_2D32,                       // s_mul_i32 s50, s50, s45
+            0x8833_FF33, 0x3000_0000,          // s_or_b32 s51, s51, 0x30000000
+            0x8731_FF31, 0xC000_FFFF,          // s_and_b32 s49, s49, 0xc000ffff
+            0xE030_1000, 0x800C_0203,          // buffer_load_dword v2, v3, s[48:51], 0 offen
+            0xBEA8_3A28,                       // s_andn2_wrexec_b64 s[40:41], s[40:41]
+            0xBF85_FFEB,                       // s_cbranch_scc1 loop
+            0xBEFE_042A,                       // s_mov_b64 exec, s[42:43]
+            0xBF8C_3F70,                       // s_waitcnt vmcnt(0)
+            0xF800_08CF, 0x0202_0202,          // exp pos0 v2, v2, v2, v2 done
+            0xF800_0941, 0x0000_0001,          // exp prim v1 done
+            S_ENDPGM,
+        ]
+    }
+
+    /// A mesh program's waterfall over a heap in user data 15 (s23), the high dword the carry
+    /// (`s_add_u32 s47, 0, src_scc`), as `2a3a85a9ac995a85` and `ba47036981c5c8eb` load their
+    /// descriptors (#11). s23 is inferred as the resource heap only where the root signature's
+    /// flags place that heap (`native::graphics_heaps`): not with no heap placed, not with the
+    /// heap placed in s22, nor with s23 placed as the sampler heap (the load is a buffer's).
+    #[test]
+    fn infer_roots_takes_a_mesh_waterfalls_carry_only_on_a_placed_heap() {
+        let code: Vec<u8> = mesh_heap_waterfall(23)
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let layout = [param(Constants, 13, 2)];
+        let heaps = |placed: &[(u8, RootType)]| infer_roots(&p, &layout, HwStage::Ms, placed).unwrap().heaps;
+        assert_eq!(heaps(&[(23, ResourceHeap)]), [(23, ResourceHeap)]);
+        assert_eq!(heaps(&[(23, ResourceHeap), (24, SamplerHeap)]), [(23, ResourceHeap)]);
+        assert_eq!(heaps(&[]), []);
+        assert_eq!(heaps(&[(22, ResourceHeap)]), []);
+        assert_eq!(heaps(&[(23, SamplerHeap)]), []);
+    }
 }

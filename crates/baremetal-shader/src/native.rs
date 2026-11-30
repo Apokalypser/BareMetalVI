@@ -795,6 +795,70 @@ pub(crate) fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
         .collect()
 }
 
+/// For each root parameter of a root signature blob, the user-data dwords it takes: 1 for a
+/// descriptor table, 2 for a root CBV, SRV or UAV (an address), `Num32BitValues` for root
+/// constants (1 to 64). `None` if the blob does not read as `RTS0` or a parameter is of another
+/// type.
+pub(crate) fn root_parameter_dwords(blob: &[u8]) -> Option<Vec<u32>> {
+    let rts0 = rts0(blob)?;
+    let word = |at: usize| u32_at(rts0, at).ok();
+    let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
+    (0..count)
+        .map(|i| {
+            let param = at.checked_add(12 * i)?;
+            match word(param)? {
+                0 => Some(1),
+                1 => {
+                    let values = word((word(param + 8)? as usize).checked_add(8)?)?;
+                    (1..=64).contains(&values).then_some(values)
+                }
+                2..=4 => Some(2),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The heaps a guessed graphics program's root signature `blob` lets its shaders index
+/// ([`flagged_heaps`]), as user-data dwords: right after the root parameters, whose user data
+/// starts where the program's metadata records say (`layout`: each record's dword less the
+/// dwords of the parameters before its slot, the same for every record). None when the records
+/// disagree on that start, name a slot the root signature does not have, or the heaps would pass
+/// the 32 user-data dwords, or end elsewhere than a user SGPR count the register image gives
+/// (`user_sgprs`, a pixel program's).
+///
+/// Guess, the graphics side of [`flagged_heaps`]: observed on the 18,829 guessed graphics
+/// containers of a corpus dumped with their root signatures (`docs/native-host-2.md`, "Mesh
+/// programs: a waterfall over the heap past the root constants"). Every heap inferred from its
+/// use (`hi == 0`; 20,962 in vertex, mesh and pixel programs) sits where this places it, every
+/// pixel program's user SGPR count (`emit::graphics::ps_user_sgprs`) ends right after these
+/// heaps, and so does a vertex or mesh program's, read the same way from another word of the
+/// register image; no counterexample. So the two rules, "the last user SGPRs" and "right after
+/// the root parameters", agree.
+pub(crate) fn graphics_heaps(blob: &[u8], layout: &[RootParam], user_sgprs: Option<u8>) -> Vec<(u8, RootType)> {
+    let (Some(flags), Some(dwords)) = (root_signature_flags(blob), root_parameter_dwords(blob)) else {
+        return Vec::new();
+    };
+    let mut start = None;
+    for p in layout {
+        let Some(before) = dwords.get(..usize::from(p.slot)) else { return Vec::new() };
+        let s = i64::from(p.user_data) - i64::from(before.iter().sum::<u32>());
+        if start.is_some_and(|x| x != s) {
+            return Vec::new();
+        }
+        start = Some(s);
+    }
+    let Some(start) = start else { return Vec::new() };
+    let heaps = i64::from(flags & ROOT_RESOURCE_HEAP_INDEXED != 0) + i64::from(flags & ROOT_SAMPLER_HEAP_INDEXED != 0);
+    let end = start + i64::from(dwords.iter().sum::<u32>()) + heaps;
+    match u8::try_from(end) {
+        Ok(end) if start >= 0 && end <= 32 && user_sgprs.is_none_or(|n| n == end) => {
+            flagged_heaps(flags, layout, end)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Root constants that are the last user data of a compute program fill its user SGPRs up to
 /// `user_sgprs`: one record stands for a block of any length, and the code reads the words after
 /// the first (`s6`, `s7`...) from the SGPRs after it.
@@ -2117,6 +2181,54 @@ pub(crate) mod tests {
 
     /// The heaps the flags let the shaders index are the last user SGPRs, the resource heap
     /// first; none in a dword a parameter holds, nor with fewer user SGPRs than heaps.
+    /// A graphics program's heaps follow its root parameters, whose user data starts where its
+    /// records say: three tables, a root SRV and b500 (2 dwords) from user data 8 put the resource
+    /// heap at 15 and the sampler heap at 16. Records that disagree on the start, a slot the root
+    /// signature lacks, a pixel program's user SGPR count that ends elsewhere, heaps past 32
+    /// dwords, or no root signature place none.
+    #[test]
+    fn graphics_heaps_follow_the_root_parameters() {
+        use RootType::{Constants, Descriptor, ResourceHeap, SamplerHeap, Table};
+        let param = |root, user_data, slot, sgprs| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let root = |b500: u32, flags: u32| {
+            let mut root = rts0(&[(0, 0), (0, 0), (0, 0), (3, 0), (1, b500)]);
+            root[20..24].copy_from_slice(&flags.to_le_bytes());
+            root
+        };
+        // Slot 2 (user data 10) has no record: it still takes its dword.
+        let layout = [
+            param(Table, 8, 0, 1),
+            param(Table, 9, 1, 1),
+            param(Descriptor, 11, 3, 2),
+            param(Constants, 13, 4, 2),
+        ];
+        assert_eq!(graphics_heaps(&root(2, 0x400), &layout, None), [(15, ResourceHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0xC00), &layout, None), [(15, ResourceHeap), (16, SamplerHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0x800), &layout, None), [(15, SamplerHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0xC00), &layout, Some(17)), [(15, ResourceHeap), (16, SamplerHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0xC00), &layout, Some(16)), []);
+        assert_eq!(graphics_heaps(&root(2, 0), &layout, None), []);
+        assert_eq!(graphics_heaps(&root(1, 0x400), &layout[..2], None), [(14, ResourceHeap)]);
+        // b500's record at 12 puts the start at 7, the others' at 8: they disagree.
+        let mut moved = layout;
+        moved[3].user_data = 12;
+        assert_eq!(graphics_heaps(&root(2, 0x400), &moved, None), []);
+        let mut slotless = layout;
+        slotless[0].slot = 5;
+        assert_eq!(graphics_heaps(&root(2, 0x400), &slotless, None), []);
+        let high = [param(Table, 30, 0, 1)];
+        assert_eq!(graphics_heaps(&root(2, 0x400), &high, None), []);
+        assert_eq!(graphics_heaps(&[], &layout, None), []);
+        assert_eq!(graphics_heaps(&[7; 24], &layout, None), []);
+    }
+
     #[test]
     fn flagged_heaps_are_the_last_user_sgprs() {
         use RootType::{ResourceHeap, SamplerHeap};
