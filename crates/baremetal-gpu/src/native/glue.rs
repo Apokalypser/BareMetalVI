@@ -6516,7 +6516,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     let Some((queue, gate, done)) = with_title(|t| {
         (
             t.host.backend.create_queue().unwrap(),
-            t.host.backend.create_fence(0).unwrap(),
+            std::rc::Rc::new(t.host.backend.create_fence(0).unwrap()),
             t.host.backend.create_fence(0).unwrap(),
         )
     }) else {

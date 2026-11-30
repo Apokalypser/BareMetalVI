@@ -633,13 +633,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// discharge these obligations but cannot create one; every producer holds TITLE.
     #[cfg(target_os = "macos")]
     pub(super) fn timer_needed(&self) -> bool {
-        !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending()
+        !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
     }
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
+        // Value writes of a submission that never committed, held for a fence value (#484).
+        self.host.pay_held_fills();
         if self.held.is_empty() {
             return;
         }
@@ -976,7 +978,7 @@ mod scheduling_tests {
         let gate = title.fence(10, 0).unwrap();
         // Deliberately stall a backend producer. A title wait must stay CPU-side even after
         // its signal commits; the same rule applies if this producer subsequently fails.
-        title.host.execute(&producer, &[], &[(&*gate, 1)], &[]).unwrap();
+        title.host.execute(&producer, &[], &[(&gate, 1)], &[]).unwrap();
         title.signal_queue(1, 20, 0, 7);
         title.wait_queue(2, 20, 0, 7);
         assert!(title.held.holds_work(2));
