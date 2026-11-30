@@ -6,8 +6,11 @@
 //! crate for it. The loop is `nextEventMatchingMask:` by hand rather than `[NSApp run]`, so the
 //! title finishing is noticed without a delegate class.
 
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
@@ -579,6 +582,60 @@ impl Bar {
     }
 }
 
+const HUD_PREFERENCE_POLL: Duration = Duration::from_millis(100);
+
+struct HudPreference {
+    path: Option<PathBuf>,
+    saved: bool,
+    next_poll: Instant,
+}
+
+impl HudPreference {
+    fn new(path: Option<PathBuf>, now: Instant) -> Self {
+        let saved = path.as_deref().is_some_and(Self::read);
+        Self { path, saved, next_poll: now + HUD_PREFERENCE_POLL }
+    }
+
+    fn read(path: &Path) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "1")
+    }
+
+    fn change(&mut self, now: Instant, in_app: Option<bool>) -> Option<bool> {
+        if let Some(visible) = in_app {
+            self.saved = visible;
+            return Some(visible);
+        }
+        let path = self.path.as_deref()?;
+        if now < self.next_poll {
+            return None;
+        }
+        self.next_poll = now + HUD_PREFERENCE_POLL;
+        let saved = Self::read(path);
+        (std::mem::replace(&mut self.saved, saved) != saved).then_some(saved)
+    }
+}
+
+unsafe extern "C" {
+    fn bm_settings_take_hud_change() -> std::ffi::c_int;
+    fn bm_settings_set_hud_state(visible: std::ffi::c_int);
+    fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
+    fn bm_stats_update(view: *mut AnyObject, fps: f64);
+}
+
+/// The content view owns the panel. Keep it when hidden to preserve its display mode.
+unsafe fn set_hud_visible(window: &AnyObject, hud: &mut Option<NonNull<AnyObject>>, visible: bool) {
+    // SAFETY: the caller is on AppKit's main thread and owns the live window.
+    unsafe {
+        if visible && hud.is_none() {
+            *hud = NonNull::new(bm_stats_attach(window));
+        }
+        if let Some(view) = hud {
+            let _: () = msg_send![view.as_ptr(), setHidden: Bool::new(!visible)];
+        }
+        bm_settings_set_hud_state(i32::from(visible));
+    }
+}
+
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
@@ -588,14 +645,14 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
         let view: *mut AnyObject = msg_send![window, contentView];
         msg_send![view, layer]
     };
+    let mut hud_preference = HudPreference::new(
+        std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from),
+        Instant::now(),
+    );
+    let mut hud_visible = baremetal_core::env_flag("BAREMETAL_STATS_HUD", hud_preference.saved);
     let mut hud = None;
-    if baremetal_core::env_on("BAREMETAL_STATS_HUD") {
-        unsafe extern "C" {
-            fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
-        }
-        // SAFETY: the live window and its retained content view own the HUD throughout this loop.
-        hud = Some(unsafe { bm_stats_attach(window) });
-    }
+    // SAFETY: the live window and its retained content view own the HUD throughout this loop.
+    unsafe { set_hud_visible(window, &mut hud, hud_visible) };
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     loop {
         let go_on = autoreleasepool(|_| {
@@ -615,12 +672,21 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 if !event.is_null() && (!game_is_key.as_bool() || !key_event(event)) {
                     let _: () = msg_send![app, sendEvent: event];
                 }
-                let sample = stats.sample(std::time::Instant::now(), baremetal_gpu::native::frame_stats);
-                if let (Some(view), Some(sample)) = (hud, &sample) {
-                    unsafe extern "C" {
-                        fn bm_stats_update(view: *mut AnyObject, fps: f64);
-                    }
-                    bm_stats_update(view, sample.fps.unwrap_or(-1.0));
+                let now = Instant::now();
+                let local_change = match bm_settings_take_hud_change() {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                };
+                if let Some(visible) = hud_preference.change(now, local_change)
+                    && visible != hud_visible
+                {
+                    hud_visible = visible;
+                    set_hud_visible(window, &mut hud, visible);
+                }
+                let sample = stats.sample(now, baremetal_gpu::native::frame_stats);
+                if let (true, Some(view), Some(sample)) = (hud_visible, hud, &sample) {
+                    bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0));
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
                 if !key.as_bool() {
@@ -741,6 +807,27 @@ mod tests {
         assert_eq!(playing.worst_ms, 38.0);
         assert_eq!(stats.sample(at(1500), || (15, 0.0)).unwrap().fps, Some(0.0));
         assert_eq!(stats.sample(at(2500), || (37, 50.0)).unwrap().fps, Some(22.0));
+    }
+
+    #[test]
+    fn hud_preference_applies_in_app_changes_and_reads_launcher_updates() {
+        let path = std::env::temp_dir().join(format!("baremetal-hud-preference-{}", std::process::id()));
+        std::fs::write(&path, "0").unwrap();
+        let start = Instant::now();
+        let mut preference = HudPreference::new(Some(path.clone()), start);
+        let initially_on = preference.saved;
+        std::fs::write(&path, "1").unwrap();
+        let before_poll = preference.change(start, None);
+        let external_on = preference.change(start + HUD_PREFERENCE_POLL, None);
+        std::fs::write(&path, "0").unwrap();
+        let local_off = preference.change(start + HUD_PREFERENCE_POLL, Some(false));
+        let duplicate = preference.change(start + 2 * HUD_PREFERENCE_POLL, None);
+        std::fs::remove_file(path).unwrap();
+        assert!(!initially_on);
+        assert_eq!(before_poll, None);
+        assert_eq!(external_on, Some(true));
+        assert_eq!(local_off, Some(false));
+        assert_eq!(duplicate, None);
     }
 
     #[test]

@@ -31,9 +31,9 @@ its live buttons, stick positions, and triggers. The key mapping underneath
 lists the keyboard equivalents and highlights them as gamepad inputs arrive.
 
 **Version** shows copyable version and revision details. **Credits** links to
-the project contributors and license. **HUD** saves the performance overlay
-preference for future windowed runs. It defaults to off. The
-`BAREMETAL_STATS_HUD` environment variable can override it for a single launch.
+the project contributors and license. **HUD** shows or hides the performance
+overlay during play and saves the preference for future runs. It defaults to
+off. `BAREMETAL_STATS_HUD` can set the initial state for a single launch.
 
 `native-setup.sh` and `run-native.sh` use Cargo's resolved `target_directory`
 from `cargo metadata --format-version 1 --no-deps --offline`. This honors

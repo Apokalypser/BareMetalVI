@@ -426,25 +426,27 @@ test_hud_preference() {
   fixture "$default"
   cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
 #!/bin/bash
-printf '%s' "${BAREMETAL_STATS_HUD-unset}" > "$RECORD"
+printf '%s\n%s' "$BAREMETAL_SETTINGS_HUD_PATH" "${BAREMETAL_STATS_HUD-unset}" > "$RECORD"
 FIXTURE
 
   run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == unset ]] || fail "HUD should default to off"
+  [[ "$rc" == 0 && $(head -n 1 "$RECORD") == "$settings/StatsHUD" ]] ||
+    fail "HUD preference path was not forwarded"
+  [[ $(tail -n 1 "$RECORD") == unset ]] || fail "an override was set by default"
 
   printf 1 > "$settings/StatsHUD"
   run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == 1 ]] || fail "saved HUD preference was not forwarded"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == unset ]] || fail "saved HUD became an override"
 
   BAREMETAL_STATS_HUD=0 run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == 0 ]] || fail "explicit HUD override was ignored"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == 0 ]] || fail "explicit HUD override was ignored"
   [[ $(cat "$settings/StatsHUD") == 1 ]] || fail "override changed the saved HUD preference"
 
   printf 0 > "$settings/StatsHUD"
   run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == unset ]] || fail "saved off preference enabled the HUD"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == unset ]] || fail "saved off preference became an override"
   BAREMETAL_STATS_HUD=1 run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == 1 ]] || fail "scripted HUD opt-in stopped working"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == 1 ]] || fail "scripted HUD opt-in stopped working"
 }
 
 # Optional names allow the central regression to be checked against old scripts.

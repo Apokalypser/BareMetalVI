@@ -461,6 +461,12 @@ static NSString *logField(NSString *text, NSString *pattern) {
     return match ? [text substringWithRange:[match rangeAtIndex:1]] : nil;
 }
 
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+static LauncherSettings *embeddedSettings;
+static int runningHUDState = -1;
+static int pendingHUDChange = -1;
+#endif
+
 @implementation LauncherSettings
 
 - (void)displayIcon:(NSImage *)image {
@@ -569,13 +575,22 @@ static NSString *logField(NSString *text, NSString *pattern) {
 }
 
 - (void)refreshHUDPreference {
-    self.hudSwitch.state = [[self readPreference:@"StatsHUD"] isEqualToString:@"1"]
-        ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL enabled = [[self readPreference:@"StatsHUD"] isEqualToString:@"1"];
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+    if (runningHUDState >= 0) enabled = runningHUDState != 0;
+#endif
+    self.hudSwitch.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)changeHUDPreference:(NSSwitch *)sender {
-    [self savePreference:@"StatsHUD" value:sender.state == NSControlStateValueOn ? @"1" : @"0"];
-    [self refreshHUDPreference];
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    if (![self savePreference:@"StatsHUD" value:enabled ? @"1" : @"0"]) {
+        [self refreshHUDPreference];
+        return;
+    }
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+    pendingHUDChange = enabled ? 1 : 0;
+#endif
 }
 
 - (NSView *)hudSettings {
@@ -588,7 +603,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
         settingsRow(@"Show overlay", verticalStack(@[
             self.hudSwitch,
             detailLabel(@"Shows FPS, CPU usage, and memory during play."),
-            detailLabel(@"Applies on the next launch."),
+            detailLabel(@"Updates the overlay during play."),
         ], 6)),
         settingsSeparator(),
         settingsRow(@"Display modes", detailLabel(@"Click the corner of the HUD to switch between compact and expanded views.")),
@@ -1121,6 +1136,17 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
 @end
 
 #ifdef BAREMETAL_EMBEDDED_SETTINGS
+int bm_settings_take_hud_change(void) {
+    int change = pendingHUDChange;
+    pendingHUDChange = -1;
+    return change;
+}
+
+void bm_settings_set_hud_state(int enabled) {
+    runningHUDState = enabled;
+    [embeddedSettings refreshHUDPreference];
+}
+
 void bm_settings_add_menu_item(NSMenu *menu, const char *version, const char *revision) {
     NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
     NSString *script = environment[@"BAREMETAL_SETTINGS_SCRIPT"];
@@ -1128,8 +1154,8 @@ void bm_settings_add_menu_item(NSMenu *menu, const char *version, const char *re
     NSString *savedIcon = environment[@"BAREMETAL_SETTINGS_ICON_PATH"];
     if (!script.length || !binary.length || !savedIcon.length) return;
     // NSMenuItem does not retain its target. One controller serves the application menu.
-    static LauncherSettings *settings;
-    settings = [LauncherSettings new];
+    embeddedSettings = [LauncherSettings new];
+    LauncherSettings *settings = embeddedSettings;
     settings.savedIcon = savedIcon;
     settings.script = script;
     settings.binary = binary;
