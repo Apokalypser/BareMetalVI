@@ -130,7 +130,7 @@ fn a_tiled_title_texture_is_detiled_into_the_host_texture() {
 /// without another detile/upload pass.
 #[test]
 fn a_linear_single_mip_texture_reads_title_memory_directly() {
-    let Some(pool) = pool(9102, 8) else { return };
+    let Some(pool) = pool(65502, 8) else { return };
     let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     tile(&pool, 0, &info.layout);
