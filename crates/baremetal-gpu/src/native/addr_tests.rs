@@ -1654,6 +1654,68 @@ fn a_released_pools_pair_serves_the_next_pool() {
     check_computed(&g, 0x2_0000, 0x6_0000);
 }
 
+/// On real Metal hardware with residency sets enabled: releasing a pool whose buffer was held in
+/// both a heap's reserved pool-offset pair slots and a descriptor slot whose 12-byte record the
+/// title then zeroed removes the pool buffer from the heap's residency set before unmapping, so a
+/// subsequent command buffer binding the heap runs cleanly without referencing the unmapped pool.
+#[test]
+fn released_pool_leaves_metal_heap_residency_set_before_unmap() {
+    use baremetal_backend::backend::ComputeBackend;
+
+    let Some(t) = title() else { return };
+    let f = Fixture::new(&t);
+    let mut records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+
+    // Put `f`'s pool into BOTH the reserved pair slots and slot 0, then commit the heap on Metal.
+    let _ = t.host.memory_table(&heap).unwrap();
+    t.host.write_pairs(&heap).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(VA_A, 64));
+    assert!(t.host.mirror(start).unwrap());
+
+    let queue = t.host.backend.create_queue().unwrap();
+    let done = t.host.backend.create_fence(0).unwrap();
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    t.host.execute(&queue, &[&l], &[], &[(&done, 1)]).unwrap();
+    assert!(t.host.backend.wait(&done, 1, 10_000));
+
+    let before_buffers = t
+        .host
+        .backend
+        .heap_allocations(&heap.heap, &[])
+        .map(|a| a.into_iter().filter(|x| !x.texture).count());
+
+    // Zero slot 0's record bytes (so `follow_title_pages`'s `mirror` returns `Ok(false)`) and
+    // release the pool.
+    records[0..3].fill(0);
+    t.host.memory().pool_released(&f.info);
+    let mut l2 = NativeList::default();
+    l2.set_heaps(Some(&heap), None);
+    t.host.execute(&queue, &[&l2], &[], &[(&done, 2)]).unwrap();
+    assert!(t.host.backend.wait(&done, 2, 10_000));
+
+    let after_buffers = t
+        .host
+        .backend
+        .heap_allocations(&heap.heap, &[])
+        .map(|a| a.into_iter().filter(|x| !x.texture).count());
+    if let (Some(before), Some(after)) = (before_buffers, after_buffers) {
+        assert!(
+            after < before,
+            "released pool buffer must be removed from heap residency set (before={before}, after={after})"
+        );
+    }
+    // Now unmap `f` and submit another command buffer binding `heap`: must succeed cleanly.
+    drop(f);
+    let mut l3 = NativeList::default();
+    l3.set_heaps(Some(&heap), None);
+    t.host.execute(&queue, &[&l3], &[], &[(&done, 3)]).unwrap();
+    assert!(t.host.backend.wait(&done, 3, 10_000));
+    drop(records);
+}
+
 /// Memory no pool shows reads as zero and its writes are dropped, in a page past a mapping, in a
 /// 256 MiB region with no mapping at all and in the pool's own range below it; none of it lands in
 /// the pool where a naive offset from the mapping would put it.

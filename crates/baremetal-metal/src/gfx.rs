@@ -7613,6 +7613,28 @@ mod heap_set_tests {
     }
 
     #[test]
+    fn title_aliases_and_stitched_spans_stay_off_pool_set() {
+        let m = Metal::new().unwrap().with_residency_sets(true);
+        let q = m.create_queue().unwrap();
+        let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
+        // SAFETY: non-zero 64 KiB page-aligned allocation; outlives `alias` and `span`.
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!mem.is_null());
+        let alias = m.wrap_title_alias(mem, layout.size()).unwrap();
+        let (span, _) = m.wrap_title_span(layout.size(), &[(0, mem, layout.size())]).unwrap();
+        assert!(!alias.pool, "title aliases must stay encoder-named");
+        assert!(!span.pool, "stitched spans must stay encoder-named");
+        m.make_resident(&q, &[&alias, &span]).unwrap();
+        assert!(!alias.is_resident(), "title alias must never join pool_set");
+        assert!(!span.is_resident(), "stitched span must never join pool_set");
+        assert_eq!(m.residency_counts().added, 0);
+        drop(span);
+        drop(alias);
+        // SAFETY: both Metal buffers have dropped and no command buffer used them.
+        unsafe { std::alloc::dealloc(mem, layout) };
+    }
+
+    #[test]
     fn tracked_title_wrap_stays_off_pool_set_and_signals_deallocator_after_heap_and_gpu_finish() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_residency_sets(true);
