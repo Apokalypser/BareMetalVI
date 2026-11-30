@@ -111,8 +111,7 @@ struct TranslationJob {
 struct TranslationGroup {
     class: usize,
     remaining: usize,
-    hits: usize,
-    misses: usize,
+    estimated_misses_left: f64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -187,8 +186,7 @@ impl TranslationEta {
                 groups.push(TranslationGroup {
                     class,
                     remaining: chunk.len(),
-                    hits: samples - misses,
-                    misses,
+                    estimated_misses_left: chunk.len() as f64 * misses as f64 / samples as f64,
                 });
             }
             for &index in &probes[class] {
@@ -229,12 +227,9 @@ impl TranslationEta {
             self.pending_representatives[group.class] -= 1;
         }
         match hit {
-            Some(true) => {
-                group.hits += 1;
-                self.cached.record(elapsed);
-            }
+            Some(true) => self.cached.record(elapsed),
             Some(false) => {
-                group.misses += 1;
+                group.estimated_misses_left = (group.estimated_misses_left - 1.0).max(0.0);
                 self.translated[group.class].record(elapsed);
                 if job.representative {
                     self.representative[group.class].record(elapsed);
@@ -247,21 +242,24 @@ impl TranslationEta {
     fn seconds(&self) -> Option<u64> {
         let mut worker_seconds = 0.0;
         for group in self.groups.iter().filter(|group| group.remaining != 0) {
-            let samples = (group.hits + group.misses) as f64;
             let remaining = group.remaining as f64;
-            if group.hits != 0 {
-                worker_seconds += remaining * (group.hits as f64 / samples) * self.cached.mean()?;
+            // Completed hits do not predict the next jobs: they finish before slower misses.
+            let misses = group.estimated_misses_left.min(remaining);
+            let hits = remaining - misses;
+            if hits > 0.0 {
+                worker_seconds += hits * self.cached.mean()?;
             }
-            if group.misses != 0 {
+            if misses > 0.0 {
                 let class = group.class;
                 let time = self.representative[class].mean().or_else(|| {
-                    if self.pending_representatives[class] == 0 {
-                        self.translated[class].mean()
+                    let ordinary = self.translated[class];
+                    if ordinary.samples >= 2 || self.pending_representatives[class] == 0 {
+                        ordinary.mean()
                     } else {
                         None
                     }
                 })?;
-                worker_seconds += remaining * (group.misses as f64 / samples) * time;
+                worker_seconds += misses * time;
             }
         }
         Some((worker_seconds / self.workers as f64).ceil() as u64)
@@ -522,11 +520,12 @@ fn translate(
                         let k = match shaders::read_kept(file) {
                             None => 3,
                             Some(container) => {
-                                let cached = shaders::cached(&container);
-                                if cached && !compute {
+                                if !compute && shaders::cached(&container) {
                                     0
                                 } else {
-                                    match shaders::translate(&container) {
+                                    let (translation, cached) =
+                                        shaders::translate_with_cache_status(&container);
+                                    match translation {
                                         Ok(h) => {
                                             if compute && h.stage == HwStage::Cs {
                                                 let name = file
@@ -598,7 +597,8 @@ mod tests {
     fn the_warm_up_translates_what_a_run_kept() {
         let dir = std::env::temp_dir().join(format!("baremetal-warm-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        baremetal_gpu::shader_cache::use_native_cache(dir.clone()).expect("a cache folder");
+        let build_dir =
+            baremetal_gpu::shader_cache::use_native_cache(dir.clone()).expect("a cache folder");
 
         // A synthetic pixel program: v_mov_b32 v0, 1; an export; s_endpgm.
         let code: Vec<u8> = [0x7E00_0281u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000]
@@ -650,6 +650,22 @@ mod tests {
         );
         assert_eq!(
             translate(&files, 2, false, &progress, false, &[]).0,
+            [1, 0, 0, 1]
+        );
+        let entry = walkdir::WalkDir::new(build_dir.join("translated"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_type().is_file())
+            .expect("the synthetic shader's cache entry");
+        std::fs::write(entry.path(), b"cut short").unwrap();
+        assert!(shaders::cached(&container), "a damaged entry still exists");
+        assert_eq!(
+            translate(&files, 2, false, &progress, true, &[]).0,
+            [0, 1, 0, 1],
+            "an unreadable cache entry requires a translation"
+        );
+        assert_eq!(
+            translate(&files, 2, false, &progress, true, &[]).0,
             [1, 0, 0, 1]
         );
 
@@ -764,6 +780,46 @@ mod tests {
         assert_eq!(jobs[0].index, 0, "no work to bring forward on a warm cache");
         warm.complete(jobs[0], Some(true), Duration::from_millis(10));
         assert_eq!(warm.seconds(), Some(1));
+    }
+
+    #[test]
+    fn early_cache_hits_leave_the_remaining_misses_in_the_estimate() {
+        let (jobs, mut eta) = TranslationEta::plan(&[120 * 1024; 128], 8, |i| i < 16 || i >= 32);
+        let first_miss = jobs[0];
+        assert!((16..32).contains(&first_miss.index));
+        eta.complete(first_miss, Some(false), Duration::from_secs(30));
+        for job in jobs.into_iter().filter(|job| job.index < 16) {
+            eta.complete(job, Some(true), Duration::from_millis(1));
+        }
+        assert_eq!(
+            eta.seconds(),
+            Some(57),
+            "15 remaining misses at 30 s on eight workers"
+        );
+    }
+
+    #[test]
+    fn ordinary_timings_can_provisionally_estimate_before_the_probes_finish() {
+        let (jobs, mut eta) = TranslationEta::plan(&[120 * 1024; 32], 4, |_| false);
+        let mut ordinary = jobs.iter().copied().filter(|job| !job.representative);
+        eta.complete(
+            ordinary.next().unwrap(),
+            Some(false),
+            Duration::from_secs(2),
+        );
+        assert_eq!(eta.seconds(), None);
+        eta.complete(
+            ordinary.next().unwrap(),
+            Some(false),
+            Duration::from_secs(2),
+        );
+        assert_eq!(eta.seconds(), Some(15));
+        eta.complete(jobs[0], Some(false), Duration::from_secs(4));
+        assert_eq!(
+            eta.seconds(),
+            Some(29),
+            "prefer the representative timing once available"
+        );
     }
 
     #[test]
