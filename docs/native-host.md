@@ -1670,6 +1670,10 @@ offsets back from them (the field layouts below match the values seen):
 
 Metal binds the pipeline's depth-stencil state on every draw. When both tests are disabled,
 passing `nil` clears the previous draw's comparison and depth writes within the same render pass.
+Metal's validation forbids `nil`, so such a draw after one with a state binds a default state, made
+once with the device (`Metal::new`): encoding allocates none. When Metal returns no state for a
+pipeline (rare, not documented when), the pipeline is not made and the error says so; it was a
+host panic before (#501).
 
 #### The first world frame is black (27 November, Series S, headless)
 
