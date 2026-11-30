@@ -340,6 +340,7 @@ fn watch_asset_zeroing(name: &str, root: u64) {
     let was = seen.remove(&root);
     let mut now: Samples = Vec::with_capacity(SAMPLES);
     let mut zeroed: Vec<u64> = Vec::new();
+    let mut fresh: Vec<u64> = Vec::new();
     for i in 0..SAMPLES {
         let mut b = [0u8; 16];
         if !super::safe_read((root + i as u64 * STEP) as *const u8, &mut b) {
@@ -350,10 +351,36 @@ fn watch_asset_zeroing(name: &str, root: u64) {
             None => (0, b),
         };
         let stable = if before == b { held.saturating_add(1) } else { 0 };
-        if before != b && held >= STABLE && before.iter().any(|&x| x != 0) && b.iter().all(|&x| x == 0) {
-            zeroed.push(i as u64 * STEP);
+        if before != b && before.iter().any(|&x| x != 0) && b.iter().all(|&x| x == 0) {
+            if held >= STABLE {
+                zeroed.push(i as u64 * STEP);
+            } else {
+                // Not stable long enough to report on its own; a 400-byte zero run is reported
+                // anyway (#14: geometry whose first 400 bytes are zeroed, often soon after load).
+                fresh.push(i as u64 * STEP);
+            }
         }
         now.push((b, stable));
+    }
+    {
+        let zero16 = |at: u64| {
+            let mut b = [0u8; 16];
+            super::safe_read(at as *const u8, &mut b) && b.iter().all(|&x| x == 0)
+        };
+        for off in fresh {
+            let first = root + off;
+            let (mut lo, mut hi) = (first, first + 16);
+            while first - lo < 1024 && lo >= 16 && zero16(lo - 16) {
+                lo -= 16;
+            }
+            while hi - first < 1024 && zero16(hi) {
+                hi += 16;
+            }
+            if (0x180..=0x1a0).contains(&(hi - lo)) && !zeroed.iter().any(|&z| root + z >= lo && root + z < hi) {
+                zeroed.push(off);
+            }
+        }
+        zeroed.sort_unstable();
     }
     if !zeroed.is_empty() && LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
         let from = was.as_ref().map_or(0, |w| w.0);
