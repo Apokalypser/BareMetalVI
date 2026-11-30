@@ -4,6 +4,8 @@
 
 This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. Today the title's code runs as x86-64 under Rosetta in an x86-64 macOS process. The ARM64 static recompiler plugs into the same host interfaces from an arm64 process, and the Metal backend runs behind `baremetal-gpu`.
 
+See [switch documentation](switches/) for individual switch entries.
+
 ## macOS setup and launcher paths
 
 `native-setup.sh` and `run-native.sh` use Cargo's resolved `target_directory`

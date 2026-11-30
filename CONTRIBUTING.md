@@ -94,7 +94,7 @@ One issue is one task. If an issue covers several pieces of work (a tracker), sa
 
 | Job | What it checks |
 | --- | --- |
-| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, and the Bash 3.2 self-tests of the scripts in `tools/` |
+| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), and the Bash 3.2 self-tests of the scripts in `tools/` |
 | Clippy (Windows target) | Lints the macOS target with `tools/macos/clippy-macos.sh` and its shrink-only allow list. The job keeps its old name only because the repository ruleset requires that check name |
 | Unit tests | `cargo test --workspace --no-run` (every test target compiles) and the tests that need no GPU and no Metal Shader Converter |
 | Tests that need a Mac | Not required: the `baremetal-hle`, `baremetal` app, `baremetal-rt` and `baremetal-metal` tests (the metal tests skip without the Metal Shader Converter) |
@@ -122,7 +122,7 @@ Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml
 
 ## Debugging a run
 
-Every diagnostic is an environment variable listed in [docs/switches.md](docs/switches.md). A few common ones:
+Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [docs/native-host.md](docs/native-host.md) explains many under "Bring-up diagnostics". A few common ones:
 
 | Variable | What it does |
 | --- | --- |
