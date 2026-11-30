@@ -3,12 +3,13 @@
 
 *                                  @LakshanSivakumar
 
-/crates/baremetal-gpu/src/native/  @LakshanSivakumar
+/crates/baremetal-gpu/src/native/  @LakshanSivakumar @bulbulogludemir
 /crates/baremetal-shader/          @LakshanSivakumar
 /crates/baremetal-hle/             @LakshanSivakumar
 /crates/baremetal-loader/          @LakshanSivakumar
 /crates/baremetal-metal/           @LakshanSivakumar
 /tools/                            @LakshanSivakumar
+/tools/macos/                      @LakshanSivakumar @bulbulogludemir
 /xtask/                            @LakshanSivakumar
 /docs/                             @LakshanSivakumar
 
