@@ -113,10 +113,8 @@ pub(crate) mod pred {
     pub const OGE: u8 = 3;
     pub const OLT: u8 = 4;
     pub const OLE: u8 = 5;
-    // Not emitted: the AMD D3D12 driver treats it as UNE, so `v_cmp_lg`
+    // Predicate 6 (ONE) is not emitted: the AMD driver treats it as UNE, so `v_cmp_lg`
     // lowers as OLT | OGT instead.
-    #[allow(dead_code)]
-    pub const ONE: u8 = 6;
     pub const ORD: u8 = 7;
     pub const UNO: u8 = 8;
     pub const UEQ: u8 = 9;
@@ -539,7 +537,7 @@ impl Module {
     /// What the instructions [`Module::write`] writes use, of what the
     /// shader flags declare (which must match it, or the validator refuses
     /// the module: "Flags must match usage").
-    #[allow(dead_code, reason = "standalone analysis for callers without an emission plan")]
+    #[cfg(test)]
     pub fn uses(&self) -> Uses {
         self.uses_with_plan(&self.plan())
     }
@@ -949,7 +947,7 @@ impl Module {
         plan
     }
 
-    #[allow(dead_code, reason = "standalone serialization for callers without an emission plan")]
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
         self.write_with_plan(self.plan())
     }
