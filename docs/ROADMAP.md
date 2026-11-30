@@ -16,7 +16,9 @@ Owner: unowned, wanted. Everything else waits on this milestone.
 - [#411](../../../issues/411) dev does not compile baremetal-gpu's tests (repaired by #518)
 - [#492](../../../issues/492) Traced import stubs clobber XMM0
 - [#513](../../../issues/513) One typed switch registry
-- [#514](../../../issues/514) CI gaps
+- [#561](../../../issues/561) GPU tests: the remaining inline skip sites
+- [#562](../../../issues/562) Nightly GPU suite on one team Mac against dev
+- [#563](../../../issues/563) CI: the macOS checks required under their real names
 - [#524](../../../issues/524) Audio: a switch to keep unattended runs off the speakers
 - [#539](../../../issues/539) Run summary: fatal signals, timing lines and switch docs
 - [#540](../../../issues/540) HDR decode in the target dump
