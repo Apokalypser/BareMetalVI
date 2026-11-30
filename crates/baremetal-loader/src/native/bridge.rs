@@ -9,10 +9,11 @@
 //! TSD base, loads System V argument registers and the stack arguments
 //! (up to 12 integer or pointer arguments), calls, switches GS back and
 //! returns. The result is in `rax`, or `xmm0` for a float, in both ABIs, so
-//! it passes through. Host functions with float or double arguments cannot
-//! be remapped without their signature, so they are written
-//! `extern "win64"` and bound through `baremetal_bridge_win64`, which swaps
-//! GS and nothing else. See [`declare_win64`].
+//! it passes through (kept across a traced stub's logging). Host functions
+//! with float or double arguments cannot be remapped without their
+//! signature, so they are written `extern "win64"` and bound through
+//! `baremetal_bridge_win64`, which swaps GS and nothing else. See
+//! [`declare_win64`].
 //!
 //! **Host to title.** [`call_win64`] puts arguments where the Windows ABI
 //! wants them (four registers, 32 bytes of shadow space, the rest on the
@@ -47,7 +48,7 @@ core::arch::global_asm!(
     "push r12",
     "push r13",
     "push r14",
-    "sub rsp, 0x100",
+    "sub rsp, 0x110",
     // The four register arguments, then the registers Windows keeps for us.
     "mov [rsp + 0x30], rcx",
     "mov [rsp + 0x38], rdx",
@@ -115,6 +116,8 @@ core::arch::global_asm!(
     "xor eax, eax",
     "call r13",
     "mov r13, rax",
+    // A float result: `trace_ret` and the GS switch may clobber xmm0 (#492).
+    "movaps [rsp + 0x100], xmm0",
     "mov qword ptr [r12 + {in_host}], 0",
     "test r14, 1",
     "jz 8f",
@@ -130,6 +133,7 @@ core::arch::global_asm!(
     "mov eax, {set_gs}",
     "syscall",
     "mov rax, r13",
+    "movaps xmm0, [rsp + 0x100]",
     "movaps xmm6, [rsp + 0x50]",
     "movaps xmm7, [rsp + 0x60]",
     "movaps xmm8, [rsp + 0x70]",
@@ -140,7 +144,7 @@ core::arch::global_asm!(
     "movaps xmm13, [rsp + 0xC0]",
     "movaps xmm14, [rsp + 0xD0]",
     "movaps xmm15, [rsp + 0xE0]",
-    "add rsp, 0x100",
+    "add rsp, 0x110",
     "pop r14",
     "pop r13",
     "pop r12",
@@ -405,6 +409,13 @@ pub(crate) fn traced_name(context: usize) -> Option<(&'static str, &'static str,
 }
 
 extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, start: u64, args: *const u64) {
+    // The System V ABI lets this clobber xmm0, and logging or formatting may; in tests it
+    // always does, so the stub's save of a float result is checked (#492).
+    #[cfg(test)]
+    // SAFETY: overwrites a register the ABI leaves to the callee.
+    unsafe {
+        core::arch::asm!("pcmpeqd xmm0, xmm0", out("xmm0") _)
+    };
     if callbacks_enabled() {
         note_callbacks(info, args);
     }
@@ -872,5 +883,49 @@ pub fn report_callbacks() {
     tracing::warn!("callbacks: {} registered, {yes} called by the host, {} never", map.len(), never.len());
     for line in never {
         tracing::warn!("never called: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn one_and_a_half() -> f64 {
+        1.5
+    }
+
+    /// Calls the Windows x64 function `f` and stores the `xmm0` it returns at `out`.
+    #[unsafe(naked)]
+    extern "win64" fn call_keeping_xmm0(f: usize, out: *mut u64) {
+        core::arch::naked_asm!(
+            "push rbx",
+            "mov rbx, rdx",
+            "sub rsp, 0x20",
+            "call rcx",
+            "movq [rbx], xmm0",
+            "add rsp, 0x20",
+            "pop rbx",
+            "ret",
+        )
+    }
+
+    #[test]
+    fn traced_import_keeps_a_float_result_in_xmm0() {
+        let context = traced_import("api-ms-win-crt-convert-l1-1-0.dll", "strtod");
+        let mut block = StubBlock::new(1).unwrap();
+        let stub = block
+            .emit(one_and_a_half as *const () as usize, context, false)
+            .unwrap();
+        block.seal().unwrap();
+        let mut out = 0u64;
+        // SAFETY: `call_keeping_xmm0` is a Windows x64 function of two arguments, and the
+        // stub bridges to a host function of none.
+        unsafe {
+            call_win64(
+                call_keeping_xmm0 as *const () as usize,
+                &[stub as u64, (&raw mut out) as u64],
+            )
+        };
+        assert_eq!(f64::from_bits(out), 1.5);
     }
 }
