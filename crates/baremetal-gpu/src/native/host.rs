@@ -2848,6 +2848,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// they were last mirrored. The title copies records into its shader-visible heaps with plain
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
+    /// `BAREMETAL_TRACE_SHARED` (#14): a named program's table entries `pick` keeps, as the
+    /// command is prepared, with the backend entry's words (`shared_trace::prepared`).
+    #[cfg(target_os = "macos")]
+    fn trace_prepared(&self, root: &[Option<Root<B>>], binding: Option<&Binding>, how: &str, pick: impl Fn(&(String, bool, u64, u64)) -> bool) {
+        let Some(b) = binding.filter(|b| super::shared_trace::named(&b.name)) else { return };
+        let picked: Vec<(String, u64, u64, u64, Option<[u64; 3]>)> = self
+            .table_buffers(root, &b.table_entries)
+            .into_iter()
+            .filter(|e| pick(e))
+            .filter_map(|(label, _, a, l)| {
+                let (slot, k) = label.split_once('.').and_then(|(s, k)| Some((s.parse::<usize>().ok()?, k.parse::<usize>().ok()?)))?;
+                let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+                Some((label, h.start + (*at + k) as u64 * Self::step(h.kind), a, l, self.backend.entry_words(&h.heap, *at + k)))
+            })
+            .collect();
+        super::shared_trace::prepared(&b.name, &picked, how);
+    }
+
     fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
@@ -4324,21 +4342,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 self.remirror_tables(root, pso.binding.as_ref());
                 #[cfg(target_os = "macos")]
-                if super::shared_trace::is_enabled()
-                    && let Some(b) = &pso.binding
-                {
-                    let uavs: Vec<(String, u64, u64, u64)> = self
-                        .table_buffers(root, &b.table_entries)
-                        .into_iter()
-                        .filter(|e| e.1)
-                        .filter_map(|(label, _, a, l)| {
-                            let (slot, k) = label.split_once('.').and_then(|(s, k)| Some((s.parse::<usize>().ok()?, k.parse::<u64>().ok()?)))?;
-                            let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
-                            Some((label, h.start + (*at as u64 + k) * Self::step(h.kind), a, l))
-                        })
-                        .collect();
-                    super::shared_trace::prepared(&b.name, &uavs, &format!("{groups:?}"));
-                }
+                self.trace_prepared(root, pso.binding.as_ref(), &format!("{groups:?}"), |e| e.1);
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
@@ -4395,6 +4399,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
                 self.remirror_tables(root, binding.as_deref());
+                #[cfg(target_os = "macos")]
+                self.trace_prepared(root, binding.as_deref(), "draw", |e| e.0.ends_with(".4"));
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);

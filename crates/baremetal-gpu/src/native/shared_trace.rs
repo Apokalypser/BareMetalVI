@@ -597,20 +597,23 @@ static DRAW_RECS: Mutex<Option<HashMap<[u8; 12], String>>> = Mutex::new(None);
 /// `SHAREDPREP frame=<n> prog=<name> groups=<..> entries=<label@entry:record:range>,...` for its
 /// unordered-access entries, with `CHANGED` where the record differs from the one the dispatch
 /// had when recorded (the title rewrote the entry before the host submitted the work).
-pub(super) fn prepared(name: &str, uavs: &[(String, u64, u64, u64)], groups: &str) {
-    let Some(c) = config() else { return };
-    if !COLLECTING.load(Ordering::Relaxed) || !c.writers.iter().any(|w| name.contains(w.as_str())) {
-        return;
-    }
+/// Whether pipeline `name` (its shaders' hashes) has one of the `<hash>` writers, while collecting.
+pub(super) fn named(name: &str) -> bool {
+    config().is_some_and(|c| COLLECTING.load(Ordering::Relaxed) && c.writers.iter().any(|w| name.contains(w.as_str())))
+}
+
+pub(super) fn prepared(name: &str, uavs: &[(String, u64, u64, u64, Option<[u64; 3]>)], groups: &str) {
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
-    for (label, ea, a, l) in uavs {
+    for (label, ea, a, l, words) in uavs {
         let mut rec = [0u8; 12];
         if !super::safe_read(*ea as *const u8, &mut rec) {
             continue;
         }
         let changed = pending.as_ref().and_then(|p| p.get(ea)).map_or("unrecorded", |p| if p.1 == rec { "same" } else { "CHANGED" });
-        out.push(format!("{label}@{ea:#x}:{}:{a:#x}+{l}:{changed}", hex(&rec)));
+        // The backend entry as the GPU will read it: its address and size (a raw buffer's).
+        let gpu = words.map_or("-".to_string(), |w| format!("gpu={:#x}+{}{}", w[0], w[2], if w[2] != *l { ":SIZEDIFF" } else { "" }));
+        out.push(format!("{label}@{ea:#x}:{}:{a:#x}+{l}:{changed}:{gpu}", hex(&rec)));
     }
     eprintln!("SHAREDPREP frame={} prog={name} groups={groups} entries={}", crate::frame::current(), out.join(","));
 }

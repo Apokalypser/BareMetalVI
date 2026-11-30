@@ -290,6 +290,10 @@ pub trait ResourceBackend: ComputeBackend {
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Self::Heap, String>;
     /// The GPU address of entry `index`: what a root descriptor table holds.
     fn heap_address(&self, heap: &Self::Heap, index: usize) -> u64;
+    /// Diagnostics (#14): the words entry `index` holds now, where the backend can read them.
+    fn entry_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
+        None
+    }
     /// A raw buffer SRV or UAV over `size` bytes at `title` inside `buffer`.
     fn write_buffer(
         &self,

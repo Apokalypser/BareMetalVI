@@ -1574,6 +1574,11 @@ impl ResourceBackend for Metal {
         heap.buf.gpuAddress() + (index * ENTRY) as u64
     }
 
+    fn entry_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
+        // SAFETY: a checked slot of the shared heap buffer, read only.
+        (index < heap.count).then(|| unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(index).read_volatile() })
+    }
+
     fn write_buffer(
         &self,
         heap: &Heap,
