@@ -38,6 +38,12 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
+    /// Switch profile: default, best, diagnostic, profiles/<name>.toml or a .toml path
+    /// (docs/switches.md). Variables set in the environment win over it. Default:
+    /// BAREMETAL_PROFILE, else `default`. Applied before anything reads a switch.
+    #[arg(long, global = true, value_name = "NAME")]
+    #[allow(dead_code)]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -308,6 +314,8 @@ fn renamed(rest: &str, new_is_set: bool) -> (bool, String) {
 
 fn main() -> Result<()> {
     old_switch_names();
+    // SAFETY: first thing in `main` after the old names, before any other thread starts.
+    unsafe { baremetal_core::switches::profile::apply_to_env() }?;
     // A typo or a retired name would otherwise do nothing without a word.
     baremetal_core::switches::warn_unknown();
     baremetal_core::logging::init("info");

@@ -1,0 +1,14 @@
+# The switches today's best picture of the world was taken with (README, "Run into the lit world").
+# Change this file, not the README, when the set changes, and say why in the pull request.
+description = "Today's best picture of the world: the README's set"
+extends = "default"
+
+[switches]
+# The title builds its pipelines from streams; the console pipeline methods answer E_NOTIMPL.
+CONSOLE_PIPELINES = false
+METAL_RESIDENCY_SETS = "1"
+TEXTURE_DROP_TOP_MIP = "1"
+OUTPUT = "1280x720"
+# The title's own upscaler.
+UPSCALER = "6"
+STEP_OVER = "pool"

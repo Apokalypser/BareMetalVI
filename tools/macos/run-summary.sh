@@ -399,7 +399,7 @@ END {
   printf "  last frame reached: %d\n\n", curframe
 
   if (prof != "") {
-    print "-- BAREMETAL_PROFILE (last dump: " substr(prof, index(prof, "profile at"), 40) ")"
+    print "-- BAREMETAL_TRACE_CALL_TIMES (last dump: " substr(prof, index(prof, "profile at"), 40) ")"
     for (i = 1; i <= np && i <= 10; i++) { x = pl[i]; sub(/^[^ ]+ +[A-Z]+ +[^ ]+ +/, "", x); print "  " substr(x, 1, 140) }
   }
 }'

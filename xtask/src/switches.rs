@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use baremetal_core::switches::{self, Kind, Scope, Status, Switch};
+use baremetal_core::switches::{self, Kind, Scope, Status, Switch, profile};
 
 /// The generated page.
 const DOC: &str = "docs/switches.md";
@@ -120,6 +120,20 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
         }
     }
 
+    // Every profile file loads (names only switches, gives on/off switches on/off values).
+    for file in tracked(root, &["profiles/*.toml"])? {
+        let shipped = profile::SHIPPED
+            .iter()
+            .any(|(n, _)| format!("profiles/{n}.toml") == file);
+        if let Err(e) = profile::load(&root.join(&file).to_string_lossy()) {
+            warn(format!("{file}: {e:#}"));
+        } else if !shipped {
+            warn(format!(
+                "{file} is not built in: add it to profile::SHIPPED"
+            ));
+        }
+    }
+
     // Reads that do not go through the registry yet.
     let direct: Vec<_> = code
         .literals
@@ -159,16 +173,15 @@ fn scan_code(root: &Path) -> Result<Code> {
         registry_uses: BTreeSet::new(),
     };
     for file in tracked(root, &["*.rs"])? {
-        // The table, and this file, whose tests hold made-up names.
-        if file.starts_with(TABLE) || file == "xtask/src/switches.rs" {
-            continue;
-        }
+        // The registry's files and this one: their names are not reads (the tests make some up),
+        // but the registry's own code may use a switch.
+        let own = file.starts_with(TABLE) || file == "xtask/src/switches.rs";
         let Ok(text) = std::fs::read_to_string(root.join(&file)) else {
             continue;
         };
         for (n, line) in text.lines().enumerate() {
             let line = strip_comment(line);
-            for name in exact_literals(line) {
+            for name in exact_literals(line).into_iter().filter(|_| !own) {
                 code.literals
                     .entry(name)
                     .or_default()
@@ -375,6 +388,32 @@ fn page(root: &Path) -> Result<String> {
          **kill switch** is on by default, and turning it off brings back the path a landed change replaced; \
          **diagnostic** a trace, dump or test input; **deprecated** is read only by the retired Windows host.\n"
     );
+    let _ = writeln!(s, "## Profiles\n");
+    let _ = writeln!(
+        s,
+        "A run takes one switch profile from `profiles/`: `--profile <name>` (also in \
+         `tools/macos/run-native.sh`), else `BAREMETAL_PROFILE`, else `default`. A variable set in the \
+         environment wins over the profile.\n"
+    );
+    let _ = writeln!(
+        s,
+        "| Profile | What it is for | Sets |\n| --- | --- | --- |"
+    );
+    for (name, _) in profile::SHIPPED {
+        let p = profile::load(name).with_context(|| format!("profile {name}"))?;
+        let sets: Vec<String> = p
+            .switches
+            .iter()
+            .map(|(sw, v)| format!("`{}={v}`", sw.name))
+            .collect();
+        let _ = writeln!(
+            s,
+            "| `{name}` | {} | {} |",
+            cell(&p.description),
+            sets.join(" ")
+        );
+    }
+    s.push('\n');
     for scope in SCOPES {
         let here: Vec<&Switch> = all.iter().filter(|s| s.scope == scope).collect();
         if here.is_empty() {

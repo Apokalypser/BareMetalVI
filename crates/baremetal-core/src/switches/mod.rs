@@ -19,6 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::sync::{Mutex, OnceLock};
 
 mod list;
+pub mod profile;
 
 pub use list::*;
 
