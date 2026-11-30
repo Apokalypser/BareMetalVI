@@ -409,13 +409,40 @@ test_launch_preferences() {
   [[ "$rc" == 2 && $(cat "$settings/GamePath") == "$input" ]] || fail "invalid path replaced the saved path"
 }
 
+test_hud_preference() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  mkdir -p "$settings"
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s' "${BAREMETAL_STATS_HUD-unset}" > "$RECORD"
+FIXTURE
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == unset ]] || fail "HUD should default to off"
+
+  printf 1 > "$settings/StatsHUD"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 1 ]] || fail "saved HUD preference was not forwarded"
+
+  BAREMETAL_STATS_HUD=0 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 0 ]] || fail "explicit HUD override was ignored"
+  [[ $(cat "$settings/StatsHUD") == 1 ]] || fail "override changed the saved HUD preference"
+
+  printf 0 > "$settings/StatsHUD"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == unset ]] || fail "saved off preference enabled the HUD"
+  BAREMETAL_STATS_HUD=1 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 1 ]] || fail "scripted HUD opt-in stopped working"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences hud_preference
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

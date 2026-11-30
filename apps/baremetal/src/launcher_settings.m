@@ -223,6 +223,7 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
 @property(strong) NSTextField *gameFolder;
 @property(strong) NSButton *forgetFolderButton;
 @property(strong) NSPopUpButton *consoleMenu;
+@property(strong) NSSwitch *hudSwitch;
 @property(strong) NSTextField *logStatus;
 @property(strong) NSButton *openLogButton;
 @property(strong) NSButton *reportButton;
@@ -513,15 +514,30 @@ static NSString *logField(NSString *text, NSString *pattern) {
     return settingsSection(@[settingsRow(@"App icon", iconRow)], self.applyButton);
 }
 
+- (void)refreshHUDPreference {
+    self.hudSwitch.state = [[self readPreference:@"StatsHUD"] isEqualToString:@"1"]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)changeHUDPreference:(NSSwitch *)sender {
+    [self savePreference:@"StatsHUD" value:sender.state == NSControlStateValueOn ? @"1" : @"0"];
+    [self refreshHUDPreference];
+}
+
 - (NSView *)hudSettings {
-    // Keep the HUD controls in this section so they can share the same window.
-    NSTextField *flag = [NSTextField labelWithString:@"BAREMETAL_STATS_HUD=1"];
-    flag.selectable = YES;
-    flag.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightMedium];
+    self.hudSwitch = [NSSwitch new];
+    self.hudSwitch.target = self;
+    self.hudSwitch.action = @selector(changeHUDPreference:);
+    self.hudSwitch.accessibilityLabel = @"Show performance overlay";
+    [self refreshHUDPreference];
     return settingsSection(@[
-        settingsRow(@"Overlay", detailLabel(@"Shows frame rate, CPU usage, and memory while playing.")),
+        settingsRow(@"Show overlay", verticalStack(@[
+            self.hudSwitch,
+            detailLabel(@"Shows FPS, CPU usage, and memory during play."),
+            detailLabel(@"Applies on the next launch."),
+        ], 6)),
         settingsSeparator(),
-        settingsRow(@"Launch option", flag),
+        settingsRow(@"Display modes", detailLabel(@"Click the corner of the HUD to switch between compact and expanded views.")),
     ], nil);
 }
 
@@ -953,6 +969,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     if (!controller) [self fitSettingsWindowToPaneHeight:settingsPaneHeight];
     if ([identifier isEqualToString:@"diagnostics"]) [self refreshDiagnostics];
     if ([identifier isEqualToString:@"launch"]) [self refreshLaunchPreferences];
+    if ([identifier isEqualToString:@"hud"]) [self refreshHUDPreference];
     if (!controller) return;
     [self updateController];
     __weak LauncherSettings *weakSelf = self;
