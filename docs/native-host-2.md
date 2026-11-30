@@ -1,3 +1,5 @@
+> Frozen: no new entries. Investigation notes go in the issue; reference text goes to topic docs. Code comments still cite these files, so nothing is removed.
+
 # Native host notes, continued
 
 Sections moved out of [native-host.md](native-host.md) to keep it under the size limit.
@@ -30,7 +32,6 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 - `BAREMETAL_TRAP_TLS=1`: when lifted code traps (`rt_trap`), also logs the thread's TLS array (its first two slots and the first one's epoch).
 - `BAREMETAL_TRACE_RESUME=1`: logs each resume at an unwound context (`resume rip .. ret .. rsp ..`), the landing pads an exception reaches.
 
-The old `VICTORY_*` names still work for these, as for every switch: `main` copies a `VICTORY_X` variable to `BAREMETAL_X` unless that is set (`old_switch_names`), so `VICTORY_LIFT_DIR` reaches `native_arch.rs` too.
 
 ## Shader and pipeline cache on disk (native path)
 
@@ -517,7 +518,7 @@ Issue #10 asked to confirm that a refused submission still commits and signals. 
 - Title fences are safe in any case. `ID3D12CommandQueue::Signal` goes alone in a submission with no passes, and `Title::pump` keeps it for retry on any error.
 - Empty draws, and draws with no render targets, are skipped, not refused. The host drops a draw with no colour or depth target unless its pipeline can run without attachments, and the backend drops a draw with zero counts (`empty_draw`).
 
-Two holes were left on the split path (`VICTORY_PASSES_PER_BUFFER`; off by default, and `run-native.sh` does not set it):
+Two holes were left on the split path (an old per-buffer pass switch; off by default, and `run-native.sh` does not set it):
 
 - **The next piece cannot start.** If `next_piece` gets no command buffer, the passes from there on are lost. Their fills were paid after the last committed piece, but the fence signals and the queue's order event were not: those are encoded only by the last piece, which never existed. Every later command buffer of the queue then waits for the order value until `recover_lost` pays it 30 s later, and a fence's waiters wait until the title's watchdog. Now they are attached to the last committed piece's `Owed` with the fills, and paid from its completion handler after them (`Owed::attach_refund`, `pay_refund`): fills first, a release fence, then the events raised, never lowered. That is the console's order. Fills and events share one lock, so a payer never raises an event before the fills attached with it are written. A last committed piece that the GPU never reports on, or that was left at a stop, has no completion handler. Its recovery (`Owed::recover`, from `recover_lost` or the stop) now pays the refund too, and counts the piece as done, so a later attach pays at once. Before, refunded fills were not paid on that path either.
 - **No piece event.** The piece event was made after the queue's order value was raised. If it could not be made, the submission returned as never committed with that value lost (the same 30 s wait). It is now made before anything else, so the failure touches no queue or fence state.
@@ -627,7 +628,7 @@ On by default since 29 November (`Options::paired_waves`, set by the native host
 * **Cost.** Each thread does both lanes' vector work; there is half the threads. Measured on an M1 Pro (`split_wave_tests::paired_lanes_at_the_scale_of_a_world_dispatch`, a loop of lane reads): 4,096 groups of four console waves in 5.5 ms against 5.1 ms for the same threads in one-wave groups; `paired_lanes_by_group_count` (ignored, a measurement) is right at every count from 1 to 1,024 groups.
 * **Not taken:** groups that are not a multiple of 64 threads (a console wave would be half a host wave), and the shapes lockstep refuses anyway.
 
-This replaces the barrier of two host waves waited for by spinning that #438 tried (`BAREMETAL_LOCKSTEP_WAVES`): right in small tests, it hung the GPU once more groups than run at once were dispatched (128 groups of four waves on an M1 Pro) and timed out in a game run. Tests (`baremetal-gpu`, Metal, `split_wave_tests`): lane reads in groups of two and four console waves with a different EXEC in each, a per-wave loop sharing LDS with different trip counts, whole-wave prefix sums behind a branch each wave takes differently and behind a branch on a mask ANDed with EXEC (the shape of `eee76bf6`, #258), the refusal of a title barrier in such a loop, the two whole-wave votes used as branches that #527 found in the screen-lighting computes, each under an EXEC skip (`s_bcnt1_i32_b64 s6, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, s[4:5]` then `s_cbranch_vccz`; both refused on the fast path with "a cross-lane operation between host waves in divergent code"), and the world-scale run above; `several_waves_branching_differently_are_refused_today` (the switch off) and a ballot shape the fast path takes, unchanged. Measured (28 November, by alexballvideos-netizen on #541, an M3 Max, Series X): over a corpus of 21,579 shaders, the switch off changes nothing against `main`; on, it gains 10 compute programs (`eee76bf6` among them), loses none and changes no other output, and no shader is still refused for "a cross-lane operation between host waves in divergent code". In game (two headless 330 s runs), that refusal went from 12 to 0, `eee76bf6`, `08b62ac5` and `ab95b63f` ran, and neither run had a GPU time-out or page fault. Not yet established: whether the four ray-traced passes then dispatch real work, and the picture. `--example sweep` reads `BAREMETAL_PAIRED_WAVES` as the native host does.
+This replaces the barrier of two host waves waited for by spinning that #438 tried: right in small tests, it hung the GPU once more groups than run at once were dispatched (128 groups of four waves on an M1 Pro) and timed out in a game run. Tests (`baremetal-gpu`, Metal, `split_wave_tests`): lane reads in groups of two and four console waves with a different EXEC in each, a per-wave loop sharing LDS with different trip counts, whole-wave prefix sums behind a branch each wave takes differently and behind a branch on a mask ANDed with EXEC (the shape of `eee76bf6`, #258), the refusal of a title barrier in such a loop, the two whole-wave votes used as branches that #527 found in the screen-lighting computes, each under an EXEC skip (`s_bcnt1_i32_b64 s6, vcc` then `s_cbranch_scc0`; `s_and_b64 vcc, exec, s[4:5]` then `s_cbranch_vccz`; both refused on the fast path with "a cross-lane operation between host waves in divergent code"), and the world-scale run above; `several_waves_branching_differently_are_refused_today` (the switch off) and a ballot shape the fast path takes, unchanged. Measured (28 November, by alexballvideos-netizen on #541, an M3 Max, Series X): over a corpus of 21,579 shaders, the switch off changes nothing against `main`; on, it gains 10 compute programs (`eee76bf6` among them), loses none and changes no other output, and no shader is still refused for "a cross-lane operation between host waves in divergent code". In game (two headless 330 s runs), that refusal went from 12 to 0, `eee76bf6`, `08b62ac5` and `ab95b63f` ran, and neither run had a GPU time-out or page fault. Not yet established: whether the four ray-traced passes then dispatch real work, and the picture. `--example sweep` reads `BAREMETAL_PAIRED_WAVES` as the native host does.
 
 #### The paired form as the default retry (#2, #5, 29 November)
 
@@ -1788,8 +1789,8 @@ so the rebuilt handle (generation + 1) is never found. Since the hang watchdog i
   `native::pool_watch::tests` (stores from two threads on a page of the test's, before and after
   values, the page closed after each, the spec's three forms).
 - **`BAREMETAL_LOOKUP_EXIT`** (on by default for the known build; `=0` leaves the title's code as
-  it is): the lookup gets the "not there" exit it lacks. Ported from maaalrey's `VICTORY_LOOKUP_EXIT`
-  (Native-Victory-macOS #565), with the build's three offsets in `KnownBuild::lookup_exit` and the
+  it is): the lookup gets the "not there" exit it lacks. Ported from maaalrey's lookup-exit patch
+  in the Native-Victory-macOS fork, with the build's three offsets in `KnownBuild::lookup_exit` and the
   `int3` written through the byte-checked `resolution::write` (only where the miss path is the
   `inc eax` and the jump back to the loop head). The startup lines say `lookup exit    on at
   +0x50eb9d1 (#9)` or why not. The handler (`native::lookup_exit`, first in the exception dispatch)
