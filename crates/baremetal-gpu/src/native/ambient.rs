@@ -102,10 +102,26 @@ fn numbers<const N: usize>(value: Option<&str>, mut defaults: [f32; N]) -> [f32;
 
 impl Settings {
     fn read(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let mode = get("BAREMETAL_AMBIENT")?;
+        // On by default while the ray-tracing structure builder is off: without it rooms render
+        // near black and the exposure saturates. `BAREMETAL_AMBIENT=0` turns it off.
+        let builder_on = get("BAREMETAL_BVH_BUILDER").is_some_and(|value| value.trim() == "1");
+        let mode = match get("BAREMETAL_AMBIENT") {
+            Some(mode) => mode,
+            None if builder_on => return None,
+            None => "1".to_owned(),
+        };
         if !matches!(mode.trim(), "1" | "estimate") {
             return None;
         }
+        // Pass selectors for the default console pipeline profile, measured in game
+        // (docs/switches/BAREMETAL_AMBIENT.md). An explicit switch replaces each one.
+        let default_selector = |key: &str| match (mode.trim(), key) {
+            ("1", "BAREMETAL_AMBIENT_PASS") => Some("546300fd7f197dfe:5.22".to_owned()),
+            ("1", "BAREMETAL_AMBIENT_REFLECT_PASS") => Some("2843d1ad7bad2a96:5.5".to_owned()),
+            ("1", "BAREMETAL_AMBIENT_SKY_PASS") => Some("816c71f1835ba589".to_owned()),
+            _ => None,
+        };
+        let get = |key: &str| get(key).or_else(|| default_selector(key));
         let scalar = |key: &str, fallback| {
             get(key)
                 .as_deref()
@@ -360,8 +376,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_are_opt_in_and_reject_nonfinite_values() {
-        assert!(Settings::read(|_| None).is_none());
+    fn settings_default_on_without_the_builder() {
+        let settings = Settings::read(|_| None).unwrap();
+        assert_eq!(
+            settings.role("compute", b"", "546300fd7f197dfe"),
+            Some(Role::Resolve)
+        );
+        assert_eq!(settings.sky_hash.as_deref(), Some("816c71f1835ba589"));
+        let off = |key: &str| (key == "BAREMETAL_AMBIENT").then(|| "0".to_owned());
+        assert!(Settings::read(off).is_none());
+        let builder = |key: &str| (key == "BAREMETAL_BVH_BUILDER").then(|| "1".to_owned());
+        assert!(Settings::read(builder).is_none());
+        let both = |key: &str| match key {
+            "BAREMETAL_BVH_BUILDER" | "BAREMETAL_AMBIENT" => Some("1".to_owned()),
+            _ => None,
+        };
+        assert!(Settings::read(both).is_some());
+    }
+
+    #[test]
+    fn settings_reject_nonfinite_values() {
         let settings = Settings::read(|key| match key {
             "BAREMETAL_AMBIENT" => Some("1".into()),
             "BAREMETAL_AMBIENT_LEVEL" => Some("NaN".into()),
