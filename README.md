@@ -8,6 +8,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
+<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
 > [!IMPORTANT]
@@ -113,7 +114,7 @@ A connected Xbox, DualShock 4 or DualSense controller works while the window is 
 
 ## How we work
 
-Tasks are issues; branch from `dev` and open a pull request against `dev`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
+Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
 
 ## Licence and credits
 

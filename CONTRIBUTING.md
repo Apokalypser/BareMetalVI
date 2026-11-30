@@ -83,14 +83,14 @@ Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/s
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). Never start work on an issue assigned to someone else. No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `dev` named `<your login>/<short-slug>` and against `dev`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included. Collaborators push branches here; everyone else uses a fork. Never push to `dev` or `main` directly, and never push to someone else's branch.
+2. **Open a draft pull request early**, from a branch off `main` named `<your login>/<short-slug>` and against `main`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included. Collaborators push branches here; everyone else uses a fork. Never push to `main` directly, and never push to someone else's branch.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 One issue is one task. If an issue covers several pieces of work (a tracker), say which piece you are taking, or open a smaller issue for it.
 
 ## CI
 
-`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs for every pull request against `dev` (drafts too), every push to `dev`, and by hand. A new push to a pull request cancels its older run. Jobs:
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs for every pull request against `main` (drafts too), every push to `main`, and by hand. A new push to a pull request cancels its older run. Jobs:
 
 | Job | What it checks |
 | --- | --- |
@@ -101,7 +101,7 @@ One issue is one task. If an issue covers several pieces of work (a tracker), sa
 
 CI does not cover:
 
-- the `baremetal-gpu` tests and anything else that needs a GPU or the Metal Shader Converter: run `tools/macos/verify.sh full` on your Mac. A team Mac also runs the GPU suites nightly against `dev` (`tools/macos/nightly-gpu.sh`); pull request code never runs on it;
+- the `baremetal-gpu` tests and anything else that needs a GPU or the Metal Shader Converter: run `tools/macos/verify.sh full` on your Mac. A team Mac also runs the GPU suites nightly against `main` (`tools/macos/nightly-gpu.sh`); pull request code never runs on it;
 - the Rosetta differential tests of `baremetal-recomp` (`tests/`): they take many minutes. Its unit tests run;
 - rustfmt on files that already exist: most of the tree predates rustfmt, so only new files are checked;
 - anything that needs the title. CI never has it.

@@ -4,7 +4,7 @@ The tracker holds the work; this file holds the order. Work is grouped in milest
 
 Tracking issues hold no work of their own: #13 (M1), #23 (M4), #196 (M5). The rules for pull requests are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-## M0. Measurement harness and a trustworthy dev
+## M0. Measurement harness and a trustworthy main
 
 Owner: unowned, wanted. Everything else waits on this milestone.
 
@@ -17,7 +17,7 @@ Owner: unowned, wanted. Everything else waits on this milestone.
 - [#492](../../../issues/492) Traced import stubs clobber XMM0
 - [#513](../../../issues/513) One typed switch registry
 - [#561](../../../issues/561) GPU tests: the remaining inline skip sites
-- [#562](../../../issues/562) Nightly GPU suite on one team Mac against dev
+- [#562](../../../issues/562) Nightly GPU suite on one team Mac against main
 - [#563](../../../issues/563) CI: the macOS checks required under their real names
 - [#524](../../../issues/524) Audio: a switch to keep unattended runs off the speakers
 - [#539](../../../issues/539) Run summary: fatal signals, timing lines and switch docs
@@ -25,7 +25,7 @@ Owner: unowned, wanted. Everything else waits on this milestone.
 
 Work: `bench.sh` v0; scripted input for a fixed camera path (#282); pass trace and target dump fixed (#21, #540); three scenes (prologue interior, exterior daylight, character close-up); a reference picture per scene kept outside the repository; running `tools/macos/nightly-gpu.sh` nightly on a named machine (unowned, wanted); a score per scene (proposal: SSIM on the tone-mapped frame plus mean colour error on the character mask).
 
-Exit: `bench.sh` on 3 scenes x 3 runs fills `status.md` with fps, seconds to world, refusals, draws without a pipeline, crash or hang, and picture score; the run-to-run spread of each number is recorded; CI compiles all test targets and runs all tests that need no GPU; the nightly GPU suite is green on dev three nights in a row; the switch policy check is on.
+Exit: `bench.sh` on 3 scenes x 3 runs fills `status.md` with fps, seconds to world, refusals, draws without a pipeline, crash or hang, and picture score; the run-to-run spread of each number is recorded; CI compiles all test targets and runs all tests that need no GPU; the nightly GPU suite is green on main three nights in a row; the switch policy check is on.
 
 ## M1. Picture correctness (direct light, geometry, characters)
 

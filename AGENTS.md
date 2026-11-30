@@ -77,4 +77,4 @@ A change under `crates/baremetal-shader` can be checked against every shader the
 2. Hold one hypothesis at a time and prove it with a trace or dump before changing code.
 3. Fix it in the shared code, with a unit test that fails without the fix.
 4. Put what you learned in the issue, not in `docs/native-host*.md`. Evidence for the PR is in CONTRIBUTING.md, "Evidence".
-5. Branch from `dev` and open the pull request against `dev`. CI must pass and a human reviews and merges.
+5. Branch from `main` and open the pull request against `main`. CI must pass and a human reviews and merges.
