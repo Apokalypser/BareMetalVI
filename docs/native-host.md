@@ -9,7 +9,9 @@ Wine-based work continues on the `test/run-C*` branches. This branch (`native/ho
 Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
 run. Before starting a game, open the same panel with
 `tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG or ICNS file,
-preview it, then click **Apply**. **Restore Default** returns to the bundled
+preview it, then click **Apply**. The launcher centers and clips the image to a
+rounded square with transparent padding for the Dock and Finder.
+**Restore Default** returns to the bundled
 default icon. The saved icon is stored in
 `~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
 the launcher prepares the signed app bundle. If the host has already been

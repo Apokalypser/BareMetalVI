@@ -326,6 +326,8 @@ test_launcher_icon_settings() {
   local saved="$HOME/Library/Application Support/BareMetalVI/AppIcon.icns"
   local generic="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns"
   mkdir -p "$(dirname "$mach")"
+  mkdir -p "$repo/apps/baremetal/src"
+  cp "$scripts/../../apps/baremetal/src/launcher_settings.m" "$repo/apps/baremetal/src/"
   cp /usr/bin/true "$mach"
 
   xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework ImageIO \
@@ -335,7 +337,16 @@ test_launcher_icon_settings() {
   /usr/bin/sips -s format png -z 40 80 "$generic" --out "$work/custom.png" > /dev/null
   "$work/settings" --convert-icon "$work/custom.png" "$work/converted.icns"
   "$work/settings" --convert-icon "$generic" "$work/imported.icns"
-  cmp "$generic" "$work/imported.icns"
+  "$work/settings" --convert-icon "$work/imported.icns" "$work/reimported.icns"
+  cmp "$work/imported.icns" "$work/reimported.icns" || fail "reimport changed the rounded icon"
+  [[ $(/usr/bin/xattr -p org.baremetalvi.rounded-icon "$work/imported.icns") == 1 ]] ||
+    fail "ICNS import did not pass through the rounded icon converter"
+
+  mkdir -p "$(dirname "$saved")"
+  cp "$generic" "$saved"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$work/imported.icns" "$icon" || fail "legacy icon was not rounded on launch"
+  cmp "$generic" "$saved" || fail "masking replaced the legacy preference's original file"
 
   run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$mach"
   [[ "$rc" == 0 ]] || fail "could not apply the PNG-derived icon"
@@ -350,13 +361,13 @@ test_launcher_icon_settings() {
   [[ "$rc" == 0 ]] || fail "could not replace the icon"
   after=$(stat -f '%i' "$bundle/Contents/MacOS/baremetal")
   [[ "$before" != "$after" ]] || fail "the icon change overwrote the executable vnode"
-  cmp "$generic" "$icon"
+  cmp "$work/imported.icns" "$icon"
   /usr/bin/codesign --verify --deep --strict "$bundle"
 
   run_script launcher-settings.sh --apply-icon "$input" "$mach"
   [[ "$rc" != 0 ]] || fail "an invalid icon was accepted"
-  cmp "$generic" "$saved"
-  cmp "$generic" "$icon"
+  cmp "$work/imported.icns" "$saved"
+  cmp "$work/imported.icns" "$icon"
 
   (source "$repo/tools/macos/native-binary.sh"; BAREMETAL_APP_ICON= stage_native_bundle "$mach" >/dev/null)
   [[ ! -e "$icon" && -e "$saved" ]] || fail "script override altered the saved preference"
@@ -366,10 +377,10 @@ test_launcher_icon_settings() {
   touch "$bundle/Contents/unsealed"
   run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$mach"
   [[ "$rc" != 0 ]] || fail "signing failure was treated as success"
-  cmp "$generic" "$saved" || fail "signing failure changed the saved preference"
+  cmp "$work/imported.icns" "$saved" || fail "signing failure changed the saved preference"
   rm "$bundle/Contents/unsealed"
   (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
-  cmp "$generic" "$icon" || fail "recovery did not restore the saved preference"
+  cmp "$work/imported.icns" "$icon" || fail "recovery did not restore the saved preference"
 
   run_script launcher-settings.sh --apply-icon "" "$mach"
   [[ "$rc" == 0 && ! -e "$icon" && ! -e "$saved" ]] || fail "default icon was not restored"

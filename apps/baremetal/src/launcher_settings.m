@@ -3,6 +3,20 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <math.h>
+#import <sys/xattr.h>
+
+static const char *roundedIconAttribute = "org.baremetalvi.rounded-icon";
+
+static BOOL isRoundedIcon(NSURL *url) {
+    char version = 0;
+    return getxattr(url.fileSystemRepresentation, roundedIconAttribute, &version, 1, 0, 0) == 1 &&
+        version == '1';
+}
+
+static void markRoundedIcon(NSURL *url) {
+    const char version = '1';
+    setxattr(url.fileSystemRepresentation, roundedIconAttribute, &version, 1, 0, 0);
+}
 
 static BOOL runTask(NSString *path, NSArray<NSString *> *arguments, NSError **error) {
     NSTask *task = [NSTask new];
@@ -13,16 +27,25 @@ static BOOL runTask(NSString *path, NSArray<NSString *> *arguments, NSError **er
     return task.terminationStatus == 0;
 }
 
-// Scale the entire image into a transparent square, preserving its aspect ratio.
+// Legacy ICNS files are drawn directly by the Dock. Use a rounded square
+// inside the canvas so artwork has the same visual footprint at every size.
 static CGImageRef renderIcon(CGImageRef source, size_t pixels) {
     CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef context = CGBitmapContextCreate(NULL, pixels, pixels, 8, 0, colorSpace,
                                                  (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(colorSpace);
     if (!context) return NULL;
+    CGFloat inset = pixels * (100.0 / 1024.0);
+    CGRect artwork = CGRectInset(CGRectMake(0, 0, pixels, pixels), inset, inset);
+    CGFloat radius = CGRectGetWidth(artwork) * 0.22;
+    CGPathRef mask = CGPathCreateWithRoundedRect(artwork, radius, radius, NULL);
+    CGContextAddPath(context, mask);
+    CGContextClip(context);
+    CGPathRelease(mask);
+
     CGFloat width = CGImageGetWidth(source);
     CGFloat height = CGImageGetHeight(source);
-    CGFloat scale = pixels / MAX(width, height);
+    CGFloat scale = CGRectGetWidth(artwork) / MIN(width, height);
     width *= scale;
     height *= scale;
     CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
@@ -48,29 +71,46 @@ static BOOL writePNG(CGImageRef source, size_t pixels, NSURL *url) {
     return written;
 }
 
-static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
+static CGImageRef readIconImage(NSURL *input, BOOL *isICNS) {
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)input, NULL);
-    if (!source) return NO;
+    if (!source) return NULL;
     NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
-    if ([type isEqualToString:@"com.apple.icns"]) {
-        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    BOOL icns = [type isEqualToString:@"com.apple.icns"];
+    if (!icns && ![type isEqualToString:@"public.png"]) {
         CFRelease(source);
-        if (!image) return NO;
-        CGImageRelease(image);
-        return [[NSFileManager defaultManager] copyItemAtURL:input toURL:output error:error];
+        return NULL;
     }
-    if (![type isEqualToString:@"public.png"]) {
-        CFRelease(source);
-        return NO;
+    if (isICNS) *isICNS = icns;
+    size_t best = 0;
+    NSUInteger largest = 0;
+    if (icns) {
+        for (size_t index = 0; index < CGImageSourceGetCount(source); index++) {
+            NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+            NSUInteger width = [properties[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+            if (width > largest) {
+                best = index;
+                largest = width;
+            }
+        }
     }
     NSDictionary *options = @{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @1024
     };
-    CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0,
+    CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, best,
                                                                (__bridge CFDictionaryRef)options);
     CFRelease(source);
+    return thumbnail;
+}
+
+static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
+    BOOL icns = NO;
+    CGImageRef thumbnail = readIconImage(input, &icns);
     if (!thumbnail) return NO;
+    if (icns && isRoundedIcon(input)) {
+        CGImageRelease(thumbnail);
+        return [NSFileManager.defaultManager copyItemAtURL:input toURL:output error:error];
+    }
 
     NSURL *iconset = [[output URLByDeletingPathExtension] URLByAppendingPathExtension:@"iconset"];
     NSFileManager *files = [NSFileManager defaultManager];
@@ -91,11 +131,24 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
         if (written) {
             written = runTask(@"/usr/bin/iconutil", @[@"-c", @"icns", @"-o", output.path,
                                                       iconset.path], error);
+            if (written) markRoundedIcon(output);
         }
         [files removeItemAtURL:iconset error:nil];
     }
     CGImageRelease(thumbnail);
     return written;
+}
+
+static NSImage *iconPreview(NSURL *url) {
+    if (isRoundedIcon(url)) return [[NSImage alloc] initWithContentsOfURL:url];
+    CGImageRef source = readIconImage(url, NULL);
+    if (!source) return nil;
+    CGImageRef rounded = renderIcon(source, 144);
+    CGImageRelease(source);
+    if (!rounded) return nil;
+    NSImage *preview = [[NSImage alloc] initWithCGImage:rounded size:NSZeroSize];
+    CGImageRelease(rounded);
+    return preview;
 }
 
 @interface ControllerButtonIndicator : NSBox
@@ -468,6 +521,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     NSURL *candidate = [directory URLByAppendingPathComponent:@"AppIcon.icns"];
     BOOL prepared = !self.pendingIcon ||
         (candidate && [self.pendingIcon writeToURL:candidate options:NSDataWritingAtomic error:&error]);
+    if (prepared && candidate) markRoundedIcon(candidate);
     BOOL applied = prepared && runTask(@"/bin/bash", @[self.script, @"--apply-icon",
                                            candidate.path ?: @"", self.binary], &error);
     if (directory) [[NSFileManager defaultManager] removeItemAtURL:directory error:nil];
@@ -499,7 +553,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     actions.spacing = 8;
     NSStackView *iconDetails = verticalStack(@[
         self.iconStatus,
-        detailLabel(@"PNG or ICNS for the Dock and Finder."),
+        detailLabel(@"PNG or ICNS, rounded for macOS."),
         actions,
     ], 8);
     NSStackView *iconRow = [NSStackView stackViewWithViews:@[self.preview, iconDetails]];
@@ -509,7 +563,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.applyButton = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applySettings:)];
     self.applyButton.keyEquivalent = @"\r";
     self.applyButton.enabled = NO;
-    [self displayIcon:[[NSImage alloc] initWithContentsOfFile:self.savedIcon]];
+    [self displayIcon:iconPreview([NSURL fileURLWithPath:self.savedIcon])];
     self.restoreButton.enabled = [[NSFileManager defaultManager] fileExistsAtPath:self.savedIcon];
     return settingsSection(@[settingsRow(@"App icon", iconRow)], self.applyButton);
 }

@@ -69,6 +69,28 @@ is_app_icon() {
   [[ -f "$1" && $(/usr/bin/sips -g format "$1" 2>/dev/null | tail -n 1) == "  format: icns" ]]
 }
 
+# Called under the bundle lock. A legacy or scripted icon is shaped once per
+# input fingerprint. The original file stays at its existing path.
+launcher_resolve_icon() (
+  local source="$1" bin="$2"
+  if [[ $(/usr/bin/xattr -p org.baremetalvi.rounded-icon "$source" 2>/dev/null) == 1 ]]; then
+    printf '%s\n' "$source"
+    return 0
+  fi
+  local cache="${bin}.rounded-icon.icns" stamp="${bin}.rounded-icon.sha256"
+  local fingerprint scratch root
+  fingerprint=$(/usr/bin/shasum -a 256 "$source" | /usr/bin/awk '{print $1}') || return 1
+  if [[ ! -f "$cache" || ! -f "$stamp" || $(cat "$stamp") != "$fingerprint" ]]; then
+    root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
+    scratch=$(mktemp -d "$(dirname "$bin")/.rounded-icon.XXXXXX") || return 1
+    trap 'rm -rf "$scratch"' EXIT
+    /bin/bash "$root/launcher-settings.sh" --convert-icon "$source" "$scratch/rounded.icns" &&
+      mv -f "$scratch/rounded.icns" "$cache" &&
+      printf '%s\n' "$fingerprint" > "$stamp" || return 1
+  fi
+  printf '%s\n' "$cache"
+)
+
 # Serialize writes to a bundle across setup, launches, and the Settings panel.
 stage_native_bundle() {
   local script="${BASH_SOURCE[0]}"
@@ -132,10 +154,16 @@ PLIST
     [[ -z "${BAREMETAL_APP_ICON+x}" ]] || echo "App icon not found: $source_icon" >&2
     source_icon=""
   fi
+  if [[ -n "$source_icon" ]]; then
+    if ! source_icon=$(launcher_resolve_icon "$source_icon" "$bin"); then
+      echo "Could not prepare the rounded app icon." >&2
+      source_icon=""
+    fi
+  fi
   if [[ -n "$source_icon" ]] && ! cmp -s "$source_icon" "$icon"; then
     rm -f "$stamp" || return 1
     if is_app_icon "$source_icon" &&
-      mkdir -p "$(dirname "$icon")" && cp "$source_icon" "$icon.tmp" && mv -f "$icon.tmp" "$icon"; then
+      mkdir -p "$(dirname "$icon")" && cp -X "$source_icon" "$icon.tmp" && mv -f "$icon.tmp" "$icon"; then
       changed=1
     else
       echo "Could not stage app icon: $source_icon" >&2
