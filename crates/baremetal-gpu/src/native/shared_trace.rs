@@ -593,6 +593,28 @@ static DRAW_RECS: Mutex<Option<HashMap<[u8; 12], String>>> = Mutex::new(None);
 /// dispatch recorded in the last 3 frames named it as unordered access with another record and
 /// the GPU has not finished all work submitted (`idle()` false): that dispatch may still run and
 /// write through the new view. `draw=` names a G-buffer draw whose meshlet entry held that record.
+/// A named writer's dispatch being prepared for the GPU (after its tables were mirrored again):
+/// `SHAREDPREP frame=<n> prog=<name> groups=<..> entries=<label@entry:record:range>,...` for its
+/// unordered-access entries, with `CHANGED` where the record differs from the one the dispatch
+/// had when recorded (the title rewrote the entry before the host submitted the work).
+pub(super) fn prepared(name: &str, uavs: &[(String, u64, u64, u64)], groups: &str) {
+    let Some(c) = config() else { return };
+    if !COLLECTING.load(Ordering::Relaxed) || !c.writers.iter().any(|w| name.contains(w.as_str())) {
+        return;
+    }
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (label, ea, a, l) in uavs {
+        let mut rec = [0u8; 12];
+        if !super::safe_read(*ea as *const u8, &mut rec) {
+            continue;
+        }
+        let changed = pending.as_ref().and_then(|p| p.get(ea)).map_or("unrecorded", |p| if p.1 == rec { "same" } else { "CHANGED" });
+        out.push(format!("{label}@{ea:#x}:{}:{a:#x}+{l}:{changed}", hex(&rec)));
+    }
+    eprintln!("SHAREDPREP frame={} prog={name} groups={groups} entries={}", crate::frame::current(), out.join(","));
+}
+
 fn commits() -> u64 {
     COMMIT_MARKS.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }

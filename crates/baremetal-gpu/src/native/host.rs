@@ -4323,6 +4323,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 self.remirror_tables(root, pso.binding.as_ref());
+                #[cfg(target_os = "macos")]
+                if super::shared_trace::is_enabled()
+                    && let Some(b) = &pso.binding
+                {
+                    let uavs: Vec<(String, u64, u64, u64)> = self
+                        .table_buffers(root, &b.table_entries)
+                        .into_iter()
+                        .filter(|e| e.1)
+                        .filter_map(|(label, _, a, l)| {
+                            let (slot, k) = label.split_once('.').and_then(|(s, k)| Some((s.parse::<usize>().ok()?, k.parse::<u64>().ok()?)))?;
+                            let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+                            Some((label, h.start + (*at as u64 + k) * Self::step(h.kind), a, l))
+                        })
+                        .collect();
+                    super::shared_trace::prepared(&b.name, &uavs, &format!("{groups:?}"));
+                }
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
