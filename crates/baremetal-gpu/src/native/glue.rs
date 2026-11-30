@@ -5606,6 +5606,7 @@ pub(crate) fn copy_buffer(this: This, dst: (This, u64), src: (This, u64), len: u
 
 /// `CopyMemoryToMemoryX` and buffer copies: title addresses.
 pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
+    super::shared_trace::note_copy(dst, len);
     if flow_capturing() {
         let seq = flow_seq(false, None);
         tracing::info!(seq, dst = format!("{dst:#x}"), src = format!("{src:#x}"), len, "flow: copy");

@@ -269,8 +269,8 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
 
 /// Watches `ranges` (each `[start, end)`, read-write memory of the caller's) until the next call:
 /// publishes them, then makes their pages read-only. Pages no range covers any more are made
-/// writable again; an empty list ends the watch.
-pub fn watch(ranges: &[(usize, usize)]) {
+/// writable again; an empty list ends the watch. Returns how many ranges could not be protected.
+pub fn watch(ranges: &[(usize, usize)]) -> usize {
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let page = crate::mem::page_size();
@@ -289,10 +289,11 @@ pub fn watch(ranges: &[(usize, usize)]) {
         ACTIVE.store(true, Ordering::Release);
     }
     CURRENT.store(1 - current, Ordering::Release);
+    let mut failed = 0;
     for &r in ranges {
         let p = pages(r);
         // SAFETY: the caller's read-write memory; a write to it faults and reopens its page.
-        unsafe { set(p.start, p.end - p.start, READ) };
+        failed += usize::from(!unsafe { set(p.start, p.end - p.start, READ) });
     }
     // Only now, with both tables readable, the pages the new ranges leave out.
     for &r in old.iter().filter(|r| !ranges.contains(r)) {
@@ -306,6 +307,7 @@ pub fn watch(ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         ACTIVE.store(false, Ordering::Release);
     }
+    failed
 }
 
 /// The first title store into each watched page per [`watch`] call: when ([`ticks`]), its

@@ -83,6 +83,8 @@ struct Range {
     /// `sk`: the dword 0x54, count and stride it was found from, and its bytes when recorded.
     info: String,
     rec: Option<Vec<u8>>,
+    /// `sk`: the address of the table entry whose dword 0x54 named it.
+    cb: u64,
 }
 
 /// The skinned-position watch of the frame being collected: the two buffers' pages (host
@@ -97,6 +99,52 @@ struct Watch {
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+/// Ranges the watch could not protect, since the frame's watch began.
+static UNPROTECTED: AtomicU64 = AtomicU64::new(0);
+
+/// `0.33` and `0.84` as the last G-buffer draw named them (label, title address, bytes).
+static GLOBALS: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
+/// GPU work recorded this frame that writes into `0.33` or `0.84`: (kind, program) -> count,
+/// buffer, lowest offset and highest end.
+static WRITERS: Mutex<BTreeMap<(&'static str, String), (u64, String, u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Work being recorded writes `[addr, addr + len)` (`len` 0: from a root view, length unknown):
+/// noted if it falls in `0.33` or `0.84`.
+fn note_writer(kind: &'static str, prog: &str, addr: u64, len: u64) {
+    let globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, base, size) in globals.iter() {
+        if addr < base + size && addr + len.max(1) > *base {
+            let off = addr.saturating_sub(*base);
+            let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+            let e = w.entry((kind, prog.to_owned())).or_insert((0, label.clone(), u64::MAX, 0));
+            e.0 += 1;
+            e.2 = e.2.min(off);
+            e.3 = e.3.max(off + len);
+        }
+    }
+}
+
+/// `CopyMemoryToMemoryX` and buffer copies being recorded.
+pub(super) fn note_copy(dst: u64, len: u64) {
+    if COLLECTING.load(Ordering::Relaxed) {
+        note_writer("copy", "-", dst, len);
+    }
+}
+
+/// The root views of `root` (title addresses) and the unordered-access table buffers in `bufs`,
+/// as writers.
+fn note_writes(kind: &'static str, prog: &str, root: &[Option<super::list::Root<baremetal_metal::metal::Metal>>], bufs: &[(String, bool, u64, u64)]) {
+    for r in root.iter().flatten() {
+        if let super::list::Root::View(a) = r {
+            note_writer(if kind == "cs" { "cs-root" } else { "draw-root" }, prog, *a, 0);
+        }
+    }
+    for (_, uav, a, l) in bufs {
+        if *uav {
+            note_writer(kind, prog, *a, *l);
+        }
+    }
+}
 
 fn watching<R>(f: impl FnOnce(&mut Option<Watch>) -> R) -> R {
     f(&mut WATCH.lock().unwrap_or_else(|e| e.into_inner()))
@@ -117,7 +165,7 @@ pub(super) fn committed(queue: usize, lists: usize, mark: Option<u64>, done: &dy
             }
         }
         w.runs.push((now, queue, lists, mark, None));
-        baremetal_platform::watch::watch(&w.ranges);
+        UNPROTECTED.fetch_add(baremetal_platform::watch::watch(&w.ranges) as u64, Ordering::Relaxed);
     });
 }
 
@@ -152,7 +200,7 @@ static RANGES: Mutex<BTreeMap<(u64, u64), Range>> = Mutex::new(BTreeMap::new());
 
 fn note(kind: &'static str, label: String, prog: &str, addr: u64, len: u64) {
     let mut ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let r = ranges.entry((addr, len)).or_insert(Range { kind, label, progs: Vec::new(), info: String::new(), rec: None });
+    let r = ranges.entry((addr, len)).or_insert(Range { kind, label, progs: Vec::new(), info: String::new(), rec: None, cb: 0 });
     if !r.progs.iter().any(|p| p == prog) {
         r.progs.push(prog.to_owned());
     }
@@ -184,12 +232,19 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
         limits.push((255, 0));
     }
     let bufs = t.host.table_buffers(root, &limits);
+    {
+        let found: Vec<(String, u64, u64)> = bufs.iter().filter(|b| b.0 == "0.33" || b.0 == "0.84").map(|b| (b.0.clone(), b.2, b.3)).collect();
+        if !found.is_empty() {
+            *GLOBALS.lock().unwrap_or_else(|e| e.into_inner()) = found;
+        }
+    }
+    note_writes("draw", prog, root, &bufs);
     let read = |addr: u64, len: u64| -> Option<Vec<u8>> {
         let at = t.host.resolve(addr, len).ok()?.1;
         let mut b = vec![0u8; len as usize];
         super::safe_read(at, &mut b).then_some(b)
     };
-    if let Some((addr, len, info)) = skin_range(&bufs, &read) {
+    if let Some((addr, len, info, cb)) = skin_range(&bufs, &read) {
         watching(|w| {
             if w.is_some() {
                 return;
@@ -202,12 +257,25 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
                 }
             }
             let _ = baremetal_platform::watch::take_faults();
-            baremetal_platform::watch::watch(&n.ranges);
+            UNPROTECTED.store(baremetal_platform::watch::watch(&n.ranges) as u64, Ordering::Relaxed);
             *w = Some(n);
+        });
+        // A control: the entry naming the range is title memory the CPU writes each frame. Its
+        // page is watched from the next commit on (24 of them at most).
+        watching(|w| {
+            if let Some(w) = w
+                && let Some((_, cb, _)) = bufs.iter().find(|b| b.0 == "1.0").map(|b| (0, b.2, b.3))
+                && w.names.len() < 26
+                && !w.names.iter().any(|(l, a)| l == "cb" && *a / 4096 == cb / 4096)
+                && let Ok((_, p)) = t.host.resolve(cb, 0x80)
+            {
+                w.ranges.push((p as usize, p as usize + 0x80));
+                w.names.push(("cb".into(), cb));
+            }
         });
         let rec = read(addr, len);
         let mut ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let r = ranges.entry((addr, len)).or_insert(Range { kind: "sk", label: "sk".into(), progs: Vec::new(), info, rec });
+        let r = ranges.entry((addr, len)).or_insert(Range { kind: "sk", label: "sk".into(), progs: Vec::new(), info, rec, cb });
         if !r.progs.iter().any(|p| p == prog) {
             r.progs.push(prog.to_owned());
         }
@@ -226,7 +294,7 @@ pub(super) fn note_mesh(t: &MetalTitle, l: &MetalList, record: Option<u64>, coun
 
 /// The skinned-position range a draw with tables `bufs` reads (see `sk` above): address, length
 /// and what it was found from. `read` gives title memory.
-fn skin_range(bufs: &[(String, bool, u64, u64)], read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -> Option<(u64, u64, String)> {
+fn skin_range(bufs: &[(String, bool, u64, u64)], read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -> Option<(u64, u64, String, u64)> {
     let find = |l: &str| bufs.iter().find(|b| b.0 == l).map(|b| (b.2, b.3));
     let (cb, cb_len) = find("1.0")?;
     if cb_len < 0x58 {
@@ -242,17 +310,25 @@ fn skin_range(bufs: &[(String, bool, u64, u64)], read: &dyn Fn(u64, u64) -> Opti
     let stride = if word & 1 << 29 != 0 { 12 } else if word & 1 << 28 != 0 { 4 } else { 8 };
     // Positions, then one dword a vertex (the second stream), capped at 1 MiB.
     let len = (32 + u64::from(count) * (stride + 4)).clamp(64, 1 << 20).min(size - off);
-    Some((base + off, len, format!("w54={word:08x} n={count} stride={stride} cb={cb:#x}")))
+    Some((base + off, len, format!("w54={word:08x} n={count} stride={stride} cb={cb:#x}"), cb))
 }
 
 /// A compute dispatch being recorded (`entries`: its program's table entries per slot): its
 /// unordered-access buffers if it is a named writer.
 pub(super) fn note_dispatch(t: &MetalTitle, l: &MetalList, entries: Option<&[(u8, usize)]>) {
     let Some(c) = config() else { return };
-    if !COLLECTING.load(Ordering::Relaxed) || c.writers.is_empty() {
+    if !COLLECTING.load(Ordering::Relaxed) {
         return;
     }
     let hashes = super::glue::stage_hashes(l.pipeline);
+    {
+        let prog = hashes.first().map_or("?", |h| short(h));
+        let bufs = t.host.table_buffers(l.list.compute_args(), entries.unwrap_or_default());
+        note_writes("cs", prog, l.list.compute_args(), &bufs);
+    }
+    if c.writers.is_empty() {
+        return;
+    }
     let Some(prog) = hashes.iter().map(|h| short(h)).find(|h| c.writers.iter().any(|w| w.starts_with(*h) || h.starts_with(w.as_str()))) else {
         return;
     };
@@ -370,16 +446,19 @@ pub(super) fn present(t: &mut MetalTitle) {
         // The first present: no frame collected yet.
     } else if !sums(n, c.every, dumped) {
         let _ = end_watch();
+        WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     } else {
         let read_at = |at: u64, len: u64| {
             let mut b = vec![0u8; len as usize];
             super::safe_read(at as *const u8, &mut b).then_some(b)
         };
-        let ptr = |addr: u64, len: u64| t.host.resolve(addr, len).map_or(addr, |(_, p)| p as u64);
-        let pre: HashMap<(u64, u64), Option<Vec<u8>>> = {
+        let ptr = |t: &MetalTitle, addr: u64, len: u64| t.host.resolve(addr, len).map_or(addr, |(_, p)| p as u64);
+        // The dword 0x54 the range was found from, as it is now (the title may rewrite it).
+        let word = |t: &MetalTitle, cb: u64| read_at(ptr(t, cb, 0x58) + 0x54, 4).map_or_else(|| "-".to_string(), |b| format!("{:08x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        let pre: HashMap<(u64, u64), (Option<Vec<u8>>, String)> = {
             let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().filter(|(_, r)| r.kind == "sk").map(|((a, l), _)| ((*a, *l), read_at(ptr(*a, *l), *l))).collect()
+            ranges.iter().filter(|(_, r)| r.kind == "sk").map(|((a, l), r)| ((*a, *l), (read_at(ptr(t, *a, *l), *l), word(t, r.cb)))).collect()
         };
         let began = std::time::Instant::now();
         let mark = t.host.backend.work_mark();
@@ -425,12 +504,12 @@ pub(super) fn present(t: &mut MetalTitle) {
             let mut extra = String::new();
             if r.kind == "sk" {
                 let h = |b: &Option<Vec<u8>>| b.as_ref().map_or_else(|| "-".to_string(), |b| blake3::hash(b).to_hex()[..16].to_string());
-                let pre = pre.get(&(*addr, *len)).cloned().flatten();
+                let (pre, wpre) = pre.get(&(*addr, *len)).cloned().unwrap_or_default();
                 let page = baremetal_platform::mem::page_size() as u64;
                 // Pages, not bytes: the watch logs the first store into each page.
                 let wf = faults.iter().filter(|(_, f, _)| (at / page..=(at + len - 1) / page).contains(&(*f / page))).count();
                 let (rh, ph) = (h(&r.rec), h(&pre));
-                extra = format!(" {} rec={rh} pre={ph} wf={wf}", r.info);
+                extra = format!(" {} w54pre={wpre} w54done={} rec={rh} pre={ph} wf={wf}", r.info, word(t, r.cb));
                 if let Some((dir, labels)) = dump_config()
                     && labels.contains(&r.label)
                 {
@@ -459,7 +538,10 @@ pub(super) fn present(t: &mut MetalTitle) {
                 .map_or(("?".to_string(), 0), |((s, _), (l, _))| (l.clone(), *f - *s as u64));
             eprintln!("SHAREDWATCH present={n} us={} buf={buf} off={off:#x} site={site:#x}", since(*when));
         }
-        eprintln!("SHAREDWATCHSUM present={n} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
+        for ((kind, prog), (count, buf, lo, hi)) in std::mem::take(&mut *WRITERS.lock().unwrap_or_else(|e| e.into_inner())) {
+            eprintln!("SHAREDWRITER present={n} kind={kind} prog={prog} count={count} buf={buf} off={lo:#x} end={hi:#x}");
+        }
+        eprintln!("SHAREDWATCHSUM present={n} unprotected={} stores={stores} logged={} runs={} present_us={} work_done_at_present={}", UNPROTECTED.load(Ordering::Relaxed), faults.len(), watch.runs.len(), since(presented), mark_now.is_none_or(|m| t.host.backend.work_done(m)));
         eprintln!(
             "SHAREDSUM present={n} t={secs} dumped={dumped} ranges={} changed={changed} bytes={bytes} gpu_done={done} held={} waited_ms={waited} stores={stores} ms={}",
             ranges.len(),
@@ -536,7 +618,7 @@ mod tests {
         mem.insert(0x9000 + 0x200, 100);
         let bufs = vec![("1.0".to_string(), false, 0x1000, 0x80), ("0.33".into(), false, 0x5000, 0x1000), ("0.84".into(), false, 0x9000, 0x10000)];
         let read = |a: u64, _| mem.get(&a).map(|w| w.to_le_bytes().to_vec());
-        let (at, len, info) = skin_range(&bufs, &read).unwrap();
+        let (at, len, info, _) = skin_range(&bufs, &read).unwrap();
         assert_eq!((at, len), (0x9200, 32 + 100 * 16));
         assert_eq!(info, "w54=61000020 n=100 stride=12 cb=0x1000");
         // Bits 24-25 clear: 0.33; bit 28 alone: 4-byte positions.
