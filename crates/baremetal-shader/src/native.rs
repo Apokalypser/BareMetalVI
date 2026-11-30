@@ -777,7 +777,7 @@ pub fn flagged_heaps(flags: u32, layout: &[RootParam], user_sgprs: u8) -> Vec<(u
 /// For each root parameter of a root signature blob (`RTS0`, bare or the part of a DXBC
 /// container), its `Num32BitValues` if it is root constants of 1 to 64 dwords; `None` if the
 /// blob does not read as `RTS0`.
-fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
+pub(crate) fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
     let rts0 = rts0(blob)?;
     let word = |at: usize| u32_at(rts0, at).ok();
     // Metadata slots are bytes: later parameters are never asked for.

@@ -1032,8 +1032,11 @@ pub(crate) extern "system" fn create_unread_1c8(
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
     if !desc.is_null() && std::env::var_os("BAREMETAL_GUESS_GRAPHICS").is_some() {
+        // The root signature at +0: it sizes the programs' root constants.
         // SAFETY: the title passes a description of this layout.
-        match unsafe { graphics_containers(desc.add(8)) } {
+        let root = crate::root::blob_of(unsafe { desc.cast::<This>().read_unaligned() });
+        // SAFETY: as above.
+        match unsafe { graphics_containers(root.as_deref(), desc.add(8)) } {
             Ok(stages) => {
                 // Pair 0 of the slot is its register image (pointer, size).
                 // SAFETY: the title passes a description of this layout, and the image's bytes.
@@ -1083,13 +1086,14 @@ pub(crate) fn unread_stages(pairs: &[(usize, usize); 16]) -> Vec<&'static str> {
 
 /// The vertex and pixel shader containers of a graphics description's pairs at `slot` (pairs
 /// 4/5 VS or 6/7 GS, and 2/3 PS: code and metadata; see [`create_unread_1c8`]) as guessed
-/// pipelines have them. An empty stage list is a
+/// pipelines have them, each with the blob of the pipeline's root signature `root` if there is
+/// one ([`baremetal_shader::emit::graphics::container_with_root`]). An empty stage list is a
 /// slot without a vertex piece.
 ///
 /// # Safety
 /// `slot` points at a slot of eight (pointer, size) pairs.
 #[cfg(target_os = "macos")]
-unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'static str> {
+unsafe fn graphics_containers(root: Option<&[u8]>, slot: *const u8) -> Result<Vec<Arc<Shader>>, &'static str> {
     use baremetal_shader::HwStage;
     let entry = |pair: usize| {
         // SAFETY: the caller supplies all eight pairs.
@@ -1110,7 +1114,7 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
     // The pixel program's input enables and user SGPR count, from the register image (pair 0).
     let ps_input = piece(0).and_then(baremetal_shader::emit::graphics::ps_input_ena);
     let ps_user_sgprs = piece(0).and_then(baremetal_shader::emit::graphics::ps_user_sgprs);
-    let make = |stage, name, code, meta| match baremetal_shader::emit::graphics::container_with_inputs(stage, code, meta, ps_input, ps_user_sgprs) {
+    let make = |stage, name, code, meta| match baremetal_shader::emit::graphics::container_with_root(stage, code, meta, ps_input, ps_user_sgprs, root) {
         Ok(c) => Ok(shader(name, &c)),
         Err(e) => {
             tracing::warn!(stage = name, error = %e, "a guessed graphics piece is no program");
@@ -1768,7 +1772,7 @@ mod tests {
         let piece = |bytes: &[u8]| [bytes.as_ptr() as usize, bytes.len()];
         let read = |pairs: &[[usize; 2]; 8]| {
             // SAFETY: pairs covers the slot's eight entries and the live slices above back them.
-            unsafe { graphics_containers(pairs.as_ptr().cast()) }
+            unsafe { graphics_containers(None, pairs.as_ptr().cast()) }
         };
         let mut pairs = [[0; 2]; 8];
         pairs[2] = piece(&pixel);
@@ -1782,6 +1786,64 @@ mod tests {
         let depth_only = read(&pairs).unwrap();
         assert_eq!(depth_only.len(), 1);
         assert_eq!(depth_only[0].native().unwrap().stage, baremetal_shader::HwStage::Vs);
+    }
+
+    /// The root signature of a graphics description (+0) reaches the guessed programs' parts,
+    /// where it sizes their root constants: b500 at user data 0 takes the 2 dwords its root
+    /// signature gives, where the guess stretches it up to the table at user data 3.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_graphics_descriptions_root_signature_sizes_its_programs_root_constants() {
+        let code: Vec<u8> = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_08CF,
+            0, // exp pos0 v0, v0, v0, v0 done
+            0xBF81_0000, // s_endpgm
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        // Metadata: a 0x10-byte header, b500 (slot 0) at user data 0, a table (slot 1) at 3.
+        let record = |kind: u8, root: u8, user_data: u8, slot: u8| {
+            let mut r = [0u8; 32];
+            r[0] = 0x41;
+            r[4] = kind;
+            r[5] = root;
+            r[20..23].copy_from_slice(&[4, user_data, slot]);
+            r
+        };
+        let mut meta = vec![0u8; 0x10];
+        meta[12] = 0x40;
+        meta[14] = 2;
+        meta.extend(record(2, 0, 0, 0));
+        meta.extend(record(0, 3, 3, 1));
+        let mut end = [0u8; 32];
+        end[0] = 0x43;
+        meta.extend(end);
+        // RTS0 1.0: two parameters, constants of 2 dwords and a table (no ranges).
+        let root: Vec<u8> = [1u32, 2, 24, 0, 0, 0, 1, 0, 48, 0, 0, 60, 0, 0, 2, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let piece = |bytes: &[u8]| [bytes.as_ptr() as usize, bytes.len()];
+        let mut pairs = [[0; 2]; 8];
+        pairs[4] = piece(&code);
+        pairs[5] = piece(&meta);
+        let constants = |root: Option<&[u8]>| {
+            // SAFETY: pairs covers the slot's eight entries and the live slices above back them.
+            let stages = unsafe { graphics_containers(root, pairs.as_ptr().cast()) }.unwrap();
+            let bytes = stages[0].container.lock().unwrap().clone();
+            let c = baremetal_shader::Container::parse(&bytes).unwrap();
+            let part = c.part(baremetal_shader::FourCC::ACCC).unwrap().data;
+            assert_eq!(root.is_some(), part.ends_with(b"RTS0"));
+            let p = baremetal_shader::native_programs(part).unwrap().remove(0);
+            p.layout
+                .iter()
+                .find(|r| r.root == baremetal_shader::native::RootType::Constants)
+                .map(|r| (r.user_data, r.sgprs))
+        };
+        assert_eq!(constants(Some(&root)), Some((0, 2)));
+        assert_eq!(constants(None), Some((0, 3)));
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
