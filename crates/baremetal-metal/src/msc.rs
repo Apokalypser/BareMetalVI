@@ -351,6 +351,33 @@ impl Msc {
             && baremetal_backend::dxil::dxil_uses_typed_buffers(dxil)
     }
 
+    /// The cache key of [`Self::convert_with`]'s library (`layout`: the root layout's `Debug`
+    /// text). The only way that key is made, so it always holds the switch [`Self::compiled`]
+    /// converts `dxil` with ([`Self::unaligned_typed`]) and no call site can pass another.
+    fn library_cache_key(
+        &self,
+        dxil: &[u8],
+        entry: Option<&str>,
+        layout: &str,
+        dual_source: bool,
+    ) -> String {
+        library_key(
+            dxil,
+            entry,
+            layout,
+            dual_source,
+            self.unaligned_typed(dxil),
+            &self.id,
+        )
+    }
+
+    /// The cache key of [`Self::convert_mesh_with`]'s library and reflection, made as
+    /// [`Self::library_cache_key`] is: the only way it is made, with the switch the conversion
+    /// itself uses (#476 was a mesh key without it).
+    fn mesh_cache_key(&self, dxil: &[u8], layout: &str) -> String {
+        mesh_key(dxil, layout, self.unaligned_typed(dxil), &self.id)
+    }
+
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
     pub fn convert(&self, dxil: &[u8], entry: Option<&str>) -> Result<(i32, Vec<u8>), ConvError> {
         self.convert_with(dxil, entry, None, false)
@@ -401,14 +428,7 @@ impl Msc {
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
-        let key = library_key(
-            dxil,
-            entry,
-            &layout_text,
-            dual_source,
-            self.unaligned_typed(dxil),
-            &self.id,
-        );
+        let key = self.library_cache_key(dxil, entry, &layout_text, dual_source);
         if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
             let (stage, lib) = b.split_at_checked(4)?;
             Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
@@ -436,7 +456,7 @@ impl Msc {
             STAGE_MESH
         };
         let layout_text = format!("{layout:?}");
-        let key = mesh_key(dxil, &layout_text, self.unaligned_typed(dxil), &self.id);
+        let key = self.mesh_cache_key(dxil, &layout_text);
         if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
             && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
         {
@@ -820,6 +840,39 @@ mod tests {
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
         assert_ne!(on, library_key(dxil, None, layout, false, true, id));
+    }
+
+    /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
+    /// made with: on with Apple's converter, off with a library that lacks the switch (#476 was
+    /// the mesh key without it). Needs the installed converter, as the converter tests do. With
+    /// `BAREMETAL_MSC_UNALIGNED_TYPED=0` the switch is off for both and this checks less.
+    #[test]
+    fn the_cache_keys_hold_the_switch_the_conversion_uses() {
+        // Bytes that are not a DXBC container count as having typed buffers
+        // (`dxil_uses_typed_buffers`), so the converter and the variable alone decide.
+        let (dxil, layout) = (&b"not a container"[..], "None");
+        let wanted = std::env::var_os("BAREMETAL_MSC_UNALIGNED_TYPED").is_none_or(|v| v != "0");
+        let apple = Msc::open_default();
+        // SAFETY: dlopen of a system library, which exports no converter symbol.
+        let h = unsafe { libc::dlopen(c"/usr/lib/libSystem.B.dylib".as_ptr(), libc::RTLD_NOW) };
+        assert!(!h.is_null());
+        let without = Msc {
+            h,
+            id: apple.id.clone(),
+        };
+        for (msc, on) in [(&apple, wanted), (&without, false)] {
+            assert_eq!(msc.unaligned_typed(dxil), on);
+            assert_eq!(
+                msc.mesh_cache_key(dxil, layout),
+                mesh_key(dxil, layout, on, &msc.id)
+            );
+            for dual in [false, true] {
+                assert_eq!(
+                    msc.library_cache_key(dxil, Some("main"), layout, dual),
+                    library_key(dxil, Some("main"), layout, dual, on, &msc.id)
+                );
+            }
+        }
     }
 
     #[test]
