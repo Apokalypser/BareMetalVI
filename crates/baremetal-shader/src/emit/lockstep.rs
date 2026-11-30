@@ -579,10 +579,11 @@ fn lanes_alike(
     let name = inst.name();
     let lanewise = f.dpp.is_none()
         && f.sdwa.is_none()
-        && !["v_readlane", "v_writelane", "v_permlane", "v_mbcnt", "v_movrel", "v_interp"]
+        // A swap also writes its source's register with the old destination (review of #337).
+        && !["v_readlane", "v_writelane", "v_permlane", "v_mbcnt", "v_movrel", "v_interp", "v_swap"]
             .iter()
             .any(|k| name.starts_with(k))
-        && !["cndmask", "addc", "subb", "div_fmas", "16"].iter().any(|k| name.contains(k))
+        && !["cndmask", "addc", "subb", "_co_ci", "div_fmas", "16"].iter().any(|k| name.contains(k))
         && f.opsel & 8 == 0
         && !f.src.iter().any(|o| matches!(o, gfx10::Operand::Scalar { code, .. } if *code >= EXEC));
     // `v_fmac_f32` and the like add to their destination: it is an operand too.
@@ -1000,6 +1001,23 @@ mod tests {
         let counted = barriers_alike_with(&program(0x7E04_0C04), true);
         GROUP_LOOPS.set(false);
         assert!(!counted);
+        // A swap writes its source's register with the old destination (review of #337): v2 ends
+        // up holding v0, each lane's own, so the count is each wave's own.
+        let swapped = vec![
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0x7E00_CB02, // v_swap_b32 v0, v2
+            0x7E18_0502, // v_readfirstlane_b32 s12, v2
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xBF8A_0000, // LOOP: s_barrier
+            0x808D_810D, // s_add_u32 s13, s13, 1
+            0xBF09_0C0D, // s_cmp_ge_u32 s13, s12
+            0xBF84_FFFC, // s_cbranch_scc0 LOOP
+            0xBF81_0000, // s_endpgm
+        ];
+        GROUP_LOOPS.set(true);
+        let swap = barriers_alike(&swapped);
+        GROUP_LOOPS.set(false);
+        assert!(!swap, "a swapped-in lane value is accepted as alike");
     }
 
     #[test]
