@@ -231,6 +231,7 @@ static BOOL prepareIcon(NSURL *input, NSURL *output, NSError **error) {
 @property(strong) NSTextField *controllerMessage;
 @property(copy) NSArray<NSView *> *controllerInputRows;
 @property(copy) NSArray<ControllerButtonIndicator *> *controllerButtons;
+@property(strong) NSMutableDictionary<NSString *, NSTextField *> *keyboardEquivalents;
 @property(strong) ControllerStickIndicator *leftStick;
 @property(strong) ControllerStickIndicator *rightStick;
 @property(strong) NSLevelIndicator *leftTrigger;
@@ -371,6 +372,12 @@ static NSView *settingsSection(NSArray<NSView *> *rows, NSView *footer) {
     }
     return view;
 }
+
+static const CGFloat settingsWindowWidth = 540;
+static const CGFloat settingsTabTopInset = 12;
+static const CGFloat settingsPaneHeight = 218;
+static const CGFloat controllerPaneHeight = 440;
+static const CGFloat keyboardOnlyPaneHeight = 330;
 
 static NSTabViewItem *settingsTab(NSString *identifier, NSString *title, NSView *content) {
     NSViewController *controller = [NSViewController new];
@@ -793,8 +800,13 @@ static NSString *logField(NSString *text, NSString *pattern) {
     [self displayController:controller ?: connected.firstObject];
 }
 
+- (void)markKeyboardEquivalent:(NSString *)control pressed:(BOOL)pressed {
+    self.keyboardEquivalents[control].textColor = pressed ? NSColor.controlAccentColor : NSColor.labelColor;
+}
+
 - (void)displayController:(GCController *)controller {
     GCExtendedGamepad *pad = controller.extendedGamepad;
+    [self fitSettingsWindowToPaneHeight:pad ? controllerPaneHeight : keyboardOnlyPaneHeight];
     self.controllerName.stringValue = controller ? (controller.vendorName ?: @"Game controller")
                                                 : @"No controller connected";
     self.controllerMessageRow.hidden = pad != nil;
@@ -805,6 +817,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
         self.controllerMessage.stringValue = controller
             ? @"This controller does not provide an extended gamepad profile."
             : @"Pair a gamepad in System Settings or connect it by USB.";
+        for (NSTextField *field in self.keyboardEquivalents.allValues) field.textColor = NSColor.labelColor;
         return;
     }
 
@@ -815,12 +828,56 @@ static NSString *logField(NSString *text, NSString *pattern) {
         pad.dpad.left, pad.dpad.right, pad.buttonMenu, pad.buttonOptions, pad.buttonHome,
     };
     for (NSUInteger index = 0; index < sizeof(buttons) / sizeof(buttons[0]); index++) {
-        [self.controllerButtons[index] showInput:buttons[index]];
+        ControllerButtonIndicator *badge = self.controllerButtons[index];
+        [badge showInput:buttons[index]];
+        [self markKeyboardEquivalent:badge.accessibilityLabel pressed:buttons[index].isPressed];
     }
     [self.leftStick showDirection:pad.leftThumbstick];
     [self.rightStick showDirection:pad.rightThumbstick];
     self.leftTrigger.doubleValue = pad.leftTrigger.value;
     self.rightTrigger.doubleValue = pad.rightTrigger.value;
+    [self markKeyboardEquivalent:@"D-pad" pressed:pad.dpad.up.isPressed || pad.dpad.down.isPressed ||
+                                               pad.dpad.left.isPressed || pad.dpad.right.isPressed];
+    [self markKeyboardEquivalent:@"Left stick" pressed:hypot(pad.leftThumbstick.xAxis.value,
+                                                               pad.leftThumbstick.yAxis.value) > 0.1];
+    [self markKeyboardEquivalent:@"Right stick" pressed:hypot(pad.rightThumbstick.xAxis.value,
+                                                                pad.rightThumbstick.yAxis.value) > 0.1];
+    [self markKeyboardEquivalent:@"LT" pressed:pad.leftTrigger.isPressed];
+    [self markKeyboardEquivalent:@"RT" pressed:pad.rightTrigger.isPressed];
+}
+
+- (NSView *)keyboardMapping {
+    // Keep this reference aligned with fallback() in the GameInput module.
+    NSArray<NSArray<NSString *> *> *bindings = @[
+        @[@"A", @"Return / Space", @"B", @"Esc / Delete"],
+        @[@"X", @"X", @"Y", @"Y"],
+        @[@"LB", @"Q", @"RB", @"E"],
+        @[@"LT", @"Z", @"RT", @"C"],
+        @[@"L3", @"F", @"R3", @"H"],
+        @[@"Menu", @"Tab", @"View", @"V"],
+        @[@"Left stick", @"W A S D", @"Right stick", @"I J K L"],
+        @[@"D-pad", @"Arrow keys", @"", @""],
+    ];
+    self.keyboardEquivalents = [NSMutableDictionary dictionary];
+    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];
+    for (NSArray<NSString *> *binding in bindings) {
+        NSMutableArray<NSView *> *row = [NSMutableArray arrayWithCapacity:4];
+        for (NSUInteger column = 0; column < binding.count; column += 2) {
+            NSString *name = binding[column];
+            [row addObject:detailLabel(name)];
+            NSTextField *keys = [NSTextField labelWithString:binding[column + 1]];
+            keys.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
+            [row addObject:keys];
+            if (name.length) self.keyboardEquivalents[name] = keys;
+        }
+        [rows addObject:row];
+    }
+    NSGridView *grid = [NSGridView gridViewWithViews:rows];
+    grid.xPlacement = NSGridCellPlacementLeading;
+    grid.columnSpacing = 14;
+    grid.rowSpacing = 4;
+    return verticalStack(@[detailLabel(@"These keys send the equivalent gamepad inputs."),
+                           grid], 8);
 }
 
 - (NSView *)controllerSettings {
@@ -867,17 +924,36 @@ static NSString *logField(NSString *text, NSString *pattern) {
     NSArray *rows = @[
         settingsRow(@"Controller", self.controllerName), settingsSeparator(), self.controllerMessageRow,
     ];
-    NSView *content = settingsSection([rows arrayByAddingObjectsFromArray:self.controllerInputRows], nil);
+    rows = [rows arrayByAddingObjectsFromArray:self.controllerInputRows];
+    rows = [rows arrayByAddingObjectsFromArray:@[
+        settingsSeparator(),
+        settingsRow(@"Key mapping", self.keyboardMapping),
+    ]];
+    NSView *content = settingsSection(rows, nil);
     [self displayController:nil];
     return content;
+}
+
+- (void)fitSettingsWindowToPaneHeight:(CGFloat)paneHeight {
+    if (!self.window) return;
+    NSRect current = self.window.frame;
+    NSRect frame = [self.window frameRectForContentRect:
+        NSMakeRect(0, 0, settingsWindowWidth, paneHeight + settingsTabTopInset)];
+    if (NSHeight(frame) == NSHeight(current)) return;
+    frame.origin = NSMakePoint(NSMinX(current), NSMaxY(current) - NSHeight(frame));
+    NSScreen *screen = self.window.screen;
+    if (screen) frame.origin.y = MAX(frame.origin.y, NSMinY(screen.visibleFrame));
+    [self.window setFrame:frame display:YES];
 }
 
 - (void)settingsTabDidChange:(NSString *)identifier {
     [self.controllerTimer invalidate];
     self.controllerTimer = nil;
+    BOOL controller = [identifier isEqualToString:@"controller"];
+    if (!controller) [self fitSettingsWindowToPaneHeight:settingsPaneHeight];
     if ([identifier isEqualToString:@"diagnostics"]) [self refreshDiagnostics];
     if ([identifier isEqualToString:@"launch"]) [self refreshLaunchPreferences];
-    if (![identifier isEqualToString:@"controller"]) return;
+    if (!controller) return;
     [self updateController];
     __weak LauncherSettings *weakSelf = self;
     self.controllerTimer = [NSTimer scheduledTimerWithTimeInterval:0.10 repeats:YES
@@ -910,7 +986,6 @@ static NSString *logField(NSString *text, NSString *pattern) {
         [weakSelf settingsTabDidChange:identifier];
     };
 
-    const CGFloat tabTopInset = 12;
     NSViewController *container = [NSViewController new];
     container.view = [NSView new];
     [container addChildViewController:tabs];
@@ -918,7 +993,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     tabContent.translatesAutoresizingMaskIntoConstraints = NO;
     [container.view addSubview:tabContent];
     [NSLayoutConstraint activateConstraints:@[
-        [tabContent.topAnchor constraintEqualToAnchor:container.view.topAnchor constant:tabTopInset],
+        [tabContent.topAnchor constraintEqualToAnchor:container.view.topAnchor constant:settingsTabTopInset],
         [tabContent.leadingAnchor constraintEqualToAnchor:container.view.leadingAnchor],
         [tabContent.trailingAnchor constraintEqualToAnchor:container.view.trailingAnchor],
         [tabContent.bottomAnchor constraintEqualToAnchor:container.view.bottomAnchor],
@@ -931,7 +1006,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.window.delegate = self;
-    [self.window setContentSize:NSMakeSize(540, 218 + tabTopInset)];
+    [self.window setContentSize:NSMakeSize(settingsWindowWidth, settingsPaneHeight + settingsTabTopInset)];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
 }

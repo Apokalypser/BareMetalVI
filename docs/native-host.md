@@ -25,7 +25,8 @@ game argument to use the saved path. An explicit valid path is remembered,
 and `--console` overrides the profile for that launch. **Diagnostics** opens
 the latest local session log or copies the build, console profile, and exit
 status for an issue. **Controller** shows the active extended gamepad and
-its live buttons, stick positions, and triggers.
+its live buttons, stick positions, and triggers. The key mapping underneath
+lists the keyboard equivalents and highlights them as gamepad inputs arrive.
 
 **Version** shows copyable version and revision details. **Credits** links to
 the project contributors and license. **HUD** shows how to enable the performance
