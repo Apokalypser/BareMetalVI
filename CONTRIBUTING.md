@@ -60,7 +60,7 @@ One issue is one task. If an issue covers several pieces of work (a tracking iss
 
 | Job | What it checks |
 | --- | --- |
-| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, and the Bash 3.2 self-tests of the scripts in `tools/` |
+| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), and the Bash 3.2 self-tests of the scripts in `tools/` |
 | Clippy (Windows target) | The merge gate: `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings` |
 | Unit tests | `cargo test` for the crates that need no Metal device and no Metal Shader Converter (the list is in `ci-macos.yml`) |
 
@@ -87,7 +87,7 @@ Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml
 
 ## Debugging a run
 
-Every diagnostic is an environment variable, documented in [docs/native-host.md](docs/native-host.md) under "Bring-up diagnostics". A few common ones:
+Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [docs/native-host.md](docs/native-host.md) explains many under "Bring-up diagnostics". A few common ones:
 
 | Variable | What it does |
 | --- | --- |
@@ -103,7 +103,7 @@ Every diagnostic is an environment variable, documented in [docs/native-host.md]
 - Never push to `dev` or `main` directly, and never push to someone else's branch.
 - Keep each pull request to one change, with a test where it is testable without the game.
 - Run the tests and the clippy gate above.
-- Gate new diagnostics behind a `BAREMETAL_*` variable and document them in docs/native-host.md.
+- Gate new diagnostics behind a `BAREMETAL_*` variable. Add it to the registry in `crates/baremetal-core/src/switches/list.rs` and run `cargo xtask switches`, which rewrites `docs/switches.md`. Put a longer note in `docs/switches/<NAME>.md`.
 - When you guess at undocumented console behaviour, say so in a comment and in native-host.md's list of guesses.
 - By contributing, you agree to license your work under the GPL-3.0.
 
