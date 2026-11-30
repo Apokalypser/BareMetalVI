@@ -36,8 +36,9 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     );
     let threads = jobs.unwrap_or_else(cores);
     let started = Instant::now();
-    let ([cached, translated, refused, damaged], _) =
+    let ([cached_ok, translated, refused, damaged, cached_refused], _) =
         translate(&files, threads, true, &Progress::new(), false, &[]);
+    let cached = cached_ok + cached_refused;
     println!("cache        {}", cache.display());
     println!(
         "containers   {} in {:.1} s: {cached} already cached, {translated} translated, {refused} refused, {damaged} damaged",
@@ -454,7 +455,7 @@ pub fn before_title() {
         shaders::read_kept(&files[i]).is_some_and(|container| shaders::cached(&container))
     });
     PROGRESS.start(1, files.len(), Some(eta));
-    let ([cached, translated, refused, damaged], mut compute) =
+    let ([cached_ok, translated, refused, damaged, cached_refused], mut compute) =
         translate(&files, workers, true, &PROGRESS, true, &jobs);
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
@@ -465,7 +466,8 @@ pub fn before_title() {
     });
     tracing::info!(
         containers = files.len(),
-        cached,
+        cached = cached_ok + cached_refused,
+        cached_refused,
         translated,
         refused,
         damaged,
@@ -491,9 +493,9 @@ pub fn before_title() {
 }
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
-/// Returns how many the cache held already, were translated now, were refused now, and did not
-/// read back; with `compute`, also every compute shader's translation, named as a dispatch names
-/// it.
+/// Returns cached, newly translated, newly refused, damaged and cached refusals. With `compute`,
+/// cached refusals have their own count, and compute translations are named as a dispatch names
+/// them. The translation-only command counts all cache hits together without reading the entries.
 fn translate(
     files: &[PathBuf],
     threads: usize,
@@ -501,8 +503,8 @@ fn translate(
     progress: &Progress,
     compute: bool,
     jobs: &[TranslationJob],
-) -> ([usize; 4], Vec<(String, HostShader)>) {
-    let counts = [const { AtomicUsize::new(0) }; 4];
+) -> ([usize; 5], Vec<(String, HostShader)>) {
+    let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
     let kept = Mutex::new(Vec::new());
     let started = Instant::now();
@@ -539,7 +541,7 @@ fn translate(
                                             }
                                             usize::from(!cached)
                                         }
-                                        Err(_) if cached => 0,
+                                        Err(_) if cached => 4,
                                         Err(_) => 2,
                                     }
                                 }
@@ -557,7 +559,7 @@ fn translate(
                                 .unwrap_or_else(|e| e.into_inner())
                                 .as_mut()
                             {
-                                eta.complete(job, (k != 3).then_some(k == 0), elapsed);
+                                eta.complete(job, (k != 3).then_some(matches!(k, 0 | 4)), elapsed);
                             }
                         }
                         progress.done.fetch_add(1, Ordering::Relaxed);
@@ -613,25 +615,26 @@ mod tests {
         .unwrap();
         assert!(shaders::kept().is_empty());
         shaders::keep(&container);
+        let unsupported = b"not a shader container";
+        shaders::keep(unsupported);
         std::fs::write(
             dir.join("containers").join("00000000000000aa"),
             b"cut short",
         )
         .unwrap();
         let files = shaders::kept();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
 
         assert!(!shaders::cached(&container));
         let progress = Progress::new();
-        let (jobs, eta) = TranslationEta::plan(&[1024, 2048], 2, |_| false);
+        let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| false);
         progress.start(1, files.len(), Some(eta));
-        let ([cached, translated, refused, damaged], compute) =
-            translate(&files, 2, false, &progress, true, &jobs);
-        assert_eq!((cached, translated + refused, damaged), (0, 1, 1));
+        let (counts, compute) = translate(&files, 2, false, &progress, true, &jobs);
+        assert_eq!(counts, [0, 1, 1, 1, 0]);
         assert!(compute.is_empty(), "a pixel shader");
         assert_eq!(
             progress.done.load(Ordering::Relaxed),
-            2,
+            3,
             "every file counts once"
         );
         assert_eq!(
@@ -648,25 +651,47 @@ mod tests {
             shaders::cached(&container),
             "where a run's `translate` looks"
         );
+        let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| true);
+        progress.start(1, files.len(), Some(eta));
+        assert_eq!(
+            translate(&files, 2, false, &progress, true, &jobs).0,
+            [1, 0, 0, 1, 1],
+            "the next startup finds both the translation and the refusal"
+        );
+        assert_eq!(
+            progress
+                .translation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cached
+                .samples,
+            2,
+            "reusing a refusal is a cache hit for the ETA"
+        );
         assert_eq!(
             translate(&files, 2, false, &progress, false, &[]).0,
-            [1, 0, 0, 1]
+            [2, 0, 0, 1, 0]
         );
-        let entry = walkdir::WalkDir::new(build_dir.join("translated"))
+        let entries = walkdir::WalkDir::new(build_dir.join("translated"))
             .into_iter()
             .filter_map(Result::ok)
-            .find(|entry| entry.file_type().is_file())
-            .expect("the synthetic shader's cache entry");
-        std::fs::write(entry.path(), b"cut short").unwrap();
-        assert!(shaders::cached(&container), "a damaged entry still exists");
+            .filter(|entry| entry.file_type().is_file())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            std::fs::write(entry.path(), b"cut short").unwrap();
+        }
+        assert!(shaders::cached(&container) && shaders::cached(unsupported));
         assert_eq!(
             translate(&files, 2, false, &progress, true, &[]).0,
-            [0, 1, 0, 1],
-            "an unreadable cache entry requires a translation"
+            [0, 1, 1, 1, 0],
+            "unreadable entries require fresh translations or refusals"
         );
         assert_eq!(
             translate(&files, 2, false, &progress, true, &[]).0,
-            [1, 0, 0, 1]
+            [1, 0, 0, 1, 1]
         );
 
         // A pair a run linked: a pixel program in the mesh's place, so the link is refused, and
