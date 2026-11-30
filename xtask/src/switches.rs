@@ -64,6 +64,40 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Retired switches that docs still name as history, with where they went. Code must not read
+/// them (`--check` warns on any read of a name that is not a switch).
+const RETIRED: &[(&str, &str)] = &[
+    (
+        "BAREMETAL_PIPELINE_TIMEOUT_S",
+        "retired with the per-run archive writer",
+    ),
+    (
+        "BAREMETAL_PLACED_OVERLAP",
+        "retired with the placed texture reclamation (b998bb65)",
+    ),
+    (
+        "BAREMETAL_PLACED_IDLE",
+        "retired with the placed texture reclamation (b998bb65)",
+    ),
+    (
+        "BAREMETAL_PLACED_AT_ONCE",
+        "a fork's experiment, never on dev",
+    ),
+    (
+        "BAREMETAL_LOCKSTEP_WAVES",
+        "the spinning barrier of #438, replaced",
+    ),
+    (
+        "BAREMETAL_TYPED_VIEW_CACHE",
+        "a fork's switch; dev's cache is main's, with no switch",
+    ),
+    (
+        "BAREMETAL_TRACE_DISPATCH_INPUTS",
+        "a local diagnostic, never on dev",
+    ),
+    ("BAREMETAL_DEBUG_PS_INPUTS", "not wired after the merge"),
+];
+
 /// `cargo xtask switches`: writes `docs/switches.md`.
 pub fn write(root: &Path) -> Result<()> {
     let text = page(root)?;
@@ -92,7 +126,7 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
     let code = scan_code(root)?;
 
     // Names code reads that the table lacks.
-    for (name, sites) in &code.literals {
+    for (name, sites) in code.literals.iter().chain(&code.native) {
         if !known.contains(name.as_str()) && !not_switches.contains(name.as_str()) {
             warn(format!(
                 "{name} is read but not in the registry ({})",
@@ -103,16 +137,23 @@ pub fn check(root: &Path, verbose: bool) -> Result<usize> {
     // Entries nothing reads.
     for s in switches::ALL {
         let short = &s.name["BAREMETAL_".len()..];
-        if !code.literals.contains_key(s.name) && !code.registry_uses.contains(short) {
+        if !code.literals.contains_key(s.name)
+            && !code.native.contains_key(s.name)
+            && !code.registry_uses.contains(short)
+        {
             warn(format!(
                 "{} is in the registry but no code reads it",
                 s.name
             ));
         }
     }
-    // Names in docs and scripts that are neither switches nor known non-switches.
+    // Names in docs and scripts that are neither switches, nor known non-switches, nor retired.
+    let retired: BTreeSet<&str> = RETIRED.iter().map(|(n, _)| *n).collect();
     for (name, sites) in scan_text(root)? {
-        if !known.contains(name.as_str()) && !not_switches.contains(name.as_str()) {
+        if !known.contains(name.as_str())
+            && !not_switches.contains(name.as_str())
+            && !retired.contains(name.as_str())
+        {
             warn(format!(
                 "{name} is named in {} but is not a switch",
                 sites.join(", ")
@@ -165,13 +206,30 @@ struct Code {
     literals: BTreeMap<String, Vec<String>>,
     /// Each `NAME` that code reaches as `switches::NAME`.
     registry_uses: BTreeSet<String>,
+    /// Each name C and Objective-C code reads with `getenv("BAREMETAL_X")`: it cannot use the
+    /// registry, but the name must be in it.
+    native: BTreeMap<String, Vec<String>>,
 }
 
 fn scan_code(root: &Path) -> Result<Code> {
     let mut code = Code {
         literals: BTreeMap::new(),
         registry_uses: BTreeSet::new(),
+        native: BTreeMap::new(),
     };
+    for file in tracked(root, &["*.c", "*.h", "*.m"])? {
+        let Ok(text) = std::fs::read_to_string(root.join(&file)) else {
+            continue;
+        };
+        for (n, line) in text.lines().enumerate() {
+            for name in exact_literals(strip_comment(line)) {
+                code.native
+                    .entry(name)
+                    .or_default()
+                    .push(format!("{file}:{}", n + 1));
+            }
+        }
+    }
     for file in tracked(root, &["*.rs"])? {
         // The registry's files and this one: their names are not reads (the tests make some up),
         // but the registry's own code may use a switch.
@@ -590,7 +648,7 @@ mod tests {
 
     #[test]
     fn the_names_that_are_not_switches_are_not_in_the_registry() {
-        for (name, _) in NOT_SWITCHES {
+        for (name, _) in NOT_SWITCHES.iter().chain(RETIRED) {
             assert!(
                 switches::find(name).is_none(),
                 "{name} is both a switch and not one"

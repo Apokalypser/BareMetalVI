@@ -32,9 +32,7 @@ When several agents share a machine, wrap the run in `/usr/bin/lockf -k <dir>/ga
 Native presentation composites two known texture planes, scaling both linearly to the window.
 Guess about console order: plane 1 (UI/HUD) goes over plane 0 (scene), based on the measured
 title run. The composite is opaque even when the scene's alpha is zero. For diagnostics,
-`BAREMETAL_PRESENT_TOP=0` swaps the planes, `BAREMETAL_PRESENT_PREMULTIPLIED=1` uses premultiplied
-instead of straight UI alpha, and `BAREMETAL_PRESENT_PLANE=<n>` shows only that plane without
-compositing (an out-of-range index falls back to the largest). Leave these unset normally.
+`BAREMETAL_PRESENT_PLANE=<n>` shows only that plane without compositing (an out-of-range index falls back to the largest). Leave these unset normally.
 One plane retains its existing presentation behavior. See `docs/native-host.md`, "Native
 present planes", for the equations and trace fields.
 

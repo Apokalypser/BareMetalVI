@@ -745,11 +745,8 @@ cached; compositing needs no intermediate texture, per-frame resource allocation
 **Guess about console plane order:** plane 1 goes over plane 0, based on that measured run,
 not a decoded console ordering rule. Alpha is assumed straight by default:
 `out.rgb = bottom.rgb * (1 - top.a) + top.rgb * top.a`, with `out.a = 1` regardless of
-the scene's alpha. Diagnostic overrides (unset by default):
+the scene's alpha. Diagnostic override (unset by default):
 
-- `BAREMETAL_PRESENT_TOP=0` swaps the planes; other values retain plane 1 on top.
-- `BAREMETAL_PRESENT_PREMULTIPLIED=1` instead uses
-  `out.rgb = bottom.rgb * (1 - top.a) + top.rgb`, still with opaque output alpha.
 - `BAREMETAL_PRESENT_PLANE=<n>` disables compositing and shows just that plane, counted from
   zero, preserving its alpha as before. An out-of-range index keeps the old largest-plane
   fallback. A single plane is unchanged; other plane counts or unknown texture formats
