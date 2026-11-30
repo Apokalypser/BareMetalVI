@@ -41,14 +41,10 @@ super::switches! {
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
-    PAIRS: List = "unset", App, Deprecated,
-        "Comma list of <vertex>+<pixel> shader names: translate builds a pipeline for each pair (Windows host only)";
     PATCH_MASKED: List = "unset", App, Deprecated,
         "all, or comma list of hex RVAs: rewrites masked stores as plain stores at load (Windows host only)";
     POKE: List = "unset", App, Deprecated,
         "<rva>:<byte>,... (hex): writes each byte into the title image twice a second (Windows host only)";
-    PREBUILD_KEYS: String = "unset", App, Deprecated,
-        "File to write each pipeline record's key and shaders to; the pre-build then makes nothing (Windows host only)";
     PREWARM_FIRST: Bool = "on", App, KillSwitch,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
     SKIP_CPU_CHECK: Bool = "off", App, Deprecated,
@@ -183,12 +179,6 @@ super::switches! {
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental,
         "Runs the title's ray-tracing structure builder; off, it is suppressed and rays report no hit", translation = true;
-    CAPTURE: String = "unset", Gpu, Deprecated,
-        "Folder where power-of-two and listed presented frames are saved as PNG at half size (Windows host only)";
-    CAPTURE_FRAMES: List = "unset", Gpu, Deprecated,
-        "Comma list of frame numbers to save and trace at debug level (Windows host only)", requires CAPTURE;
-    CAPTURE_WORLD: List = "unset", Gpu, Deprecated,
-        "Comma list of frame offsets from the first 500-draw frame, saved like CAPTURE_FRAMES (Windows host only)", requires CAPTURE;
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic,
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic,
@@ -203,8 +193,6 @@ super::switches! {
         "Puts host copies of title memory in CPU-mapped video memory to measure bus reads (Windows host only)";
     COPY_FULL: Bool = "on", Gpu, KillSwitch,
         "A GPU copy to or from a level the host texture lacks remakes the texture with all levels; 0 turns off";
-    COPY_MODE: Enum = "guarded", Gpu, Deprecated,
-        "How copies of title memory run: plain, none (skipped); any other value or unset is guarded (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     D3D12_DEBUG: Bool = "off", Gpu, Deprecated,
@@ -243,10 +231,6 @@ super::switches! {
         "`<dir>,<seconds>[,<every>]`: writes drawn colour targets as images once (or every N s) after that time", requires TRACE_TARGETS;
     DUMP_TITLE: List = "unset", Gpu, Diagnostic,
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
-    DUMP_WRITERS: List = "unset", Gpu, Deprecated,
-        "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
-    FAULT_TRACKING: Enum = "auto", Gpu, Deprecated,
-        "`1` forces title write-fault tracking on, `0` off; other values: on unless under Rosetta (Windows host only)";
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch,
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch,
@@ -301,8 +285,6 @@ super::switches! {
         "Off turns off the paired lockstep retry for compute groups of several console waves", translation = true;
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic,
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
-    PIPELINE_LOG: String = "unset", Gpu, Deprecated,
-        "File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only)";
     PLACED_AGAIN: Bool = "off", Gpu, Experimental,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental,
@@ -423,8 +405,6 @@ super::switches! {
         "Logs each distinct root signature the title creates, once, with every parameter and table range";
     TRACE_ROOT_SPAN: Int = "unset", Gpu, Diagnostic,
         "Bytes: logs root views whose title range stops being linear in its pool within that span (default 1 MiB)";
-    TRACE_SHADERS: List = "unset", Gpu, Deprecated,
-        "Comma list of shader hashes whose commands are always traced (Windows host only)";
     TRACE_SHADER_CACHE: Bool = "off", Gpu, Diagnostic,
         "Adds a shader and Metal library cache hit and miss line to each 64-frame log";
     TRACE_SILENT: Bool = "off", Gpu, Diagnostic,

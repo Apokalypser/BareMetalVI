@@ -96,6 +96,46 @@ const RETIRED: &[(&str, &str)] = &[
         "a local diagnostic, never on dev",
     ),
     ("BAREMETAL_DEBUG_PS_INPUTS", "not wired after the merge"),
+    (
+        "BAREMETAL_CAPTURE",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_CAPTURE_FRAMES",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_CAPTURE_WORLD",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_COPY_MODE",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_DUMP_WRITERS",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_FAULT_TRACKING",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_PAIRS",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_PIPELINE_LOG",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_PREBUILD_KEYS",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
+    (
+        "BAREMETAL_TRACE_SHADERS",
+        "read only by the Windows D3D12 host, removed (#516)",
+    ),
 ];
 
 /// `cargo xtask switches`: writes `docs/switches.md`.

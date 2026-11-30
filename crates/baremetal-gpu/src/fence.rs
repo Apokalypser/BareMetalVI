@@ -191,24 +191,10 @@ fn set_if(this: This, wanted: impl Fn(u64) -> bool, value: u64) -> HRESULT {
 /// title's own waits).
 static WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
-/// Events set since the last call and how long they waited, summed.
-pub(crate) fn take_waited() -> (u64, std::time::Duration) {
-    let n = WAITED.0.swap(0, Ordering::Relaxed);
-    (n, std::time::Duration::from_micros(WAITED.1.swap(0, Ordering::Relaxed)))
-}
-
 /// A fence's value.
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
-}
-
-/// Keeps a fence alive while a queue holds a Signal of it, until
-/// [`let_go`].
-pub(crate) fn keep(this: This) {
-    object::add_ref(this);
-}
-pub(crate) fn let_go(this: This) {
-    release(this);
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {

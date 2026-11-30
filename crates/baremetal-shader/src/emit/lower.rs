@@ -212,7 +212,7 @@ enum Stop {
     Fail(ShaderError),
 }
 
-#[cfg(any(test, all(windows, feature = "host")))]
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_graphics(parts, false)
 }
@@ -226,7 +226,7 @@ thread_local! {
     pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(any(test, all(windows, feature = "host")))]
+#[cfg(test)]
 pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, ShaderError> {
     lower_graphics_pruned(parts, guessed, None, super::Options::default())
 }

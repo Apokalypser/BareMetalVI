@@ -149,7 +149,6 @@ dependencies = [
  "miniz_oxide",
  "tempfile",
  "tracing",
- "windows",
  "windows-sys",
 ]
 

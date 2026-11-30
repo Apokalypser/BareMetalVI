@@ -191,13 +191,6 @@ pub(crate) fn presented() {
     }
 }
 
-/// Diagnostics: logs [`WAITS`] since the last call.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn log() {
-    let [waits, at_once, shared] = [0, 1, 2].map(|i| WAITS[i].swap(0, Ordering::Relaxed));
-    tracing::info!("frame waits: {waits}, {at_once} of them ended at once; presents sharing a flip tick: {shared}");
-}
-
 /// Device method (`GetFrameStatistics`): for the frame `token`, one 0x38-byte record per kind
 /// asked for in `kinds` (0x10000 flip, 0x1000 vblank, 0x100), `count` in as the room and out as
 /// the number written; the record's type is at +0, a "dropped" byte at +8, the token at +0x10
