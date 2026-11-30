@@ -1452,10 +1452,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut first: Vec<String> = Vec::new();
             // How long each stale entry has held the same new record (audits), by kind: a record
             // the title wrote that no submission mirrored since, audit after audit.
-            static AGES: std::sync::Mutex<Option<HashMap<(u64, usize), ([u8; 12], u32)>>> = std::sync::Mutex::new(None);
+            /// (heap, entry) -> (the unmirrored record, audits it has held).
+            type Ages = HashMap<(u64, usize), ([u8; 12], u32)>;
+            static AGES: std::sync::Mutex<Option<Ages>> = std::sync::Mutex::new(None);
             let mut ages = AGES.lock().unwrap_or_else(|e| e.into_inner());
             let ages = ages.get_or_insert_with(HashMap::new);
-            let mut kept: HashMap<(u64, usize), ([u8; 12], u32)> = HashMap::new();
+            let mut kept: Ages = HashMap::new();
             let mut aged: HashMap<(&'static str, &'static str), u64> = HashMap::new();
             for (index, stamp) in h.mirrored.borrow().iter() {
                 mirrored += 1;
