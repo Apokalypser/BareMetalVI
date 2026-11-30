@@ -334,21 +334,26 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
             roots.push(root);
         }
         roots.sort_unstable();
-        let mut ranges: Vec<(usize, usize)> = roots.iter().take(baremetal_platform::watch::RANGES).map(|&r| (r as usize, (r + SPAN) as usize)).collect();
+        let mut ranges: Vec<(usize, usize)> = roots.iter().map(|&r| (r as usize, (r + SPAN) as usize)).collect();
         // Other title addresses showing the assets' pages (a store through one of them changes
-        // the asset without touching its own address): watched too, as far as the ranges go.
+        // the asset without touching its own address): watched too. Adjacent pages are merged
+        // into one range, so whole aliased assets fit in the watch's ranges.
         for &r in &roots {
             for (_, other) in crate::write_log::aliases(r, SPAN) {
-                if ranges.len() >= baremetal_platform::watch::RANGES {
-                    break;
-                }
-                let page = other & !0xffff;
-                if !ranges.iter().any(|&(s, e)| (page as usize) >= s && (page as usize) < e) {
-                    ranges.push((page as usize, page as usize + 0x10000));
-                }
+                let page = (other & !0xffff) as usize;
+                ranges.push((page, page + 0x10000));
             }
         }
-        baremetal_platform::watch::watch(&ranges);
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in ranges {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        merged.truncate(baremetal_platform::watch::RANGES);
+        baremetal_platform::watch::watch(&merged);
         // Positive control, once per root: a host store of the byte already there, right after
         // arming. An armed watch records it among the `outside` sites (this function's address);
         // an empty `outside` list then means no store from outside the image reached the assets.
@@ -433,8 +438,24 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
             hi += 16;
         }
         reported.push((lo, hi));
-        let aliases: Vec<String> = crate::write_log::aliases(lo, hi - lo).iter().take(8).map(|&(p, o)| format!("{p:#x}->{o:#x}")).collect();
-        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), ?aliases, sites, "stable asset bytes went to zero");
+        let alias_pairs = crate::write_log::aliases(lo, hi - lo);
+        let aliases: Vec<String> = alias_pairs.iter().take(8).map(|&(p, o)| format!("{p:#x}->{o:#x}")).collect();
+        // The caught stores into this run: at its own address, or at the same offset of a page
+        // that shows the same bytes (an alias), with the arming each came in (one a frame).
+        let stores = if sites_on {
+            let into = |a: u64| {
+                (lo..hi).contains(&a)
+                    || alias_pairs.iter().any(|&(page, other)| {
+                        let at = a.wrapping_sub(other & !0xffff).wrapping_add(page);
+                        (other & !0xffff..(other & !0xffff) + 0x10000).contains(&a) && (lo..hi).contains(&at)
+                    })
+            };
+            let (hits, arm) = baremetal_platform::watch::recent(into);
+            format!("arming {arm}: {:x?}", hits.iter().rev().take(16).collect::<Vec<_>>())
+        } else {
+            String::new()
+        };
+        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), run = format!("{lo:#x}+{:#x}", hi - lo), from_frame = from, to_frame = frame, writes = %crate::write_log::around(lo, hi - lo), ?aliases, stores, sites, "stable asset bytes went to zero");
         // `BAREMETAL_TRACE_ASSET_ZEROING_PASS=1` (with `BAREMETAL_TRACE_PASSES=<dir>,0,<n>` and
         // `BAREMETAL_TRACE_PASSES_KEY=1`): a small zeroing (the 400-byte kind) opens a pass-trace
         // window at the next present, at most three times, so a writer that runs again each frame

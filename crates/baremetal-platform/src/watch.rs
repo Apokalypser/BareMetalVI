@@ -226,6 +226,36 @@ static PAGE: AtomicUsize = AtomicUsize::new(0);
 static SITES_SEEN: Sites<SITES> = Sites::new();
 /// Stores into watched ranges from outside the image, by raw instruction address.
 static OUTSIDE_SEEN: Sites<SITES> = Sites::new();
+/// The last `RECENT` caught stores: (site, with bit 63 set when it is a raw address outside the
+/// image; the faulting address; the arming it came in), oldest overwritten first.
+pub const RECENT: usize = 8192;
+static RECENT_AT: AtomicUsize = AtomicUsize::new(0);
+static RECENT_LOG: [[AtomicU64; 3]; RECENT] = [const { [const { AtomicU64::new(0) }; 3] }; RECENT];
+/// How many times `watch` has armed.
+static ARMINGS: AtomicU64 = AtomicU64::new(0);
+
+/// One caught store. Signal safe.
+fn note_recent(site: u64, addr: usize) {
+    let i = RECENT_AT.fetch_add(1, Ordering::Relaxed) % RECENT;
+    RECENT_LOG[i][0].store(site, Ordering::Relaxed);
+    RECENT_LOG[i][1].store(addr as u64, Ordering::Relaxed);
+    RECENT_LOG[i][2].store(ARMINGS.load(Ordering::Relaxed), Ordering::Release);
+}
+
+/// The caught stores still in the log whose faulting address `keep` accepts: (site, outside the
+/// image, address, arming), oldest first; and the current arming count.
+pub fn recent(keep: impl Fn(u64) -> bool) -> (Vec<(u64, bool, u64, u64)>, u64) {
+    let n = RECENT_AT.load(Ordering::Acquire);
+    let first = n.saturating_sub(RECENT);
+    let out = (first..n)
+        .filter_map(|i| {
+            let e = &RECENT_LOG[i % RECENT];
+            let (site, addr, arm) = (e[0].load(Ordering::Relaxed), e[1].load(Ordering::Relaxed), e[2].load(Ordering::Acquire));
+            (site != 0 && keep(addr)).then_some((site & !(1 << 63), site >> 63 == 1, addr, arm))
+        })
+        .collect();
+    (out, ARMINGS.load(Ordering::Relaxed))
+}
 
 /// The title image, whose instructions count as store sites (from the loader, at the start).
 pub fn set_image(base: usize, len: usize) {
@@ -260,11 +290,13 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
             // kept by its raw instruction address (`outside_sites`).
             if inside {
                 OUTSIDE_SEEN.add(rip as u64);
+                note_recent(rip as u64 | 1 << 63, addr);
             }
             page
         }
         Fault::Count { page, site } => {
             SITES_SEEN.add(site);
+            note_recent(site, addr);
             page
         }
     };
@@ -294,6 +326,7 @@ pub fn watch(ranges: &[(usize, usize)]) {
         ACTIVE.store(true, Ordering::Release);
     }
     CURRENT.store(1 - current, Ordering::Release);
+    ARMINGS.fetch_add(1, Ordering::Relaxed);
     for &r in ranges {
         let p = pages(r);
         // SAFETY: the caller's read-write memory; a write to it faults and reopens its page.
