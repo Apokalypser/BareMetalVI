@@ -204,14 +204,12 @@ static NSView *settingsSection(NSArray<NSView *> *rows, NSView *footer) {
     return view;
 }
 
-static NSTabViewItem *settingsTab(NSString *identifier, NSString *title, NSString *symbol,
-                                  NSView *content) {
+static NSTabViewItem *settingsTab(NSString *identifier, NSString *title, NSView *content) {
     NSViewController *controller = [NSViewController new];
     controller.view = content;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
     item.identifier = identifier;
     item.label = title;
-    item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title];
     return item;
 }
 
@@ -705,16 +703,16 @@ static NSString *logField(NSString *text, NSString *pattern) {
         return;
     }
     SettingsTabs *tabs = [SettingsTabs new];
-    tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
+    tabs.tabStyle = NSTabViewControllerTabStyleSegmentedControlOnTop;
     tabs.canPropagateSelectedChildViewControllerTitle = NO;
     tabs.tabViewItems = @[
-        settingsTab(@"launch", @"Launch", @"play.rectangle", self.launchSettings),
-        settingsTab(@"icon", @"Icon", @"app", self.iconSettings),
-        settingsTab(@"hud", @"HUD", @"gauge.with.dots.needle.67percent", self.hudSettings),
-        settingsTab(@"diagnostics", @"Diagnostics", @"stethoscope", self.diagnosticsSettings),
-        settingsTab(@"controller", @"Controller", @"gamecontroller", self.controllerSettings),
-        settingsTab(@"version", @"Version", @"info.circle", self.versionSettings),
-        settingsTab(@"credits", @"Credits", @"person.2", self.creditsSettings),
+        settingsTab(@"launch", @"Launch", self.launchSettings),
+        settingsTab(@"icon", @"Icon", self.iconSettings),
+        settingsTab(@"hud", @"HUD", self.hudSettings),
+        settingsTab(@"diagnostics", @"Diagnostics", self.diagnosticsSettings),
+        settingsTab(@"controller", @"Controller", self.controllerSettings),
+        settingsTab(@"version", @"Version", self.versionSettings),
+        settingsTab(@"credits", @"Credits", self.creditsSettings),
     ];
     __weak LauncherSettings *weakSelf = self;
     tabs.selectionChanged = ^(NSString *identifier) {
@@ -724,12 +722,11 @@ static NSString *logField(NSString *text, NSString *pattern) {
     self.window = [NSWindow windowWithContentViewController:tabs];
     self.window.title = @"BareMetalVI Settings";
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
-    self.window.toolbarStyle = NSWindowToolbarStylePreference;
     self.window.releasedWhenClosed = NO;
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
         NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.window.delegate = self;
-    [self.window setContentSize:NSMakeSize(540, 222)];
+    [self.window setContentSize:NSMakeSize(540, 246)];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
 }
