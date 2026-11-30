@@ -913,6 +913,67 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
+/// A 32-lane pixel program moving two SGPRs at once, as the title's do (issue #12): `s_mov_b64`
+/// moving a compare's mask beside a float, either way round. Each dword is its own register: the
+/// mask dword is that mask, the data dword data. Both were refused ("an opaque lane mask", then
+/// "a lane mask read as data" for the float beside a mask in the low dword). The Metal value test is
+/// `baremetal-gpu`'s `addr_tests::a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn`.
+#[test]
+fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_translates() {
+    let code = [
+        0xBE89_037E, // s_mov_b32 s9, exec_lo
+        0x7E00_0289, // v_mov_b32_e32 v0, 9
+        0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0
+        0xBE85_03F0, // s_mov_b32 s5, 0.5
+        0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]: mask low, data high
+        0xD4C4_000B, 0x0002_0085, // v_cmp_gt_u32_e64 s11, 5, v0
+        0xBE8A_03FF, 0x3E80_0000, // s_mov_b32 s10, 0.25
+        0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]: data low, mask high
+        0xD501_0001, 0x0019_E480, // v_cndmask_b32_e64 v1, 0, 1.0, s6
+        0x1004_0207, // v_mul_f32_e32 v2, s7, v1
+        0xD501_0003, 0x0035_E480, // v_cndmask_b32_e64 v3, 0, 1.0, s13
+        0x0606_060C, // v_add_f32_e32 v3, s12, v3
+        0x7E08_02F2, // v_mov_b32_e32 v4, 1.0
+        0xF800_180F, 0x0403_0201, // exp mrt0 v1, v2, v3, v4 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    // Without `Lanes::pair_dword` s13 is opaque; without the per-dword move in `Lower::sop`
+    // the float in s7 is "a lane mask read as data".
+    for wave32_host in [false, true] {
+        lower_ps(&code, false, vec![], vec![], 0, 0, vec![], wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+    }
+}
+
+/// The pixel program's swap of a wave64 compare mask's high dword into `vcc_hi` by three
+/// `s_xor_b32`, its low dword moved by `s_mov_b32` (issue #12): VCC is that compare's mask, half
+/// by half (`Lanes::unwrap_half_step` follows the swap's last XOR). It was "an opaque lane
+/// mask". The Metal value test is `baremetal-gpu`'s
+/// `addr_tests::a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn`.
+const MASK_SWAPPED_INTO_VCC: [u32; 15] = [
+    0xBE8A_047E, // s_mov_b64 s[10:11], exec
+    0x7E00_0289, // v_mov_b32_e32 v0, 9
+    0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s[4:5], 5, v0
+    0xBEEB_0380, // s_mov_b32 vcc_hi, 0
+    0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+    0x8905_056B, // s_xor_b32 s5, vcc_hi, s5
+    0x896B_056B, // s_xor_b32 vcc_hi, vcc_hi, s5
+    0xBEEA_0304, // s_mov_b32 vcc_lo, s4
+    0x7E04_02F2, // v_mov_b32_e32 v2, 1.0
+    0x0202_0480, // v_cndmask_b32_e32 v1, 0, v2, vcc
+    0x7E06_02F0, // v_mov_b32_e32 v3, 0.5
+    0xF800_180F, 0x0103_0301, // exp mrt0 v1, v3, v3, v1 done vm
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_translates() {
+    for wave32_host in [false, true] {
+        lower_ps(&MASK_SWAPPED_INTO_VCC, true, vec![], vec![], 0, 0, vec![], wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+    }
+}
+
 /// A buffer descriptor's dwords read as data are served: dword 0 and 1 from the view's address
 /// and stride, dword 3 as the host's nominal format and type word.
 #[test]
@@ -4399,6 +4460,47 @@ fn a_join_read_with_exec_needs_the_data_an_execnz_branch_brings() {
     assert!(err.contains("data whose high dword is not known"), "{err:?}");
 }
 
+/// [`SKIP`] with an else part: the skip lands on a block that sets `s9` and falls into the join,
+/// and the region jumps over it. The skip's empty EXEC reaches the join through that block (the
+/// world compute programs whose skipped if leaves a sampler's dword in a mask's register).
+fn skip_through_else(else_part: u32) -> Vec<u32> {
+    let mut w = Vec::new();
+    for &x in SKIP {
+        match x {
+            0xBF88_0005 => w.push(0xBF88_0006), // s_cbranch_execz ELSE
+            0x878C_7E0A => w.extend([0xBF82_0001, else_part, x]), // s_branch JOIN; ELSE; JOIN
+            _ => w.push(x),
+        }
+    }
+    w
+}
+
+#[test]
+fn a_join_read_only_with_exec_needs_nothing_from_an_exec_skip_through_an_else_part() {
+    // s_mov_b32 s9, 0
+    if let Err(e) = emit_wave64_cs(&skip_through_else(0xBE89_0380), 64, false) {
+        panic!("{e}");
+    }
+}
+
+/// [`skip_through_else`] with the else part setting EXEC (`s_mov_b64 exec, s[6:7]`): the EXEC the
+/// join reads is not the one the skip found empty, so the data is needed and stays refused.
+#[test]
+fn an_else_part_that_rewrites_exec_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFE_0406), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("data whose high dword is not known"), "{err:?}");
+}
+
+/// [`skip_through_else`] with the else part setting only the high half of EXEC
+/// (`s_mov_b32 exec_hi, -1`): the low half the join's readers name is the skip's SSA value still,
+/// but the upper lanes are back in EXEC, so the data is needed and stays refused (the high half
+/// joined at the else part makes the data a mask read as data there).
+#[test]
+fn an_else_part_that_rewrites_only_exec_hi_still_needs_the_data() {
+    let err = emit_wave64_cs(&skip_through_else(0xBEFF_03C1), 64, false).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("a lane mask read as data"), "{err:?}");
+}
+
 /// A 32-lane program rotates a value through a lane mask's register by two swaps of three XORs
 /// each, on the path of the lanes below 20 only, and reads it after the join: `s21` is 7 on both
 /// edges (a copy before the branch, a swap's last XOR giving back what an earlier swap's last XOR
@@ -4461,6 +4563,33 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     if let Err(e) = emit_cs(SWAPPED_MASK_AND_DATA_PAIR, false, 32, false) {
         panic!("{e}");
     }
+}
+
+/// Companion to [`SWAPPED_MASK_AND_DATA_PAIR`] with the lane mask in the HIGH dword (`s11`) and
+/// data in the LOW dword (`s10`), in a 32-lane pixel program (`MaskData::Host`): after three
+/// `s_xor_b64` swaps with `s[20:21]`, `s20` holds the float data (and `s21` the compare mask).
+/// Previously `xor_copies` only handled low-dword masks (`self.is_mask(lo)`), falling through to
+/// XORing the mask as data and refusing `s20` as `"a lane mask read as data"`.
+#[test]
+fn a_wave32_pair_swap_with_mask_in_high_dword_gives_low_dword_data_back() {
+    let code = [
+        0xBE8A_03F2u32, // s_mov_b32 s10, 1.0 (data in low dword)
+        0xD4C4_000B,
+        0x0002_0090, // v_cmp_gt_u32_e64 s11, 16, v0 (lane mask in high dword)
+        0xBE94_03F4, // s_mov_b32 s20, 2.0
+        0xBE95_03F5, // s_mov_b32 s21, -2.0
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: 1.0 data, s21: mask)
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 2.0, s11: -2.0)
+        0xD501_0000,
+        0x0055_0214, // v_cndmask_b32_e64 v0, s20, 1.0, s21 (reads s20 as data, s21 as mask)
+        0x7E02_020A, // v_mov_b32 v1, s10 (reads s10 as data)
+        0xF800_180F,
+        0x0100_0100, // exp mrt0 v0, v1, v0, v1 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let made = lower_ps(&code, false, vec![], vec![], 0, 0, vec![], true);
+    assert!(made.is_ok(), "{:?}", made.err());
 }
 
 /// A wave64 program swaps a lane mask (`s[10:11]`) with data (`s[20:21]`) by three `s_xor_b64`,
@@ -4541,9 +4670,10 @@ fn a_select_and_a_carry_in_on_constant_lane_sets_take_each_lanes_bit() {
 }
 
 /// A 64-lane program reads the pair s[10:11] as a mask twice, with the same low dword (lanes 2-31)
-/// and two high dwords: 0, then all lanes. The masks are held by low dword for the lowering, so
-/// both selects took the same one and lanes 32-63 of one of them were wrong; such a dword is now
-/// left out and its selects refused.
+/// and two high dwords: 0, then all lanes. `Structured::mask_or_other` keeps exact `(lo, hi)`
+/// pairs in `paired_masks` / `paired_other` so both selects get their own 64-bit constant masks
+/// without being confused for each other; meanwhile a re-paired `Atom::Opaque` of an ambiguous low
+/// dword stays refused because lowering `Atom::Opaque` looks up `pair_high(lo)` by low dword alone.
 const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
     0xBE8A_03C4, // s_mov_b32 s10, -4
     0xBE8B_0380, // s_mov_b32 s11, 0
@@ -4561,7 +4691,65 @@ const PAIRS_SHARING_A_LOW_DWORD: &[u32] = &[
 
 #[test]
 fn two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other() {
-    let err = emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false)
+    // 1. Two constant Wave64 pairs sharing s10 resolve to distinct `Atom::Constant` masks on the
+    //    first pass (`selects_by_lane_set` + `v_cndmask_b32` via `mask_or_other`).
+    let code: Vec<u8> = PAIRS_SHARING_A_LOW_DWORD
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let selects: Vec<_> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "v_cndmask_b32")
+        .map(|i| {
+            let lo = i.read(ir::Reg::S(10)).unwrap();
+            let hi = i.read(ir::Reg::S(11));
+            assert!(!st.masks.contains_key(&lo) && !st.other.contains_key(&lo));
+            st.mask_or_other(lo, hi).unwrap()
+        })
+        .collect();
+    assert_eq!(selects.len(), 2);
+    assert_ne!(selects[0], selects[1]);
+    emit_cs(PAIRS_SHARING_A_LOW_DWORD, true, 64, false).unwrap();
+
+    // 2. A Wave64 compare pair `s[10:11]` used in both `v_cndmask_b32` and `v_add_co_ci_u32`
+    //    still translates when `s11` is later overwritten and re-paired (`0f2e7d54`, `2e847f25`).
+    let cmp_repaired_unused = [
+        0xD4C4_000A,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xD528_0C02,
+        0x002A_0280, // v_add_co_ci_u32 v2, s[12:13], 0, v1, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0 (re-pairs s10 with a new high dword)
+        0x870E_7E0A, // s_and_b64 s[14:15], s[10:11], exec (makes s10 ambiguous in st.masks)
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0203, // global_store_dword v3, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&cmp_repaired_unused, true, 64, false).unwrap();
+
+    // 3. Reading the re-paired `(s10, new_s11)` (`Atom::Split(s10)` on an ambiguous low dword) in
+    //    `v_cndmask_b32` stays refused so lowering cannot borrow `v_cmp`'s high dword via `pair_high`.
+    let cmp_repaired_selected = [
+        0xD4C4_000A,
+        0x0002_00A8, // v_cmp_gt_u32_e64 s[10:11], 40, v0
+        0xD501_0001,
+        0x0029_1480, // v_cndmask_b32_e64 v1, 0, 10, s[10:11]
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xD501_0002,
+        0x0029_0280, // v_cndmask_b32_e64 v2, 0, 1, s[10:11] (re-paired Atom::Opaque)
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000,
+        0x0002_0103, // global_store_dword v3, v1, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    let err = emit_cs(&cmp_repaired_selected, true, 64, false)
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -5035,4 +5223,82 @@ fn a_swap_copy_of_a_loop_join_is_the_mask_the_back_edge_brings_in_paired_lockste
             assert_eq!(x, u32::from(id % 64 < 16), "thread {id}, reverse {reverse}");
         }
     }
+}
+
+/// An `Reg::Scc` phi joining a lazy mask-op SCC (`s_and_saveexec_b32` / `s_and_b32`) with a
+/// scalar compare (`s_cmp_eq_u32`):
+/// 1. Across a divergent `s_cbranch_execz` skip, per-lane control flow must NOT resolve the
+///    `mask_scc` edge (each lane would see a different edge's SCC); lockstep (`wave32_host: true`)
+///    makes the branch wave-uniform and resolves the `mask_scc` edge at its defining block.
+/// 2. Across a truly wave-uniform `s_cbranch_scc1`, even the fast per-lane path resolves the
+///    `mask_scc` edge cleanly.
+#[test]
+fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
+    use crate::native::tests::{fspx, fspx_resource};
+
+    // 1. Wave32 compute: `s_and_saveexec_b32` + `s_cbranch_execz` joins with `s_cmp_eq_u32` into
+    // `PHI Scc -> s_cbranch_scc1`. Per-lane control flow must refuse the divergent SCC join so it
+    // falls back to lockstep (where the branch is wave-uniform).
+    let divergent_code = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_008A, // v_cmp_gt_u32 vcc_lo, 10, v0
+        0xBE87_3C6A, // s_and_saveexec_b32 s7, vcc_lo (writes lazy mask_scc)
+        0xBF88_0002, // s_cbranch_execz join (+2 dwords)
+        0x7E04_028A, // v_mov_b32 v2, 10
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0 (writes plain Val::Bit SCC)
+        // join:
+        0xBEFE_0307, // s_mov_b32 exec_lo, s7
+        0xBF85_0001, // s_cbranch_scc1 after (+1 dword; reads PHI Scc)
+        0x4A04_04B2, // v_add_nc_u32 v2, 50, v2
+        // after:
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
+    let part = fspx(&bytes_of(&divergent_code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    // Fast per-lane path only (`wave32_host: false`): divergent join stays refused (never miscompiled).
+    let fast_err = translate_with(&container, Options::default()).unwrap_err().to_string();
+    assert!(fast_err.contains("a lane mask read as data"), "{fast_err}");
+    // Lockstep (`wave32_host: true`): wave-uniform join resolves the `mask_scc` phi edge.
+    let lockstep = translate_with(
+        &container,
+        Options { wave32_host: true, ..Options::default() },
+    );
+    assert!(lockstep.is_ok(), "{:?}", lockstep.err());
+
+    // 2. Truly uniform `s_cbranch_scc1` joining `s_and_b32` mask SCC with `s_cmp_eq_u32` SCC:
+    // translates even on the fast per-lane path (`wave32_host: false`).
+    let uniform_code = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_008A, // v_cmp_gt_u32 vcc_lo, 10, v0
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0 (uniform branch)
+        0xBF85_0002, // s_cbranch_scc1 arm_b (+2 dwords)
+        0x8706_7E6A, // s_and_b32 s6, vcc_lo, exec_lo (lazy mask_scc)
+        0xBF82_0001, // s_branch join (+1 dword)
+        // arm_b:
+        0xBF06_8104, // s_cmp_eq_u32 s4, 1 (plain Val::Bit SCC)
+        // join:
+        0xBF85_0001, // s_cbranch_scc1 after (+1 dword; reads PHI Scc)
+        0x4A04_04B2, // v_add_nc_u32 v2, 50, v2
+        // after:
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let upart = fspx(&bytes_of(&uniform_code), 5 << 1, [32, 1, 1], true, &resources);
+    let ucontainer = crate::dxbc::build(&[(FourCC::ACCC, &upart)]);
+    let fast_ok = translate_with(&ucontainer, Options::default());
+    assert!(fast_ok.is_ok(), "{:?}", fast_ok.err());
 }

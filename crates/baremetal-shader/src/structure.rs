@@ -156,6 +156,9 @@ const MAX_MEET: usize = 1 << 16;
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
 
+/// Memoization key for [`Bools::share_uniform`]: canonicalized per-lane fact sets for two lanes.
+type ShareKey = (Vec<(Bool, bool)>, Vec<(Bool, bool)>);
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -275,8 +278,16 @@ impl Bools {
         self.ite(a, b, Bool::FALSE)
     }
 
+    fn and_not(&mut self, a: Bool, b: Bool) -> Bool {
+        self.ite(b, Bool::FALSE, a)
+    }
+
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, Bool::TRUE, b)
+    }
+
+    fn or_not(&mut self, a: Bool, b: Bool) -> Bool {
+        self.ite(b, a, Bool::TRUE)
     }
 
     fn not(&mut self, a: Bool) -> Bool {
@@ -366,6 +377,116 @@ impl Bools {
         }
     }
 
+    /// Whether some wave-wide assignment to every atom matching `is_uniform` allows one lane to
+    /// satisfy every `(b, holds)` in `a` and another lane (with possibly different non-uniform
+    /// atoms) to satisfy every `(b, holds)` in `b`. Returning `false` proves no single wave can
+    /// simultaneously satisfy both `a` and `b`. Conservatively returns `true` on budget overflow.
+    pub fn share_uniform(
+        &self,
+        a: &[(Bool, bool)],
+        b: &[(Bool, bool)],
+        is_uniform: &impl Fn(Atom) -> bool,
+    ) -> bool {
+        let mut budget = MAX_MEET;
+        self.share_uniform_in(
+            a.to_vec(),
+            b.to_vec(),
+            is_uniform,
+            &mut budget,
+            &mut HashSet::new(),
+        )
+    }
+
+    fn share_uniform_in(
+        &self,
+        mut a: Vec<(Bool, bool)>,
+        mut b: Vec<(Bool, bool)>,
+        is_uniform: &impl Fn(Atom) -> bool,
+        budget: &mut usize,
+        refuted: &mut HashSet<ShareKey>,
+    ) -> bool {
+        let fails = |&(x, holds): &(Bool, bool)| x == if holds { Bool::FALSE } else { Bool::TRUE };
+        if a.iter().any(fails) || b.iter().any(fails) {
+            return false;
+        }
+        a.retain(|&(x, _)| x != Bool::FALSE && x != Bool::TRUE);
+        a.sort_unstable();
+        a.dedup();
+        b.retain(|&(x, _)| x != Bool::FALSE && x != Bool::TRUE);
+        b.sort_unstable();
+        b.dedup();
+        if a.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+            || b.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+        {
+            return false;
+        }
+        if a.is_empty() && b.is_empty() {
+            return true;
+        }
+        if a.is_empty() {
+            return self.meet(&b);
+        }
+        if b.is_empty() {
+            return self.meet(&a);
+        }
+        let key = (a.clone(), b.clone());
+        if refuted.contains(&key) {
+            return false;
+        }
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let va = a.iter().map(|&(x, _)| top(x)).min().expect("not empty");
+        let vb = b.iter().map(|&(x, _)| top(x)).min().expect("not empty");
+        let uniform = |v: u32| is_uniform(self.atoms[v as usize]);
+        let split_side = |side: &[(Bool, bool)], v: u32, val: bool| -> Vec<(Bool, bool)> {
+            side.iter()
+                .map(|&(x, holds)| {
+                    let (lo, hi) = self.split(x, v);
+                    (if val { hi } else { lo }, holds)
+                })
+                .collect()
+        };
+        let shared = if !uniform(va) {
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    split_side(&a, va, val),
+                    b.clone(),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        } else if !uniform(vb) {
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    a.clone(),
+                    split_side(&b, vb, val),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        } else {
+            let v = va.min(vb);
+            [false, true].into_iter().any(|val| {
+                self.share_uniform_in(
+                    split_side(&a, v, val),
+                    split_side(&b, v, val),
+                    is_uniform,
+                    budget,
+                    refuted,
+                )
+            })
+        };
+        if !shared {
+            refuted.insert(key);
+        }
+        shared
+    }
+
     /// Whether `m` agrees with `m` under `fixed` in every lane where `exec` holds:
     /// `exec => (m == m[fixed])` for every assignment to all atoms.
     /// Returns `false` conservatively if the memo budget is exceeded.
@@ -423,9 +544,57 @@ impl Bools {
         ok
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    /// Whether `a => b` holds in every lane (`a & !b == FALSE`), without
+    /// allocating diagram nodes.
+    fn implies(&self, a: Bool, b: Bool) -> bool {
+        if self.overflow {
+            return true;
+        }
+        self.implies_in(a, b, &mut Seen::default())
+    }
+
+    fn implies_in(&self, a: Bool, b: Bool, ok: &mut Seen<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        // Sound: variable order is acyclic, and any `false` branch unwinds the
+        // whole call immediately, so a pair already in `ok` proved `true`.
+        if !ok.insert((a, b)) {
+            return true;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        self.implies_in(a0, b0, ok) && self.implies_in(a1, b1, ok)
+    }
+
+    /// Whether `a => !b` holds in every lane (`a & b == FALSE`), without
+    /// allocating diagram nodes.
+    fn implies_not(&self, a: Bool, b: Bool) -> bool {
+        if self.overflow {
+            return true;
+        }
+        self.implies_not_in(a, b, &mut Seen::default())
+    }
+
+    fn implies_not_in(&self, a: Bool, b: Bool, ok: &mut Seen<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::FALSE {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::TRUE || a == b {
+            return false;
+        }
+        let pair = if a < b { (a, b) } else { (b, a) };
+        if !ok.insert(pair) {
+            return true;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        self.implies_not_in(a0, b0, ok) && self.implies_not_in(a1, b1, ok)
     }
 
     /// Whether `b` is `given` and a condition over atoms `drop` rejects alone: `b` equals
@@ -509,25 +678,97 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value. The
-    /// atoms are replaced together, in one walk of `b`: cofactors for
-    /// different variables commute, and a walk per atom made this cost the
-    /// size of `b` times the number of atoms.
-    fn given(&mut self, b: Bool, known: Bool) -> Bool {
-        let mut values = Vec::new();
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                values.push((v, true));
-            } else if self.implies(known, nx) {
-                values.push((v, false));
+    /// Variables in `vars` (sorted, unique) that `known` forces to a single
+    /// truth value, found in one read-only walk of `known` without allocating
+    /// diagram nodes.
+    fn decided_in(&self, known: Bool, vars: &[u32]) -> Vec<(u32, bool)> {
+        if vars.is_empty() || known == Bool::TRUE {
+            return Vec::new();
+        }
+        if known == Bool::FALSE {
+            // A contradiction implies every variable is true, matching `implies(FALSE, x)`.
+            return vars.iter().map(|&v| (v, true)).collect();
+        }
+        let max_v = *vars.last().expect("non-empty");
+        let root_v = self.nodes[known.0 as usize].0;
+        if root_v > max_v {
+            return Vec::new();
+        }
+        let mut can_false = vec![false; vars.len()];
+        let mut can_true = vec![false; vars.len()];
+        // Difference array over `vars`: a positive prefix sum at `i` means some
+        // satisfiable path of `known` skips `vars[i]`, so `vars[i]` is free.
+        let mut skipped = vec![0i32; vars.len() + 1];
+        let mark_skip = |skipped: &mut [i32], start: usize, hi_v: u32| {
+            let end = vars.partition_point(|&v| v < hi_v);
+            if start < end {
+                skipped[start] += 1;
+                skipped[end] -= 1;
+            }
+        };
+        mark_skip(&mut skipped, 0, root_v);
+
+        let mut seen = Seen::default();
+        seen.insert(known);
+        let mut stack = vec![known];
+        while let Some(u) = stack.pop() {
+            let (v, lo, hi) = self.nodes[u.0 as usize];
+            let next_start = match vars.binary_search(&v) {
+                Ok(i) => {
+                    if lo != Bool::FALSE {
+                        can_false[i] = true;
+                    }
+                    if hi != Bool::FALSE {
+                        can_true[i] = true;
+                    }
+                    i + 1
+                }
+                Err(i) => i,
+            };
+            for c in [lo, hi] {
+                if c == Bool::FALSE {
+                    continue;
+                }
+                let cv = self.nodes[c.0 as usize].0;
+                mark_skip(&mut skipped, next_start, cv);
+                if cv <= max_v && seen.insert(c) {
+                    stack.push(c);
+                }
             }
         }
+        let mut values = Vec::new();
+        let mut skip_count = 0i32;
+        for (i, &v) in vars.iter().enumerate() {
+            skip_count += skipped[i];
+            if skip_count == 0 {
+                match (can_false[i], can_true[i]) {
+                    (false, true) => values.push((v, true)),
+                    (true, false) => values.push((v, false)),
+                    _ => {}
+                }
+            }
+        }
+        values
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value. The
+    /// atoms are found in one read-only walk of `known` and replaced together
+    /// in one walk of `b`: cofactors for different variables commute, and a
+    /// walk per atom (or allocating `known & !v` per atom) blew up the diagram
+    /// table on shaders with many live conditions.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        let mut vars = self.vars(b);
+        vars.sort_unstable();
+        let values = self.decided_in(known, &vars);
         if values.is_empty() {
             return b;
         }
-        values.sort_unstable();
         self.restrict(b, &values, &mut Map::default())
     }
 }
@@ -568,6 +809,8 @@ pub struct Structured {
     pub other: Map<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    /// Exact Wave64 pairs for `other` masks at their uses (selects, carry-ins).
+    paired_other: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: Map<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -596,6 +839,31 @@ impl Structured {
             None => self.masks.get(&low),
         }
         .copied()
+    }
+
+    /// The lane's bit of `(low, high)` from `masks` or `other`, matching the exact Wave64 pair
+    /// when `low` was omitted as ambiguous across different high dwords (provided the mask does not
+    /// carry an `Opaque`, `Split`, or `Phi` atom of an ambiguous low dword, whose lowering relies
+    /// on `pair_high`).
+    pub(crate) fn mask_or_other(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+        if let Some(&m) = self.masks.get(&low).or_else(|| self.other.get(&low)) {
+            return Some(m);
+        }
+        let high = high?;
+        let m = *self
+            .paired_masks
+            .get(&(low, high))
+            .or_else(|| self.paired_other.get(&(low, high)))?;
+        if self.bools.support(m).into_iter().any(|a| {
+            matches!(
+                a,
+                Atom::Opaque(x) | Atom::Split(x) | Atom::Phi(x)
+                    if !self.masks.contains_key(&x) && !self.other.contains_key(&x)
+            )
+        }) {
+            return None;
+        }
+        Some(m)
     }
 }
 
@@ -955,6 +1223,10 @@ impl<'a> Lanes<'a> {
                 .read(Reg::S(code))
                 .map(|v| Some(Spilled::Value(v)))
                 .ok_or(()),
+            Operand::Const(253) => inst
+                .read(Reg::Scc)
+                .map(|v| Some(Spilled::Value(v)))
+                .ok_or(()),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| Some(Spilled::Const(x)))
                 .ok_or(()),
@@ -1151,10 +1423,7 @@ impl<'a> Lanes<'a> {
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
         match self.when[q] {
             Some(w) if taken => self.b.and(c, w),
-            Some(w) => {
-                let nw = self.b.not(w);
-                self.b.and(c, nw)
-            }
+            Some(w) => self.b.and_not(c, w),
             None => c,
         }
     }
@@ -1169,11 +1438,13 @@ impl<'a> Lanes<'a> {
             for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
                 let (q, taken) = self.incoming[block][n];
                 let e = self.edge(cond[q], q, taken);
-                let mut m = self.mask(a).0;
-                if !value {
-                    m = self.b.not(m);
-                }
-                if !self.b.implies(e, m) {
+                let m = self.mask(a).0;
+                let holds = if value {
+                    self.b.implies(e, m)
+                } else {
+                    self.b.implies_not(e, m)
+                };
+                if !holds {
                     wrong.push(id);
                     break;
                 }
@@ -1240,7 +1511,7 @@ impl<'a> Lanes<'a> {
         }
         // Wave64: two pairs can share a low dword (`s_mov_b32 s11, ..` between two reads of
         // s[10:11]). `masks` and `other` are by low dword, so a dword whose pairs hold different
-        // masks is left out of both and its uses refuse (`paired_masks` keeps the pairs).
+        // masks is left out of both (`paired_masks` and `paired_other` keep the exact pairs).
         let mut by_low = Map::default();
         let mut ambiguous = Set::default();
         for (&(lo, _), &m) in self.masks.iter().chain(&self.other) {
@@ -1265,6 +1536,11 @@ impl<'a> Lanes<'a> {
                 .collect(),
             paired_masks: if self.p.wave64 {
                 self.masks
+            } else {
+                Map::default()
+            },
+            paired_other: if self.p.wave64 {
+                self.other
             } else {
                 Map::default()
             },
@@ -1427,6 +1703,12 @@ impl<'a> Lanes<'a> {
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(a) == Some(0) => scalar(c),
             ("s_andn2_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
+            // The last XOR of a swap by three gives back the dword swapped out (`xored_back`):
+            // a wave64 mask moved half by half, one half by `s_mov_b32`, the other swapped
+            // through another register (`s_xor_b32 vcc_hi, vcc_hi, s65` three times, #12).
+            ("s_xor_b32", _) => {
+                xored_back(inst, 0, |x| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]))
+            }
             _ => None,
         }
     }
@@ -1531,6 +1813,22 @@ impl<'a> Lanes<'a> {
                 Some(self.const32(v).map_or(HalfOp::Val(v), HalfOp::Const))
             }
             _ => None,
+        }
+    }
+
+    /// Unwraps a 32-bit `s_not_b32` on a single half of a wave64 pair.
+    fn not_half(&self, v: Value) -> Option<Value> {
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_not_b32" {
+            return None;
+        }
+        match self.half_op(inst, src.first()?)? {
+            HalfOp::Val(x) => Some(x),
+            HalfOp::Const(_) => None,
         }
     }
 
@@ -1678,7 +1976,13 @@ impl<'a> Lanes<'a> {
                         && pair_compat(b0, a1)
                         && (pair_has_mask(a0, b1) || pair_has_mask(b0, a1))
             }
-            None => false,
+            None => {
+                self.not_half(k.1)
+                    .is_some_and(|a1| self.derives_mask((k.0, a1), depth - 1))
+                    || self
+                        .not_half(k.0)
+                        .is_some_and(|a0| self.derives_mask((a0, k.1), depth - 1))
+            }
         }
     }
 
@@ -1769,7 +2073,25 @@ impl<'a> Lanes<'a> {
                 _ => None,
             }
         };
-        match self.split_pair(k)? {
+        let Some(pair) = self.split_pair(k) else {
+            // Single-half `s_not_b32` (e.g. Wave64 cross-half permute flipping `vcc_hi` only):
+            // inverting lanes 32..63 (or 0..31) of `(lo, hi)` is `m ^ 0xFFFF_FFFF_0000_0000`
+            // (or `m ^ 0x0000_0000_FFFF_FFFF`).
+            if let Some(a1) = self.not_half(k.1)
+                && let Some((m, d)) = self.try_known((k.0, a1), depth - 1)
+            {
+                let hi = self.constant(0xFFFF_FFFF_0000_0000);
+                return Some((self.b.xor(m, hi), d));
+            }
+            if let Some(a0) = self.not_half(k.0)
+                && let Some((m, d)) = self.try_known((a0, k.1), depth - 1)
+            {
+                let lo = self.constant(0x0000_0000_FFFF_FFFF);
+                return Some((self.b.xor(m, lo), d));
+            }
+            return None;
+        };
+        match pair {
             SplitPair::Not(a0, a1) => {
                 let (a, d) = eval_pair(self, a0, a1)?;
                 Some((self.b.not(a), d))
@@ -1804,6 +2126,41 @@ impl<'a> Lanes<'a> {
                 let r = self.combine(op, a, c)?;
                 Some((r, da || dc))
             }
+        }
+    }
+
+    /// A 32-lane program moving two registers at once (`s_mov_b64 s[24:25], s[58:59]`, a
+    /// compare's mask beside a float, or two masks): each destination dword is its own register,
+    /// a copy of the source's same dword, so `v` is that dword's mask (as an `s_mov_b32` copy is),
+    /// not an opaque number (issue #12). Only the move: the bitwise 64-bit ops' SCC is of both
+    /// dwords, which a mask of one does not give, and the title's programs were found to need
+    /// only the move (world corpus, #12). `None` for anything else.
+    fn pair_dword(&mut self, v: Value) -> Option<(Bool, bool)> {
+        let p = self.p;
+        if p.wave64 {
+            return None;
+        }
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_mov_b64" || *code >= EXEC - 1 {
+            return None;
+        }
+        let h = if inst.write(Reg::S(*code)) == Some(v) {
+            0
+        } else if inst.write(Reg::S(code + 1)) == Some(v) {
+            1
+        } else {
+            return None;
+        };
+        match *src.first()? {
+            Operand::Scalar { code, .. } if code != NULL && code < EXEC - 1 => {
+                let x = inst.read(Reg::S(code + h))?;
+                Some(self.mask((x, x)))
+            }
+            _ => None,
         }
     }
 
@@ -1868,6 +2225,10 @@ impl<'a> Lanes<'a> {
                     // The last XOR of a swap (also of a pair a 32-lane program swaps with
                     // `s_xor_b64`): the mask it gives back, bit for bit. (Moves are `sop`'s.)
                     let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if !p.wave64
+                    && let Some((m, d)) = self.pair_dword(k.0)
+                {
                     (m, d || exec_w)
                 } else {
                     // A wave64 pair whose high dword is not the low dword's own (#236).
@@ -1942,10 +2303,13 @@ impl<'a> Lanes<'a> {
         }
         if !self.console && !self.unresolved.contains(&id) {
             for value in [true, false] {
-                let b = &mut self.b;
+                let b = &self.b;
                 let holds = forward.iter().all(|&(e, m)| {
-                    let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
+                    if value {
+                        b.implies(e, m)
+                    } else {
+                        b.implies_not(e, m)
+                    }
                 });
                 if holds {
                     self.joins.push(Join {
@@ -2162,22 +2526,10 @@ impl<'a> Lanes<'a> {
             "and" => b.and(a, c),
             "or" => b.or(a, c),
             "xor" => b.xor(a, c),
-            "andn2" => {
-                let nc = b.not(c);
-                b.and(a, nc)
-            }
-            "orn2" => {
-                let nc = b.not(c);
-                b.or(a, nc)
-            }
-            "andn1" => {
-                let na = b.not(a);
-                b.and(na, c)
-            }
-            "orn1" => {
-                let na = b.not(a);
-                b.or(na, c)
-            }
+            "andn2" => b.and_not(a, c),
+            "orn2" => b.or_not(a, c),
+            "andn1" => b.and_not(c, a),
+            "orn1" => b.or_not(c, a),
             "nand" => {
                 let r = b.and(a, c);
                 b.not(r)
@@ -2543,6 +2895,300 @@ impl<'a> Lanes<'a> {
         None
     }
 
+    /// Whether `scc` is written by `s_cmp_{eq,lg}` comparing a proved non-zero `WaveIsFirstLane`
+    /// lane mask against 0 (`Some(false)` for `== 0`, `Some(true)` for `!= 0`). Used in lockstep,
+    /// where `lockstep::branches` lowers `s_cbranch_exec{z,nz}` into `s_cmp_{eq,lg} exec, 0`.
+    fn nonzero_first_lane_cmp_scc(&self, scc: Value) -> Option<bool> {
+        let &(b, i) = self.defs.get(&scc)?;
+        let def = &self.p.blocks[b].insts[i];
+        let width = if self.p.wave64 { "64" } else { "32" };
+        let eq = match def.name().strip_prefix("s_cmp_").and_then(|r| r.strip_suffix(width))? {
+            "eq_u" => true,
+            "lg_u" => false,
+            "eq_i" if !self.p.wave64 => true,
+            "lg_i" if !self.p.wave64 => false,
+            _ => return None,
+        };
+        let Fields::Sop { src, .. } = &def.fields else { return None };
+        let code = match src.as_slice() {
+            [Operand::Scalar { code, .. }, z] | [z, Operand::Scalar { code, .. }]
+                if *code != NULL && Self::half_const(z) == Some(0) =>
+            {
+                *code
+            }
+            _ => return None,
+        };
+        let mask = self.key(|r| def.read(r), code)?;
+        self.nonzero_first_lane_mask(mask).then_some(!eq)
+    }
+
+    /// Whether `mask` is `v_cmpx_eq_{i,u}32` / `v_cmp_eq_{i,u}32` comparing `s_ff1_i32(M)` against
+    /// the hardware lane index (`v_mbcnt`) under an `EXEC` (`e_prev`) where `entry_exec ⊆ M ⊆ e_prev`
+    /// and `e_prev ⊆ lane_exec`. When `!p.thread_counts`, every launched wave has `entry_exec != 0`
+    /// (all lanes active), so `k = ctz(M)` is an active lane of `e_prev` with `lane_id[k] == k` and
+    /// bit `k` is guaranteed set in `mask`.
+    fn nonzero_first_lane_mask(&self, mask: (Value, Value)) -> bool {
+        if self.p.thread_counts {
+            return false;
+        }
+        let mask = self.unwrap_mask_copy(mask);
+        let Some(&(b, i)) = self.defs.get(&mask.0) else { return false };
+        if self.p.wave64 && self.defs.get(&mask.1) != Some(&(b, i)) {
+            return false;
+        }
+        let inst = &self.p.blocks[b].insts[i];
+        if !matches!(
+            inst.name(),
+            "v_cmpx_eq_i32" | "v_cmpx_eq_u32" | "v_cmp_eq_i32" | "v_cmp_eq_u32"
+        ) {
+            return false;
+        }
+        let Fields::Valu(v) = &inst.fields else { return false };
+        if v.neg != 0 || v.abs != 0 || v.opsel != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return false;
+        }
+        let dst = match v.dst {
+            Some(Operand::Scalar { code, .. }) if code != NULL => code,
+            _ => return false,
+        };
+        if inst.write(Reg::S(dst)) != Some(mask.0)
+            || (self.p.wave64 && inst.write(Reg::S(dst + 1)) != Some(mask.1))
+        {
+            return false;
+        }
+        let (s_code, v_reg) = match v.src.as_slice() {
+            [Operand::Scalar { code, dwords: 1 }, Operand::Vector { reg, dwords: 1 }]
+            | [Operand::Vector { reg, dwords: 1 }, Operand::Scalar { code, dwords: 1 }]
+                if *code != NULL =>
+            {
+                (*code, *reg)
+            }
+            _ => return false,
+        };
+        let Some(e_prev) = self.key(|r| inst.read(r), EXEC) else { return false };
+        let Some(lane_v) = inst.read(Reg::V(v_reg)) else { return false };
+        let Some(idx_v) = inst.read(Reg::S(s_code)) else { return false };
+        if !self.is_lane_id_on(lane_v, e_prev) {
+            return false;
+        }
+        let Some(m) = self.ff1_source_mask(idx_v) else { return false };
+        let Some(entry_exec) = self.key(
+            |r| self.p.inputs.iter().find(|&&(ir, _)| ir == r).map(|&(_, val)| val),
+            EXEC,
+        ) else {
+            return false;
+        };
+        self.mask_covers_entry(m, entry_exec, 0) && self.mask_subset(m, e_prev, 0)
+    }
+
+    /// Unwraps `s_mov_b32` / `s_mov_b64` scalar copies of a mask pair.
+    fn unwrap_mask_copy(&self, mut k: (Value, Value)) -> (Value, Value) {
+        let mov = if self.p.wave64 { "s_mov_b64" } else { "s_mov_b32" };
+        for _ in 0..16 {
+            let Some(&(b, i)) = self.defs.get(&k.0) else { break };
+            if self.p.wave64 && self.defs.get(&k.1) != Some(&(b, i)) {
+                break;
+            }
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() != mov {
+                break;
+            }
+            let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &inst.fields
+            else {
+                break;
+            };
+            if inst.write(Reg::S(*d)) != Some(k.0)
+                || (self.p.wave64 && inst.write(Reg::S(*d + 1)) != Some(k.1))
+            {
+                break;
+            }
+            let [Operand::Scalar { code, .. }] = src.as_slice() else { break };
+            if *code == NULL {
+                break;
+            }
+            let Some(next) = self.key(|r| inst.read(r), *code) else { break };
+            k = next;
+        }
+        k
+    }
+
+    /// Whether `lane_v` equals the hardware lane index `0..(wave_size - 1)` in every lane of `e_prev`.
+    fn is_lane_id_on(&self, lane_v: Value, e_prev: (Value, Value)) -> bool {
+        let is_mbcnt_lo = |v: Value| -> Option<(Value, Value)> {
+            let &(b, i) = self.defs.get(&v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() != "v_mbcnt_lo_u32_b32" {
+                return None;
+            }
+            let Fields::Valu(f) = &inst.fields else { return None };
+            if f.neg != 0 || f.abs != 0 || f.opsel != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+                return None;
+            }
+            let [s0, s1] = f.src.as_slice() else { return None };
+            (Self::half_const(s0) == Some(u32::MAX) && Self::half_const(s1) == Some(0))
+                .then(|| self.key(|r| inst.read(r), EXEC))
+                .flatten()
+        };
+        if !self.p.wave64 {
+            return is_mbcnt_lo(lane_v).is_some_and(|e| self.mask_subset(e_prev, e, 0));
+        }
+        let Some(&(b, i)) = self.defs.get(&lane_v) else { return false };
+        let inst = &self.p.blocks[b].insts[i];
+        if inst.name() != "v_mbcnt_hi_u32_b32" {
+            return false;
+        }
+        let Fields::Valu(f) = &inst.fields else { return false };
+        if f.neg != 0 || f.abs != 0 || f.opsel != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+            return false;
+        }
+        let [s0, Operand::Vector { reg, dwords: 1 }] = f.src.as_slice() else { return false };
+        if Self::half_const(s0) != Some(u32::MAX) {
+            return false;
+        }
+        let Some(e_hi) = self.key(|r| inst.read(r), EXEC) else { return false };
+        let Some(lo_v) = inst.read(Reg::V(*reg)) else { return false };
+        let Some(e_lo) = is_mbcnt_lo(lo_v) else { return false };
+        self.mask_subset(e_prev, e_hi, 0) && self.mask_subset(e_prev, e_lo, 0)
+    }
+
+    /// Mask operand `M` when `idx_v` (through `s_mov_b32`) is `s_ff1_i32_b{32,64}(M)`.
+    fn ff1_source_mask(&self, mut idx_v: Value) -> Option<(Value, Value)> {
+        let ff1 = if self.p.wave64 { "s_ff1_i32_b64" } else { "s_ff1_i32_b32" };
+        for _ in 0..16 {
+            let &(b, i) = self.defs.get(&idx_v)?;
+            let inst = &self.p.blocks[b].insts[i];
+            let Fields::Sop { src, .. } = &inst.fields else { return None };
+            match (inst.name(), src.as_slice()) {
+                ("s_mov_b32", [Operand::Scalar { code, .. }]) if *code != NULL => {
+                    idx_v = inst.read(Reg::S(*code))?;
+                }
+                (n, [Operand::Scalar { code, .. }]) if n == ff1 && *code != NULL => {
+                    return self.key(|r| inst.read(r), *code);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Proves `entry_exec ⊆ k` (so `k != 0` on every launched wave).
+    fn mask_covers_entry(&self, k: (Value, Value), entry_exec: (Value, Value), depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let k = self.unwrap_mask_copy(k);
+        if k == entry_exec {
+            return true;
+        }
+        let Some(&(b, i)) = self.defs.get(&k.0) else { return false };
+        if self.p.wave64 && self.defs.get(&k.1) != Some(&(b, i)) {
+            return false;
+        }
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &inst.fields
+        else {
+            return false;
+        };
+        if inst.write(Reg::S(*d)) != Some(k.0)
+            || (self.p.wave64 && inst.write(Reg::S(*d + 1)) != Some(k.1))
+        {
+            return false;
+        }
+        let wqm = if self.p.wave64 { "s_wqm_b64" } else { "s_wqm_b32" };
+        let and = if self.p.wave64 { "s_and_b64" } else { "s_and_b32" };
+        let or = if self.p.wave64 { "s_or_b64" } else { "s_or_b32" };
+        match (inst.name(), src.as_slice()) {
+            (n, [Operand::Scalar { code, .. }]) if n == wqm && *code != NULL => {
+                self.key(|r| inst.read(r), *code)
+                    .is_some_and(|x| self.mask_covers_entry(x, entry_exec, depth + 1))
+            }
+            (n, [Operand::Scalar { code: a, .. }, Operand::Scalar { code: c, .. }])
+                if n == and && *a != NULL && *c != NULL =>
+            {
+                let Some(ka) = self.key(|r| inst.read(r), *a) else { return false };
+                let Some(kc) = self.key(|r| inst.read(r), *c) else { return false };
+                self.mask_covers_entry(ka, entry_exec, depth + 1)
+                    && self.mask_covers_entry(kc, entry_exec, depth + 1)
+            }
+            (n, [Operand::Scalar { code: a, .. }, Operand::Scalar { code: c, .. }])
+                if n == or && *a != NULL && *c != NULL =>
+            {
+                let Some(ka) = self.key(|r| inst.read(r), *a) else { return false };
+                let Some(kc) = self.key(|r| inst.read(r), *c) else { return false };
+                self.mask_covers_entry(ka, entry_exec, depth + 1)
+                    || self.mask_covers_entry(kc, entry_exec, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Proves every set bit of `sub` is set in `sup` (`sub ⊆ sup`).
+    fn mask_subset(&self, sub: (Value, Value), sup: (Value, Value), depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let sub = self.unwrap_mask_copy(sub);
+        let sup = self.unwrap_mask_copy(sup);
+        if sub == sup {
+            return true;
+        }
+        let and = if self.p.wave64 { "s_and_b64" } else { "s_and_b32" };
+        let wqm = if self.p.wave64 { "s_wqm_b64" } else { "s_wqm_b32" };
+        if let Some(&(b, i)) = self.defs.get(&sub.0)
+            && (!self.p.wave64 || self.defs.get(&sub.1) == Some(&(b, i)))
+        {
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() == and
+                && let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                && let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: c, .. }] =
+                    src.as_slice()
+                && *a != NULL
+                && *c != NULL
+                && inst.write(Reg::S(*d)) == Some(sub.0)
+                && (!self.p.wave64 || inst.write(Reg::S(*d + 1)) == Some(sub.1))
+            {
+                if self
+                    .key(|r| inst.read(r), *a)
+                    .is_some_and(|ka| self.mask_subset(ka, sup, depth + 1))
+                {
+                    return true;
+                }
+                if self
+                    .key(|r| inst.read(r), *c)
+                    .is_some_and(|kc| self.mask_subset(kc, sup, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(&(b, i)) = self.defs.get(&sup.0)
+            && (!self.p.wave64 || self.defs.get(&sup.1) == Some(&(b, i)))
+        {
+            let inst = &self.p.blocks[b].insts[i];
+            if inst.name() == wqm
+                && let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                && let [Operand::Scalar { code: a, .. }] = src.as_slice()
+                && *a != NULL
+                && inst.write(Reg::S(*d)) == Some(sup.0)
+                && (!self.p.wave64 || inst.write(Reg::S(*d + 1)) == Some(sup.1))
+                && self
+                    .key(|r| inst.read(r), *a)
+                    .is_some_and(|ka| self.mask_subset(sub, ka, depth + 1))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The per-lane condition under which a block's closing branch is taken.
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
@@ -2579,6 +3225,11 @@ impl<'a> Lanes<'a> {
                 };
                 let set = match self.scc_lane.get(&scc) {
                     Some(&m) if !self.lockstep => m,
+                    _ if self.lockstep
+                        && let Some(c) = self.nonzero_first_lane_cmp_scc(scc) =>
+                    {
+                        if c { Bool::TRUE } else { Bool::FALSE }
+                    }
                     _ => {
                         let born = self.born(scc);
                         self.b.atom(Atom::Uniform(scc), born)
@@ -2748,6 +3399,41 @@ mod tests {
         for s in [structure(&p).unwrap(), lockstep_swaps(&p).unwrap()] {
             assert!(s.masks.contains_key(&copy), "lockstep {}", s.lockstep);
         }
+    }
+
+    /// A 32-lane program's `s_mov_b64` moves each dword as its own register: the low dword of
+    /// the copy is the compare's own mask (`Lanes::pair_dword`, #12). The bitwise 64-bit ops are
+    /// not read so: their SCC is of both dwords, which a mask of one does not give, so
+    /// `s_not_b64`'s low dword stays the opaque number it was.
+    #[test]
+    fn a_32_lane_move_of_two_registers_copies_each_dword_and_bitwise_ops_stay_opaque() {
+        let p = build(
+            &[
+                0xD4C1_0004, 0x0002_0085, // v_cmp_lt_u32_e64 s4, 5, v0
+                0xBE85_0381, // s_mov_b32 s5, 1
+                0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]
+                0xBE88_0804, // s_not_b64 s[8:9], s[4:5]
+                0xBE8A_3C06, // s_and_saveexec_b32 s10, s6
+                0xBE8B_3C08, // s_and_saveexec_b32 s11, s8
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let written = |offset: usize, reg: u8| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.machine.offset == offset)
+                .and_then(|i| i.write(Reg::S(reg)))
+                .unwrap()
+        };
+        let (cmp, copy, not) = (written(0, 4), written(12, 6), written(16, 8));
+        let s = structure(&p).unwrap();
+        assert_eq!(s.masks.get(&copy), s.masks.get(&cmp));
+        assert!(s.masks.contains_key(&cmp));
+        let m = s.masks.get(&not).or(s.other.get(&not)).copied().expect("s8 read as a mask");
+        assert!(s.bools.support(m).iter().any(|a| matches!(a, Atom::Opaque(_))), "{:?}", s.bools.support(m));
     }
 
     /// A compare swapped as a pair (`s_xor_b64`, which `sop` does not follow in a 32-lane
@@ -3262,6 +3948,66 @@ mod tests {
             s.bools.support(when),
             vec![Atom::Constant(0xFFFF_FFFF_0000_0000)]
         );
+    }
+
+    #[test]
+    fn single_half_not_resolves_wave64_mask() {
+        // Flipping only `vcc_hi` (or only `vcc_lo`) via `s_not_b32` inactivates the other half's
+        // sense via `Atom::Constant` without producing `Atom::Split` / `Atom::Opaque`.
+        for (flip_w, half_const) in [
+            (0xBEEB_076B, 0xFFFF_FFFF_0000_0000u64), // s_not_b32 vcc_hi, vcc_hi
+            (0xBEEA_076A, 0x0000_0000_FFFF_FFFFu64), // s_not_b32 vcc_lo, vcc_lo
+        ] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                    0xBE88_047E, // s_mov_b64 s[8:9], exec
+                    flip_w,
+                    0x8AFE_6A08, // s_andn2_b64 exec, s[8:9], vcc
+                    0xBF88_0001, // s_cbranch_execz 1
+                    0x7E02_0281, // v_mov_b32_e32 v1, 1
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            assert!(!has_any_opaque(&s));
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!("{:?}", s.exits);
+            };
+            let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let sup = s.bools.support(when);
+            assert_eq!(sup, vec![Atom::Lane(cmp), Atom::Constant(half_const)]);
+            // `exec = s[8:9] & ~(cmp ^ half_const)`: taken (`execz`) iff `cmp ^ half_const`.
+            for (c, h) in [(false, false), (false, true), (true, false), (true, true)] {
+                let want_taken = c ^ h;
+                assert_eq!(
+                    s.bools.decides(&[(when, true)], Atom::Lane(cmp)),
+                    None
+                );
+                let sat_taken = s.bools.meet(&[
+                    (when, true),
+                    (s.bools.atom_bool(Atom::Lane(cmp)).unwrap(), c),
+                    (s.bools.atom_bool(Atom::Constant(half_const)).unwrap(), h),
+                ]);
+                assert_eq!(sat_taken, want_taken, "c={c} h={h}");
+            }
+        }
+
+        // Flipping an untracked/opaque half must NOT fabricate a non-opaque mask.
+        let p = build(
+            &[
+                0xBE95_0705, // s_not_b32 s21, s5 (input s[4:5] is opaque)
+                0xBE94_0304, // s_mov_b32 s20, s4
+                0x8AFE_147E, // s_andn2_b64 exec, exec, s[20:21]
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(has_any_opaque(&s));
     }
 
     #[test]
@@ -4061,6 +4807,45 @@ mod tests {
     }
 
     #[test]
+    fn share_uniform_distinguishes_uniform_and_per_lane_joins() {
+        let mut b = Bools::new();
+        let u = b.atom(Atom::Uniform(Value(1)), 0);
+        let nu = b.not(u);
+        let outer = b.atom(Atom::Lane(Value(2)), 0);
+        let lane = b.atom(Atom::Lane(Value(3)), 0);
+        let nlane = b.not(lane);
+        let extra = b.atom(Atom::Lane(Value(4)), 0);
+        let is_uniform = |a: Atom| matches!(a, Atom::Uniform(_));
+
+        // Uniform diamond inside a per-lane outer EXEC: mutually exclusive per wave.
+        let arm_a = b.and(outer, u);
+        let arm_b = b.and(outer, nu);
+        let arm_a_inner = b.and(arm_a, extra);
+        assert!(!b.share_uniform(&[(arm_a, true)], &[(arm_b, true)], &is_uniform));
+        assert!(!b.share_uniform(&[(arm_a_inner, true)], &[(arm_b, true)], &is_uniform));
+        assert!(!b.share_uniform(
+            &[(outer, true), (u, true)],
+            &[(outer, true), (u, false)],
+            &is_uniform,
+        ));
+
+        // When `is_uniform` excludes a split-wave SCC (`v_readfirstlane_b32`), both arms can run
+        // in different host halves of the same console wave.
+        let no_split = |a: Atom| matches!(a, Atom::Uniform(v) if v != Value(1));
+        assert!(b.share_uniform(&[(arm_a, true)], &[(arm_b, true)], &no_split));
+
+        // Per-lane diamond under the same uniform state: different lanes can take opposite arms.
+        let lane_a = b.and(outer, lane);
+        let lane_b = b.and(outer, nlane);
+        assert!(b.share_uniform(&[(lane_a, true)], &[(lane_b, true)], &is_uniform));
+        assert!(b.share_uniform(
+            &[(outer, true), (lane, true)],
+            &[(outer, true), (lane, false)],
+            &is_uniform,
+        ));
+    }
+
+    #[test]
     fn agrees_on_proves_uniform_equivalence_under_disjunctive_exec() {
         let mut b = Bools::new();
         let a = Atom::Lane(Value(1));
@@ -4107,5 +4892,90 @@ mod tests {
         // Satisfiable vs unsatisfiable multi-BDD queries with budget > 0 vs conservative 0.
         assert!(!b.meet_bounded(&[(conj, true), (x0, false)], 16));
         assert!(b.meet_bounded(&[(conj, true), (x0, false)], 0));
+    }
+
+    #[test]
+    fn implies_and_implies_not_match_truth_tables_without_allocating_nodes() {
+        let (mut b, xs) = atoms(8);
+        let mut fs = vec![Bool::FALSE, Bool::TRUE, xs[0], xs[3]];
+        for seed in 0..24 {
+            fs.push(mixed(&mut b, &xs, seed, 12));
+        }
+        let before = b.nodes.len();
+        for &a in &fs {
+            for &c in &fs {
+                let imp = b.implies(a, c);
+                let imp_not = b.implies_not(a, c);
+                assert_eq!(
+                    b.nodes.len(),
+                    before,
+                    "implies / implies_not must not allocate BDD nodes"
+                );
+                let mut expect_imp = true;
+                let mut expect_imp_not = true;
+                for bits in 0..1u64 << 8 {
+                    let va = value_at(&b, a, bits);
+                    let vc = value_at(&b, c, bits);
+                    if va && !vc {
+                        expect_imp = false;
+                    }
+                    if va && vc {
+                        expect_imp_not = false;
+                    }
+                }
+                assert_eq!(imp, expect_imp, "implies({a:?}, {c:?})");
+                assert_eq!(imp_not, expect_imp_not, "implies_not({a:?}, {c:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn given_and_decided_in_do_not_allocate_query_nodes() {
+        let (mut b, xs) = atoms(16);
+        let known = pairs_equal(&mut b, &xs, 8);
+        let f = mixed(&mut b, &xs, 0x1234, 24);
+        // `pairs_equal` constrains pairs `x[i] == y[i]` but forces no individual variable.
+        let before = b.nodes.len();
+        assert_eq!(b.given(f, known), f);
+        assert_eq!(
+            b.nodes.len(),
+            before,
+            "given must not allocate BDD nodes when known decides no variable of f"
+        );
+
+        // Edge-skip corner cases (both DFS visit orders of the shared `tail` node):
+        // `v1` is forced true on one branch of `v0` and skipped on the other, both merging into
+        // the same `tail = !v2 & v3` node; `v2` is forced false and `v3` is forced true on both.
+        let (mut b2, ys) = atoms(5);
+        let not_v2 = b2.not(ys[2]);
+        let tail = b2.and(not_v2, ys[3]);
+        let arm = b2.and(ys[1], tail);
+        for known2 in [b2.ite(ys[0], tail, arm), b2.ite(ys[0], arm, tail)] {
+            let before2 = b2.nodes.len();
+            assert_eq!(b2.decided_in(known2, &[0, 1, 2, 3, 4]), vec![(2, false), (3, true)]);
+            assert_eq!(b2.nodes.len(), before2);
+        }
+        // Root skipping every queried variable returns empty without allocating.
+        let before3 = b2.nodes.len();
+        assert_eq!(b2.decided_in(tail, &[0, 1]), vec![]);
+        assert_eq!(b2.decided_in(tail, &[0, 1, 2, 3]), vec![(2, false), (3, true)]);
+        assert_eq!(b2.nodes.len(), before3);
+    }
+
+    #[test]
+    fn and_not_and_or_not_match_negated_ops_truth_tables() {
+        let (mut b, xs) = atoms(8);
+        for seed in 0..20 {
+            let a = mixed(&mut b, &xs, seed, 10);
+            let c = mixed(&mut b, &xs, seed ^ 0x55aa, 10);
+            let an = b.and_not(a, c);
+            let on = b.or_not(a, c);
+            for bits in 0..1u64 << 8 {
+                let va = value_at(&b, a, bits);
+                let vc = value_at(&b, c, bits);
+                assert_eq!(value_at(&b, an, bits), va && !vc);
+                assert_eq!(value_at(&b, on, bits), va || !vc);
+            }
+        }
     }
 }
