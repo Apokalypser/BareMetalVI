@@ -80,30 +80,37 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
 /// enters after its `s_getpc_b64` stays indirect ([`Flow::Stop`]): that edge
 /// reaches the `s_setpc_b64` with other register values, so the folded target
 /// is not the only one (#528, was #491). The entering branch may sit in code
-/// that only a fold reaches; each refusal drops such code and the program is
-/// decoded again, keeping the refusals made so far. Conservative: an indirect
-/// jump refuses the program, it never misroutes it.
+/// that only a fold reaches, so the folds entered in a first decode are
+/// refused in a second, which drops their targets' code. The first decode's
+/// edges are a superset of any later one's, and a fold kept in the second has
+/// the same add and carry as in the first, so one re-decode suffices. It may
+/// refuse a fold whose only entering branch went with the dropped code:
+/// conservative, as an indirect jump refuses the program, never misroutes it.
 pub(crate) fn decode_flows(code: &[u8]) -> Result<(Vec<Instruction>, Vec<Flow>), ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
-    let mut refused = BTreeSet::new();
-    loop {
-        let list = reachable(code, &refused)?;
+    let decoded = |refused: &BTreeSet<usize>| {
+        let list = reachable(code, refused)?;
         let flows = list
             .iter()
             .map(|inst| {
-                control(inst, code.len(), &refused, |at| {
+                control(inst, code.len(), refused, |at| {
                     list[..list.partition_point(|i| i.offset < at)].last()
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let entered = entered_far_jumps(&list, &flows);
-        if entered.is_subset(&refused) {
-            return Ok((list, flows));
-        }
-        refused.extend(entered);
+        Ok::<_, ShaderError>((list, flows))
+    };
+    let (list, flows) = decoded(&BTreeSet::new())?;
+    let entered = entered_far_jumps(&list, &flows);
+    if entered.is_empty() {
+        return Ok((list, flows));
     }
+    let (list, flows) = decoded(&entered)?;
+    // Refused folds are no longer Jumps, so a fold entered now would be a new one.
+    debug_assert!(entered_far_jumps(&list, &flows).is_empty());
+    Ok((list, flows))
 }
 
 /// The `s_setpc_b64` offsets of the folded far jumps in `list` that an edge
@@ -126,6 +133,8 @@ fn entered_far_jumps(list: &[Instruction], flows: &[Flow]) -> BTreeSet<usize> {
             continue;
         }
         let add = list[i - 2].offset;
+        // A fold whose target is its own add, carry or setpc is exempt: that
+        // degenerate loop recomputes the same target.
         if edges
             .range((add, 0)..=(setpc.offset, usize::MAX))
             .any(|&(_, from)| from != i)

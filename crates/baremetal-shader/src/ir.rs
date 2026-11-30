@@ -1390,7 +1390,9 @@ mod tests {
         assert_eq!(p.blocks.len(), 1);
 
         // A branch to the s_getpc_b64 runs the whole sequence: still folded.
-        let p = build_words(&far_jump(0), false);
+        let mut to_getpc = back;
+        to_getpc[8] = 0xBF84_FFF8; // 32: s_cbranch_scc0 -> 36 - 32 = 4
+        let p = build_words(&to_getpc, false);
         let target = p
             .blocks
             .iter()

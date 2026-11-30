@@ -1255,16 +1255,19 @@ carry or the setpc reaches the setpc with other register values, yet it went to 
 target too. Now a fold that any other edge enters at the add, carry or setpc stays indirect
 (`Exit::Indirect`, which the translator refuses as "an indirect jump"). A branch to the
 `s_getpc_b64` runs the whole sequence and keeps the fold. The entering branch may sit in code
-that only a fold reaches, so `decode_flows` decodes again without each refused fold's target and
-keeps every refusal made so far (it may refuse a fold whose only entering branch went with that
-code: a refusal, never a wrong target). `ir::build` and `unroll` take their flows from it, so the
+that only a fold reaches, so `decode_flows` refuses the folds a first decode finds entered and
+decodes once more without their targets. The first decode's edges are a superset of any later
+one's, and a fold kept in the second has the same add and carry, so one re-decode suffices (a
+`debug_assert` checks it). It may refuse a fold whose only entering branch went with the dropped
+code: a refusal, never a wrong target. `ir::build` and `unroll` take their flows from it, so the
 three agree.
 
-Expected effect on the title: none (inferred, not measured). A compiler's far jump is one unit put in for an out-of-range
-branch, and branches target labels, not its inside. No corpus sweep was run (no game copy on the
-machine where this was made). Test: `ir::tests::far_jumps_entered_mid_sequence_stay_indirect`
-(a branch to the add, the carry and the setpc; one in the folded target's code back to the setpc;
-a branch to the getpc still folded). It fails without the change.
+Expected effect on the title: none (inferred, not measured). A compiler's far jump is one unit
+put in for an out-of-range branch, and branches target labels, not its inside. No corpus sweep
+was run (no game copy on the machine where this was made). Test:
+`ir::tests::far_jumps_entered_mid_sequence_stay_indirect` (a branch to the add, the carry and the
+setpc; one in the folded target's code back to the setpc; one there back to the getpc, still
+folded). It fails without the change.
 
 ## Shapes the translator accepted and computed wrongly (#5)
 
