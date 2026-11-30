@@ -336,6 +336,20 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
         roots.sort_unstable();
         let ranges: Vec<(usize, usize)> = roots.iter().take(baremetal_platform::watch::RANGES).map(|&r| (r as usize, (r + SPAN) as usize)).collect();
         baremetal_platform::watch::watch(&ranges);
+        // Positive control, once per root: a host store of the byte already there, right after
+        // arming. An armed watch records it among the `outside` sites (this function's address);
+        // an empty `outside` list then means no store from outside the image reached the assets.
+        static PROBED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        let mut probed = PROBED.lock().unwrap_or_else(|e| e.into_inner());
+        if !probed.contains(&root) && probed.len() < 64 {
+            probed.push(root);
+            let mut b = [0u8; 1];
+            if super::safe_read(root as *const u8, &mut b) {
+                // SAFETY: a readable byte of title memory, written back unchanged; a watched page
+                // faults and is reopened by the watch's handler first.
+                unsafe { (root as *mut u8).write_volatile(b[0]) };
+            }
+        }
     }
     let was = seen.remove(&root);
     let mut now: Samples = Vec::with_capacity(SAMPLES);
