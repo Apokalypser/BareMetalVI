@@ -1,67 +1,45 @@
-//! The translator's switches: each switch this crate reads with `Switch::on` answers as
-//! the expression the crate used before the registry (#513), for the values testers type.
+//! The translator's switches: each switch this crate reads with `Switch::on` follows the one on/off rule of the
+//! registry (#513): `1`, `true` or `on` is on, `0`, `false` or `off` is off, unset is the default.
 
 use std::ffi::OsStr;
 
-use baremetal_core::switches::Switch;
+use baremetal_core::switches::{self as switches, Kind, Switch};
 
-/// `env_on` / `env_flag` before the registry: a non-zero number is on, empty or zero is off,
-/// unset or other text gives the default.
-fn number(v: Option<&OsStr>, default: bool) -> bool {
-    let Some(text) = v.and_then(OsStr::to_str).map(str::trim) else {
-        return default;
-    };
-    if text.is_empty() {
-        return false;
-    }
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return default;
-    }
-    digits.bytes().any(|b| b != b'0')
-}
+/// The switches this crate reads with `on()` or `switch_on!`.
+const READ_WITH_ON: &[Switch] = &[
+    switches::DEBUG_MISSING,
+    switches::DEBUG_PS_RED,
+    switches::DEBUG_VS_POS,
+    switches::DEBUG_VS_TRI,
+    switches::EXPORT_INTERLEAVED,
+    switches::NO_CONSOLE_FLOW,
+    switches::NO_LOCKSTEP,
+    switches::NO_ORDERED_ATOMICS,
+    switches::PAIRED_WAVES,
+    switches::RECT,
+    switches::STALE_JOINS,
+    switches::TRACE_CONSOLE_FLOW,
+    switches::WARP,
+    switches::WAVE32,
+];
 
 #[test]
-fn reads_keep_their_rule() {
-    #[allow(clippy::type_complexity)]
-    let old: &[(Switch, fn(Option<&OsStr>) -> bool)] = &[
-        (baremetal_core::switches::DEBUG_MISSING, |v| v.is_some()),
-        (baremetal_core::switches::DEBUG_PS_RED, |v| v.is_some()),
-        (baremetal_core::switches::DEBUG_VS_POS, |v| v.is_some()),
-        (baremetal_core::switches::DEBUG_VS_TRI, |v| v.is_some()),
-        (baremetal_core::switches::EXPORT_INTERLEAVED, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::NO_CONSOLE_FLOW, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::NO_LOCKSTEP, |v| v.is_some()),
-        (baremetal_core::switches::NO_ORDERED_ATOMICS, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::RECT, |v| v.is_some()),
-        (baremetal_core::switches::STALE_JOINS, |v| number(v, false)),
-        (baremetal_core::switches::TRACE_CONSOLE_FLOW, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::WARP, |v| number(v, false)),
-        (baremetal_core::switches::WAVE32, |v| v.is_some()),
-    ];
-    let values = [
-        None,
-        Some(""),
-        Some("0"),
-        Some("1"),
-        Some("2"),
-        Some("00"),
-        Some(" 0"),
-        Some("true"),
-        Some("off"),
-    ];
-    for (switch, before) in old {
-        for value in values {
-            let raw = value.map(OsStr::new);
-            assert_eq!(switch.on_for(raw), before(raw), "{}={value:?}", switch.name);
+fn switches_read_with_on_follow_the_one_rule() {
+    for s in READ_WITH_ON {
+        let on = |v: &str| s.on_for(Some(OsStr::new(v)));
+        if s.kind == Kind::Bool {
+            assert!(on("1") && on("true") && on("on"), "{}", s.name);
+            assert!(!on("0") && !on("false") && !on("off"), "{}", s.name);
+            assert_eq!(s.on_for(None), s.default == "on", "{}", s.name);
+            assert_eq!(
+                on(""),
+                s.default == "on",
+                "{}: empty is the default",
+                s.name
+            );
+        } else {
+            // A value switch read with on() is on when set, whatever the value.
+            assert!(on("0") && !s.on_for(None), "{}", s.name);
         }
     }
 }

@@ -31,8 +31,8 @@ fn main() {
     let (mut jobs, mut list, mut show, mut limit, mut sample) = (4usize, None, false, 120u64, 0u64);
     let mut cache_dir = std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache/baremetal-sweep-cache"));
     let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
-    // BAREMETAL_PAIRED_WAVES as the game reads it (`native::shaders::paired_waves`): on unless 0.
-    options.paired_waves = baremetal_core::switches::PAIRED_WAVES.var().ok().is_none_or(|v| v.trim() != "0");
+    // BAREMETAL_PAIRED_WAVES as the native host reads it (`native::shaders::options`).
+    options.paired_waves = baremetal_core::switches::PAIRED_WAVES.on();
     // BAREMETAL_BARRIER_FENCE as the game reads it (`native::shaders::barrier_fence`).
     options.barrier_fence = baremetal_shader::emit::BarrierFence::from_switch(baremetal_core::switches::BARRIER_FENCE.var().ok().as_deref())
         .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
@@ -106,7 +106,7 @@ fn in_sample(name: &str, n: u64) -> bool {
 
 /// What a container's result depends on besides its bytes: the translator (`SOURCE_HASH`, which
 /// covers the compiler too), this file (the fingerprint and the line), the options, the loop limit
-/// and every `BAREMETAL_*` variable (the translator reads several, `emit::TRANSLATION_SWITCHES`).
+/// and every `BAREMETAL_*` variable (the translator reads several, `emit::translation_switches`).
 fn cache_key(source: &str, options: &Options, env: impl Iterator<Item = (String, String)>) -> String {
     let mut k = std::collections::hash_map::DefaultHasher::new();
     include_str!("sweep.rs").hash(&mut k);

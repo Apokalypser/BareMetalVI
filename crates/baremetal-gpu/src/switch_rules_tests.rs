@@ -1,230 +1,131 @@
-//! The GPU host's switches: each switch this crate reads with `Switch::on` answers as
-//! the expression the crate used before the registry (#513), for the values testers type.
+//! The GPU host's switches: each switch this crate reads with `Switch::on` follows the one on/off rule of the
+//! registry (#513): `1`, `true` or `on` is on, `0`, `false` or `off` is off, unset is the default.
 
 use std::ffi::OsStr;
 
-use baremetal_core::switches::Switch;
+use baremetal_core::switches::{self as switches, Kind, Switch};
 
-/// `env_on` / `env_flag` before the registry: a non-zero number is on, empty or zero is off,
-/// unset or other text gives the default.
-fn number(v: Option<&OsStr>, default: bool) -> bool {
-    let Some(text) = v.and_then(OsStr::to_str).map(str::trim) else {
-        return default;
-    };
-    if text.is_empty() {
-        return false;
-    }
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return default;
-    }
-    digits.bytes().any(|b| b != b'0')
-}
+/// The switches this crate reads with `on()` or `switch_on!`.
+const READ_WITH_ON: &[Switch] = &[
+    switches::BUFFER_FAST,
+    switches::BVH_BUILDER,
+    switches::COLD_HEAP_EVICT,
+    switches::CONSOLE_COMPUTE,
+    switches::CONSOLE_PIPELINES,
+    switches::COPIES_IN_VIDEO_MEMORY,
+    switches::COVERED_CLEAR,
+    switches::D3D12_DEBUG,
+    switches::D3D12_DRED,
+    switches::D3D12_GBV,
+    switches::D3D12_WARP,
+    switches::DEBUG_FILL_INPUT,
+    switches::DEBUG_NO_DEPTH,
+    switches::DEBUG_NO_DEPTH_ATTACH,
+    switches::DEBUG_ONLY_INDEXED,
+    switches::DENSE_ENTRIES,
+    switches::DEPTH_TWINS,
+    switches::DUMP_ALL_SHADERS,
+    switches::DUMP_DESC,
+    switches::DUMP_STATE,
+    switches::FOLLOW_CHANGED,
+    switches::FOLLOW_POOL_VIEWS,
+    switches::GFX_PAGE_TABLE,
+    switches::GPU_TIMING,
+    switches::GUESS_BLEND_ONLY,
+    switches::GUESS_GRAPHICS,
+    switches::LIST_BINDS_LOCAL,
+    switches::LIST_LOCAL,
+    switches::MAGENTA,
+    switches::MESH_FIT,
+    switches::MESH_OVER_LIMIT,
+    switches::MIRROR_BATCH,
+    switches::MIRROR_CACHE,
+    switches::MIRROR_DEFER,
+    switches::NAMES_SKIP_PROTECTED,
+    switches::NO_COMM_WAVES,
+    switches::NO_CONSOLE_FLOW,
+    switches::NO_CPU_WARN,
+    switches::NO_IF_CONVERT,
+    switches::NO_SHADER_CACHE,
+    switches::NO_SHADER_PREWARM,
+    switches::NO_SYNC_LOOPS,
+    switches::PAIRED_WAVES,
+    switches::PASS_TIMING_BY_PROGRAM,
+    switches::PLACED_AGAIN,
+    switches::PRESENT_COMPOSITE,
+    switches::PROBES_ASYNC,
+    switches::RECORD_LOADS,
+    switches::RECT_STAGE_IN,
+    switches::SCAN_TARGETS,
+    switches::SKIP_DRAWS_ALTERNATE,
+    switches::SUBMIT_TIMING,
+    switches::SYNC_PROBES_OFFLOCK,
+    switches::TABLE_CLEAN,
+    switches::TIMER_IDLE,
+    switches::TIMER_NONBLOCK,
+    switches::TRACE_BIND,
+    switches::TRACE_DISPATCH_FLAGS,
+    switches::TRACE_FLOW_DRAWS,
+    switches::TRACE_FORMATS,
+    switches::TRACE_FREED,
+    switches::TRACE_GPU_FAILS,
+    switches::TRACE_HOLD,
+    switches::TRACE_KIT,
+    switches::TRACE_MESH_COUNTS,
+    switches::TRACE_PASSES_DUMP_EACH,
+    switches::TRACE_PASSES_KEY,
+    switches::TRACE_PIPES,
+    switches::TRACE_RECORD_WRITERS,
+    switches::TRACE_RECTS,
+    switches::TRACE_ROOT_SIGNATURES,
+    switches::TRACE_SHADER_CACHE,
+    switches::TRACE_SILENT,
+    switches::TRACE_STREAM,
+    switches::TRACE_TARGETS,
+    switches::TRACE_TEXTURE_SYNC,
+    switches::TRACE_TITLE_LOCK,
+    switches::TRACE_TWIN,
+    switches::TRACE_UNMAPPED_LEVELS,
+    switches::TRACE_WARM_FAILS,
+    switches::TRACE_WATCH,
+    switches::TRACE_WRITES,
+    switches::TRACE_XMEM_PROTECT,
+];
 
 #[test]
-fn reads_keep_their_rule() {
-    #[allow(clippy::type_complexity)]
-    let old: &[(Switch, fn(Option<&OsStr>) -> bool)] = &[
-        (baremetal_core::switches::BUFFER_FAST, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::BVH_BUILDER, |v| number(v, false)),
-        (baremetal_core::switches::COLD_HEAP_EVICT, |v| {
-            v.is_some_and(|v| v == "1")
-        }),
-        (baremetal_core::switches::CONSOLE_COMPUTE, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::CONSOLE_PIPELINES, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::COPIES_IN_VIDEO_MEMORY, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::COVERED_CLEAR, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::D3D12_DEBUG, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::D3D12_DRED, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::D3D12_GBV, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::D3D12_WARP, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::DEBUG_FILL_INPUT, |v| v.is_some()),
-        (baremetal_core::switches::DEBUG_NO_DEPTH, |v| v.is_some()),
-        (baremetal_core::switches::DEBUG_NO_DEPTH_ATTACH, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::DEBUG_ONLY_INDEXED, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::DENSE_ENTRIES, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::DEPTH_TWINS, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::DUMP_ALL_SHADERS, |v| v.is_some()),
-        (baremetal_core::switches::DUMP_DESC, |v| v.is_some()),
-        (baremetal_core::switches::DUMP_STATE, |v| v.is_some()),
-        (baremetal_core::switches::FOLLOW_CHANGED, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::FOLLOW_POOL_VIEWS, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::GFX_PAGE_TABLE, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::GPU_TIMING, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::GUESS_BLEND_ONLY, |v| v.is_some()),
-        (baremetal_core::switches::GUESS_GRAPHICS, |v| v.is_some()),
-        (baremetal_core::switches::LIST_BINDS_LOCAL, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::LIST_LOCAL, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::MAGENTA, |v| v.is_some()),
-        (baremetal_core::switches::MESH_FIT, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::MIRROR_BATCH, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::MIRROR_CACHE, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::MIRROR_DEFER, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::NAMES_SKIP_PROTECTED, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::NO_COMM_WAVES, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::NO_IF_CONVERT, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::NO_SHADER_CACHE, |v| {
-            v.is_some_and(|v| !v.is_empty() && v != "0")
-        }),
-        (baremetal_core::switches::NO_SHADER_PREWARM, |v| {
-            v.is_some_and(|v| !v.is_empty() && v != "0")
-        }),
-        (baremetal_core::switches::NO_SYNC_LOOPS, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::PASS_TIMING_BY_PROGRAM, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::PLACED_AGAIN, |v| {
-            v.is_some_and(|v| v == "1")
-        }),
-        (baremetal_core::switches::PRESENT_COMPOSITE, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::RECORD_LOADS, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::RECT_STAGE_IN, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::SCAN_TARGETS, |v| {
-            v.is_some_and(|v| !v.is_empty() && v != "0")
-        }),
-        (baremetal_core::switches::SKIP_DRAWS_ALTERNATE, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::SUBMIT_TIMING, |v| v.is_some()),
-        (baremetal_core::switches::SYNC_PROBES_OFFLOCK, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::TABLE_CLEAN, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::TIMER_IDLE, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::TIMER_NONBLOCK, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::TRACE_BIND, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_DISPATCH_FLAGS, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::TRACE_FLOW_DRAWS, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_FORMATS, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::TRACE_FREED, |v| {
-            v.is_some_and(|v| v != "0")
-        }),
-        (baremetal_core::switches::TRACE_GPU_FAILS, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_HOLD, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_KIT, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_MESH_COUNTS, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_PASSES_DUMP_EACH, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::TRACE_PASSES_KEY, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::TRACE_PIPES, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_RECORD_WRITERS, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::TRACE_RECTS, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_ROOT_SIGNATURES, |v| {
-            v.is_some_and(|v| !v.is_empty() && v != "0")
-        }),
-        (baremetal_core::switches::TRACE_SHADER_CACHE, |v| {
-            v.is_some_and(|v| !v.is_empty() && v != "0")
-        }),
-        (baremetal_core::switches::TRACE_SILENT, |v| number(v, false)),
-        (baremetal_core::switches::TRACE_STREAM, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_TARGETS, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_TEXTURE_SYNC, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::TRACE_TITLE_LOCK, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_TWIN, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_UNMAPPED_LEVELS, |v| {
-            v.is_some()
-        }),
-        (baremetal_core::switches::TRACE_WARM_FAILS, |v| {
-            number(v, false)
-        }),
-        (baremetal_core::switches::TRACE_WATCH, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_WRITES, |v| v.is_some()),
-        (baremetal_core::switches::TRACE_XMEM_PROTECT, |v| {
-            v.is_some_and(|v| !v.is_empty() && v != "0")
-        }),
-    ];
-    let values = [
-        None,
-        Some(""),
-        Some("0"),
-        Some("1"),
-        Some("2"),
-        Some("00"),
-        Some(" 0"),
-        Some("true"),
-        Some("off"),
-    ];
-    for (switch, before) in old {
-        for value in values {
-            let raw = value.map(OsStr::new);
-            assert_eq!(switch.on_for(raw), before(raw), "{}={value:?}", switch.name);
+fn switches_read_with_on_follow_the_one_rule() {
+    for s in READ_WITH_ON {
+        let on = |v: &str| s.on_for(Some(OsStr::new(v)));
+        if s.kind == Kind::Bool {
+            assert!(on("1") && on("true") && on("on"), "{}", s.name);
+            assert!(!on("0") && !on("false") && !on("off"), "{}", s.name);
+            assert_eq!(s.on_for(None), s.default == "on", "{}", s.name);
+            assert_eq!(
+                on(""),
+                s.default == "on",
+                "{}: empty is the default",
+                s.name
+            );
+        } else {
+            // A value switch read with on() is on when set, whatever the value.
+            assert!(on("0") && !s.on_for(None), "{}", s.name);
         }
+    }
+}
+
+/// The switches `native::shaders::options` reads change what the translator makes, so the
+/// translation cache must key on them (`baremetal_shader::emit::translation_switches`).
+#[test]
+fn the_options_switches_are_translation_switches() {
+    for s in [
+        switches::BVH_BUILDER,
+        switches::NO_IF_CONVERT,
+        switches::NO_SYNC_LOOPS,
+        switches::NO_COMM_WAVES,
+        switches::PAIRED_WAVES,
+        switches::ATOMIC_LOCKS,
+        switches::BARRIER_FENCE,
+    ] {
+        assert!(s.translation, "{} is not marked translation", s.name);
     }
 }

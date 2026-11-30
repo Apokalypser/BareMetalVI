@@ -1,57 +1,51 @@
-//! The front end's switches: each switch this crate reads with `Switch::on` answers as
-//! the expression the crate used before the registry (#513), for the values testers type.
+//! The front end's switches: each switch this crate reads with `Switch::on` follows the one on/off rule of the
+//! registry (#513): `1`, `true` or `on` is on, `0`, `false` or `off` is off, unset is the default.
 
 use std::ffi::OsStr;
 
-use baremetal_core::switches::Switch;
+use baremetal_core::switches::{self as switches, Kind, Switch};
 
-/// `env_on` / `env_flag` before the registry: a non-zero number is on, empty or zero is off,
-/// unset or other text gives the default.
-fn number(v: Option<&OsStr>, default: bool) -> bool {
-    let Some(text) = v.and_then(OsStr::to_str).map(str::trim) else {
-        return default;
-    };
-    if text.is_empty() {
-        return false;
+/// The switches this crate reads with `on()` or `switch_on!`.
+const READ_WITH_ON: &[Switch] = &[
+    switches::LIST_DXIL,
+    switches::LOOKUP_EXIT,
+    switches::NO_HANG_WATCHDOG,
+    switches::PREWARM_FIRST,
+    switches::STATS_HUD,
+    switches::TRACE_PASSES_KEY,
+];
+
+#[test]
+fn switches_read_with_on_follow_the_one_rule() {
+    for s in READ_WITH_ON {
+        let on = |v: &str| s.on_for(Some(OsStr::new(v)));
+        if s.kind == Kind::Bool {
+            assert!(on("1") && on("true") && on("on"), "{}", s.name);
+            assert!(!on("0") && !on("false") && !on("off"), "{}", s.name);
+            assert_eq!(s.on_for(None), s.default == "on", "{}", s.name);
+            assert_eq!(
+                on(""),
+                s.default == "on",
+                "{}: empty is the default",
+                s.name
+            );
+        } else {
+            // A value switch read with on() is on when set, whatever the value.
+            assert!(on("0") && !s.on_for(None), "{}", s.name);
+        }
     }
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return default;
-    }
-    digits.bytes().any(|b| b != b'0')
 }
 
 #[test]
-fn reads_keep_their_rule() {
-    #[allow(clippy::type_complexity)]
-    let old: &[(Switch, fn(Option<&OsStr>) -> bool)] = &[
-        (baremetal_core::switches::LIST_DXIL, |v| v.is_some()),
-        (baremetal_core::switches::NO_HANG_WATCHDOG, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::PREWARM_FIRST, |v| {
-            v.is_none_or(|v| v != "0")
-        }),
-        (baremetal_core::switches::STATS_HUD, |v| number(v, false)),
-        (baremetal_core::switches::TRACE_PASSES_KEY, |v| {
-            number(v, false)
-        }),
-    ];
-    let values = [
-        None,
-        Some(""),
-        Some("0"),
-        Some("1"),
-        Some("2"),
-        Some("00"),
-        Some(" 0"),
-        Some("true"),
-        Some("off"),
-    ];
-    for (switch, before) in old {
-        for value in values {
-            let raw = value.map(OsStr::new);
-            assert_eq!(switch.on_for(raw), before(raw), "{}={value:?}", switch.name);
-        }
-    }
+fn old_names_warn_and_copy_unless_the_new_one_is_set() {
+    let (copy, message) = super::renamed("GUESS_GRAPHICS", false);
+    assert!(copy);
+    assert!(
+        message.contains("VICTORY_GUESS_GRAPHICS")
+            && message.contains("use BAREMETAL_GUESS_GRAPHICS"),
+        "{message}"
+    );
+    let (copy, message) = super::renamed("GUESS_GRAPHICS", true);
+    assert!(!copy);
+    assert!(message.contains("ignored"), "{message}");
 }

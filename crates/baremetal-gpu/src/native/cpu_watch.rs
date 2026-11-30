@@ -10,11 +10,9 @@
 //!
 //!   `other_cores = max(0, host_busy_cores - self_cores - metal_compile_cores)`
 //!
-//! Warning is on by default; `BAREMETAL_NO_CPU_WARN=1` silences it (an empty value or `0` leaves
-//! it on).
+//! Warning is on by default; `BAREMETAL_NO_CPU_WARN=1` silences it (`0`, `off` or an empty value
+//! leaves it on).
 
-#[cfg(any(target_os = "macos", test))]
-use std::ffi::OsStr;
 #[cfg(any(target_os = "macos", test))]
 use std::time::{Duration, Instant};
 
@@ -56,11 +54,6 @@ struct BusyReport {
     metal_compile_cores: f64,
     host_busy_pct: u32,
     logical_cores: usize,
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn disabled_by_env(val: Option<&OsStr>) -> bool {
-    val.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -112,7 +105,7 @@ impl Cooldown {
 /// Does nothing when `BAREMETAL_NO_CPU_WARN=1` is set.
 #[cfg(target_os = "macos")]
 pub fn start() {
-    if disabled_by_env(baremetal_core::switches::NO_CPU_WARN.var_os().as_deref()) {
+    if baremetal_core::switches::NO_CPU_WARN.on() {
         return;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -180,11 +173,9 @@ mod tests {
 
     #[test]
     fn env_switch_matches_repo_convention() {
-        assert!(!disabled_by_env(None));
-        assert!(!disabled_by_env(Some(OsStr::new(""))));
-        assert!(!disabled_by_env(Some(OsStr::new("0"))));
-        assert!(disabled_by_env(Some(OsStr::new("1"))));
-        assert!(disabled_by_env(Some(OsStr::new("true"))));
+        let off = |v: Option<&str>| baremetal_core::switches::NO_CPU_WARN.on_for(v.map(std::ffi::OsStr::new));
+        assert!(!off(None) && !off(Some("")) && !off(Some("0")) && !off(Some("false")));
+        assert!(off(Some("1")) && off(Some("true")) && off(Some("on")));
     }
 
     #[test]

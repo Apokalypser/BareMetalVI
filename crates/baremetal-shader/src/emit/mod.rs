@@ -324,38 +324,32 @@ pub fn loop_limit() -> u32 {
     })
 }
 
-/// The environment switches the translator reads while it translates, besides
-/// [`loop_limit`]'s: each one changes what a translation is, so a cache of
-/// translations must key on them too (`baremetal-gpu`'s does). Without that, a
-/// warm cache serves translations made without the switch, so a debug switch
-/// does nothing, and a translation made with one is served to later runs
-/// without it.
-pub const TRANSLATION_SWITCHES: &[&str] = &[
-    baremetal_core::switches::DEBUG_PS.name,
-    baremetal_core::switches::DEBUG_PS_RED.name,
-    baremetal_core::switches::DEBUG_VS_PARAM.name,
-    baremetal_core::switches::DEBUG_VS_POS.name,
-    baremetal_core::switches::DEBUG_VS_TRI.name,
-    baremetal_core::switches::NO_LOCKSTEP.name,
-    baremetal_core::switches::NO_CONSOLE_FLOW.name,
-    baremetal_core::switches::NO_ORDERED_ATOMICS.name,
-    baremetal_core::switches::EXPORT_INTERLEAVED.name,
-    baremetal_core::switches::STALE_JOINS.name,
-];
-
-/// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
-/// list's order; empty when none is. Read once per process.
+/// The switches not at their default among those that change what the translator makes (the
+/// registry's `translation` entries: the translator's own and those of [`Options`] that the
+/// native host sets from the environment), as `NAME=value` lines in the registry's order; empty
+/// when none is. A cache of translations keys on it (`baremetal-gpu`'s does): without that, a warm
+/// cache serves translations made without a switch, so a debug switch does nothing, and a
+/// translation made with one is served to later runs without it. Read once per process.
 pub fn translation_switches() -> &'static str {
     static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SET.get_or_init(|| switches_from(|name| std::env::var_os(name)))
 }
 
-/// [`translation_switches`] from `get` instead of the environment. Pure, for
-/// testing.
+/// [`translation_switches`] from `get` instead of the environment. Pure, for testing. An on/off
+/// switch reads as `on` or `off`, so `=0` and unset give the same key; another kind as its value.
 fn switches_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
-    TRANSLATION_SWITCHES
-        .iter()
-        .filter_map(|name| get(name).map(|v| format!("{name}={}\n", v.to_string_lossy())))
+    use baremetal_core::switches::{ALL, Kind};
+    ALL.iter()
+        .filter(|s| s.translation)
+        .filter_map(|s| {
+            let raw = get(s.name);
+            if s.kind == Kind::Bool {
+                let on = s.on_for(raw.as_deref());
+                (on != (s.default == "on")).then(|| format!("{}={}\n", s.name, if on { "on" } else { "off" }))
+            } else {
+                raw.map(|v| format!("{}={}\n", s.name, v.to_string_lossy()))
+            }
+        })
         .collect()
 }
 
@@ -1219,25 +1213,43 @@ mod tests {
     fn the_translation_switches_list_only_those_set() {
         use super::switches_from;
         assert_eq!(switches_from(|_| None), "");
-        let set = |name: &str| {
-            if name == baremetal_core::switches::DEBUG_PS_RED.name {
-                Some("1".into())
-            } else if name == baremetal_core::switches::NO_LOCKSTEP.name {
-                Some("".into())
-            } else if name == "BAREMETAL_DEBUG_ELSEWHERE" {
-                Some("1".into())
-            } else {
-                None
+        use baremetal_core::switches::{DEBUG_PS, DEBUG_PS_RED, NO_LOCKSTEP, PAIRED_WAVES};
+        let set = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
             }
         };
-        assert_eq!(
-            switches_from(set),
-            "BAREMETAL_DEBUG_PS_RED=1\nBAREMETAL_NO_LOCKSTEP=\n"
-        );
+        // At their default (unset, empty, `0` for an off switch, `1` for an on one): no key.
+        const DEFAULTS: &[(&str, &str)] = &[
+            (NO_LOCKSTEP.name, "0"),
+            (DEBUG_PS_RED.name, ""),
+            (PAIRED_WAVES.name, "1"),
+            ("BAREMETAL_DEBUG_ELSEWHERE", "1"),
+        ];
+        assert_eq!(switches_from(set(DEFAULTS)), "");
+        const CHANGED: &[(&str, &str)] = &[
+            (DEBUG_PS_RED.name, "1"),
+            (NO_LOCKSTEP.name, "true"),
+            (PAIRED_WAVES.name, "off"),
+            (DEBUG_PS.name, "white"),
+        ];
+        let text = switches_from(set(CHANGED));
+        for line in [
+            "BAREMETAL_DEBUG_PS_RED=on\n",
+            "BAREMETAL_NO_LOCKSTEP=on\n",
+            "BAREMETAL_PAIRED_WAVES=off\n",
+            "BAREMETAL_DEBUG_PS=white\n",
+        ] {
+            assert!(text.contains(line), "{line:?} in {text:?}");
+        }
+        assert_eq!(text.lines().count(), 4);
     }
 
     /// Every switch the translator reads from the environment is a translation
-    /// switch (part of the cache key), or one of those that are keyed another
+    /// switch (part of the cache key, marked in the registry), or one of those that are keyed another
     /// way or change no translation. A new environment read of a `BAREMETAL_`
     /// switch in `emit` fails here until it is put in one of the two lists.
     #[test]
@@ -1295,7 +1307,7 @@ mod tests {
         );
         for name in &read {
             assert!(
-                TRANSLATION_SWITCHES.contains(&name.as_str())
+                baremetal_core::switches::find(name).is_some_and(|s| s.translation)
                     || NOT_TRANSLATION.contains(&name.as_str()),
                 "{name} is read while translating but is in neither list"
             );

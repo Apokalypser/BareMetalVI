@@ -661,7 +661,7 @@ fn probe_worker() -> Option<&'static ProbeWorker> {
     static WORKER: OnceLock<Option<ProbeWorker>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            if cfg!(test) || baremetal_core::switches::PROBES_ASYNC.var().as_deref() != Ok("1") {
+            if cfg!(test) || !baremetal_core::switches::PROBES_ASYNC.on() {
                 return None;
             }
             ProbeWorker::spawn()
