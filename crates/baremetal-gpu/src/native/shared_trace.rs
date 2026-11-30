@@ -257,6 +257,7 @@ pub(super) fn present(t: &mut MetalTitle) {
             }
         }
         let waited = began.elapsed().as_millis();
+        super::glue::dump_pending_targets(t);
         let ranges = std::mem::take(&mut *RANGES.lock().unwrap_or_else(|e| e.into_inner()));
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let last = last.get_or_insert_default();

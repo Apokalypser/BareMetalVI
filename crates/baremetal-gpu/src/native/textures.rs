@@ -2299,6 +2299,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.textures.get(&key).map(|t| &t.info)
     }
 
+    /// The title textures whose description `f` accepts (`BAREMETAL_DUMP_TEXTURES`).
+    #[cfg(target_os = "macos")]
+    pub(super) fn keys_where(&self, f: impl Fn(&TextureInfo) -> bool) -> Vec<usize> {
+        self.textures.iter().filter(|(_, t)| f(&t.info)).map(|(&k, _)| k).collect()
+    }
+
     /// The realized texture description, also for a shared placed copy.
     #[cfg(target_os = "macos")]
     pub(crate) fn texture_desc(&self, key: usize) -> Option<TextureDesc> {

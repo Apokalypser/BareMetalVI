@@ -667,6 +667,31 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+/// `BAREMETAL_SERIAL_SUBMIT=<ms>` (diagnostic, off unless set; #14): after each submission, wait
+/// (title lock held) until the GPU has finished all work submitted so far, at most `<ms>` (a
+/// submission waiting on another queue's later signal would otherwise never finish). No two
+/// queues' work then overlaps on the GPU, nor the title's next recording with the GPU's work: a
+/// test of whether a break is a race. Timeouts are counted in `serial submit timed out` lines.
+fn serial_submit_wait(t: &mut MetalTitle) {
+    use baremetal_backend::backend::ComputeBackend;
+    static MS: OnceLock<Option<u128>> = OnceLock::new();
+    static TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(ms) = *MS.get_or_init(|| std::env::var("BAREMETAL_SERIAL_SUBMIT").ok().and_then(|v| v.parse().ok()).filter(|&m| m > 0)) else { return };
+    let Some(mark) = t.host.backend.work_mark() else { return };
+    let began = std::time::Instant::now();
+    while !t.host.backend.work_done(mark) {
+        if began.elapsed().as_millis() > ms {
+            let n = TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() || n % 100 == 0 {
+                tracing::warn!(n, ms, "serial submit timed out");
+            }
+            return;
+        }
+        t.pump();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -784,6 +809,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         } else {
             t.submit(queue as usize, segments);
         }
+        serial_submit_wait(t);
         t.let_named_go(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
         // interval, so the title's first store into each is seen.
@@ -1048,7 +1074,29 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     // Which frame the dumps are of, and whether `BAREMETAL_SKIP_DRAWS` dropped its draws.
     tracing::info!(present = PRESENTS.load(Ordering::Relaxed), skip_draws = skipping().is_some(), secs = now, "targets dumped of this frame");
     super::shared_trace::target_dump();
-    with_title(|t| {
+    if super::shared_trace::is_enabled() {
+        // With `BAREMETAL_TRACE_SHARED`, read once the GPU has finished the frame (its wait
+        // after this present), not while its work may still be running.
+        *PENDING_DUMP.lock().unwrap_or_else(|e| e.into_inner()) = Some((stats.clone(), dir, now));
+        return;
+    }
+    with_title(|t| dump_targets_in(t, stats, &dir, now));
+}
+
+/// The dump [`dump_targets`] left for `BAREMETAL_TRACE_SHARED`'s wait.
+static PENDING_DUMP: Mutex<Option<(std::collections::HashMap<usize, [u32; 3]>, String, u64)>> = Mutex::new(None);
+
+/// Called by `shared_trace::present` once the GPU has finished the frame.
+pub(super) fn dump_pending_targets(t: &mut MetalTitle) {
+    if let Some((stats, dir, now)) = PENDING_DUMP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        dump_targets_in(t, &stats, &dir, now);
+    }
+}
+
+fn dump_targets_in(t: &mut MetalTitle, stats: &std::collections::HashMap<usize, [u32; 3]>, dir: &str, now: u64) {
+    let dir = dir.to_owned();
+    dump_named_textures(t, &dir, now);
+    {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
@@ -1109,6 +1157,17 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, mean_abs = ?mean, max_abs = ?max, "two-channel target dumped");
                 continue;
             }
+            let mut raw = Vec::new();
+            if !matches!(info.format, 28 | 87 | 91 | 29)
+                && let Some(tex) = t.texture_of(*key)
+                && let Some(texel) = { raw.resize(w * h * 4, 0); t.host.backend.debug_read_depth(&tex, &mut raw) }
+            {
+                // Depth (with stencil too): the depth plane as it is, and its range.
+                raw.truncate(w * h * texel);
+                write_dump(&dir, &format!("t{n}_{now}_{:x}_depth{}_{w}x{h}.bin", info.memory as usize, info.format), &raw);
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, stats = depth_stats(&raw, texel), "depth target dumped");
+                continue;
+            }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, draws = ?stats.get(key), "target not dumped (format not read back)");
                 continue;
@@ -1126,7 +1185,54 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             write_dump(&dir, &format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize), &alpha);
             tracing::info!(n, key = format!("{key:#x}"), w, h, "target dumped");
         }
-    });
+    }
+}
+
+/// `BAREMETAL_DUMP_TEXTURES=<format>:<W>x<H>[,...]` (with `BAREMETAL_DUMP_TARGETS`; #14): at each
+/// target dump, every title texture of that DXGI format and size, all its mips, whether drawn to
+/// or not (a depth pyramid a compute pass builds): `<dir>/x<second>_<address>_f<format>_<W>x<H>.bin`
+/// (mips one after the other) and a `texture dumped` line per mip. 32-bit formats are read as
+/// floats, 16-bit ones as unsigned.
+fn dump_named_textures(t: &mut MetalTitle, dir: &str, now: u64) {
+    static WANT: OnceLock<Vec<(u32, u32, u32)>> = OnceLock::new();
+    let want = WANT.get_or_init(|| std::env::var("BAREMETAL_DUMP_TEXTURES").map(|v| parse_texture_list(&v)).unwrap_or_default());
+    if want.is_empty() {
+        return;
+    }
+    for key in t.keys_where(|i| want.contains(&(i.format, i.width, i.height))) {
+        let Some(info) = t.info_of(key).cloned() else { continue };
+        let bpp = match info.format { 39..=43 => 4, 53..=59 => 2, _ => continue };
+        let Some(tex) = t.texture_of(key) else { continue };
+        let mut all = Vec::new();
+        for mip in 0..info.layout.mips.len().max(1) {
+            let (w, h) = (((info.width >> mip).max(1)) as usize, ((info.height >> mip).max(1)) as usize);
+            let mut raw = vec![0u8; w * h * bpp];
+            baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, mip, 0, &mut raw, w * bpp, w * h * bpp);
+            let v: Vec<f32> = raw.chunks_exact(bpp).map(|b| if bpp == 4 { f32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { f32::from(u16::from_le_bytes([b[0], b[1]])) }).collect();
+            let nonzero = v.iter().filter(|&&d| d != 0.0).count() as f64 / v.len().max(1) as f64;
+            let (min, max) = v.iter().filter(|d| d.is_finite()).fold((f32::MAX, f32::MIN), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+            let hash = raw.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+            tracing::info!(key = format!("{key:#x}"), at = format!("{:#x}", info.memory as usize), format = info.format, mip, w, h, nonzero, min, max, hash = format!("{hash:016x}"), secs = now, "texture dumped");
+            all.extend(raw);
+        }
+        write_dump(dir, &format!("x{now}_{:x}_f{}_{}x{}.bin", info.memory as usize, info.format, info.width, info.height), &all);
+    }
+}
+
+/// `41:512x256,54:640x360` as (format, width, height); malformed items are left out.
+fn parse_texture_list(v: &str) -> Vec<(u32, u32, u32)> {
+    v.split(',')
+        .filter_map(|item| {
+            let (f, size) = item.trim().split_once(':')?;
+            let (w, h) = size.split_once('x')?;
+            Some((f.parse().ok()?, w.parse().ok()?, h.parse().ok()?))
+        })
+        .collect()
+}
+
+#[test]
+fn a_texture_list_names_format_and_size() {
+    assert_eq!(parse_texture_list("41:512x256, 54:640x360,bad,7:x2"), vec![(41, 512, 256), (54, 640, 360)]);
 }
 
 /// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
