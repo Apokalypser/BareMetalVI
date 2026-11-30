@@ -86,6 +86,10 @@ jobs:
         run: |
           if [ "$EVENT" != pull_request ]; then echo "not a pull request"; exit 0; fi
           sh tools/macos/tests/clippy-allow-shrinks.sh HEAD^1 HEAD
+      # Advisory for now (#513): lists switch names the registry lacks and entries nothing reads,
+      # and whether docs/switches.md is up to date. It never fails the job.
+      - name: Switch registry (advisory)
+        run: cargo xtask switches --check
 
       - name: Cargo target-directory script regressions (Bash 3.2)
         run: /bin/bash tools/macos/tests/target-directory.sh
