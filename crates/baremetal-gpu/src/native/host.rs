@@ -3794,8 +3794,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     let ok = addr != 0 && super::safe_read(addr as *const u8, &mut w);
                                     let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
                                     // `BAREMETAL_TRACE_WRITE_LOG`: an all-zero buffer says what last wrote it (#14).
-                                    let zeros = ok && w.iter().all(|&b| b == 0) && crate::write_log::on();
-                                    let zw = if zeros { format!(":zw={}", crate::write_log::around(addr, u64::from(size))) } else { String::new() };
+                                    // A buffer whose start reads zero (#14 found geometry whose first 400 bytes were
+                                    // zeroed): how many leading bytes are zero, and the noted writes that reached those bytes.
+                                    let lead = w.iter().take_while(|&&b| b == 0).count();
+                                    let zeros = ok && lead >= 64 && crate::write_log::on();
+                                    let zw = if zeros { format!(":zlead={lead}:zw={}", crate::write_log::around(addr, lead as u64)) } else { String::new() };
                                     format!("{slot}.{k}=placed:buf:{addr:#x}+{size}:desc{:?}:{}{zw}", if let View::Placed(_, _, d) = &v { &d[..10] } else { &[][..] }, if ok { words.join(",") } else { "unreadable".into() })
                                 }
                                 _ => format!("{slot}.{k}=placed:buf"),
