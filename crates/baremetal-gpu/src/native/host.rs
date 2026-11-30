@@ -328,7 +328,16 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
     // with the title instructions that stored into these assets.
     static SITES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let sites_on = *SITES_ON.get_or_init(|| env_set!("BAREMETAL_TRACE_ASSET_ZEROING_SITES"));
-    if sites_on {
+    // Armed once a frame (and when a new root shows up), not at every root's call.
+    static ARMED: std::sync::Mutex<(u64, usize)> = std::sync::Mutex::new((u64::MAX, 0));
+    let arm = sites_on && {
+        let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        let roots = seen.len() + usize::from(!seen.contains_key(&root));
+        let due = armed.0 != frame || armed.1 != roots;
+        *armed = (frame, roots);
+        due
+    };
+    if arm {
         let mut roots: Vec<u64> = seen.keys().copied().collect();
         if !roots.contains(&root) {
             roots.push(root);
@@ -352,8 +361,25 @@ fn watch_asset_zeroing(name: &str, root: u64) -> Vec<(u64, u64)> {
                 _ => merged.push((s, e)),
             }
         }
-        merged.truncate(baremetal_platform::watch::RANGES);
-        baremetal_platform::watch::watch(&merged);
+        // Only pages that are mapped now: the watch makes every page it covers read-only and
+        // later read-write, which would open the title's no-access holes (unmapped pages).
+        let step = baremetal_platform::mem::page_size();
+        let mut mapped: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in merged {
+            let mut at = s & !(step - 1);
+            while at < e {
+                let mut b = [0u8; 1];
+                if super::safe_read(at as *const u8, &mut b) {
+                    match mapped.last_mut() {
+                        Some(last) if last.1 == at => last.1 = at + step,
+                        _ => mapped.push((at, at + step)),
+                    }
+                }
+                at += step;
+            }
+        }
+        mapped.truncate(baremetal_platform::watch::RANGES);
+        baremetal_platform::watch::watch(&mapped);
         // Positive control, once per root: a host store of the byte already there, right after
         // arming. An armed watch records it among the `outside` sites (this function's address);
         // an empty `outside` list then means no store from outside the image reached the assets.
