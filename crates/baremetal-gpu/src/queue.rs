@@ -857,8 +857,6 @@ extern "system" fn copy_page_mappings(
     if held().holds_work(this as usize) {
         account().mappings += 1;
     }
-    #[cfg(not(windows))]
-    let _ = this;
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
@@ -875,6 +873,11 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
+            // #14 (`BAREMETAL_TRACE_WRITE_LOG`): each mapping, so a zero run lists the pages mapped
+            // at its address and when (they are mapped at once, not in queue order).
+            if crate::write_log::on() {
+                crate::write_log::note_detail("page-map", at, len, format!("kind={} from={source:#x} n={} queue={:p}", r.kind, r.count, this));
+            }
             ok &= match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
