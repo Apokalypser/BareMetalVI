@@ -26,12 +26,12 @@ CHECK_PATH
 mkdir -p "$LIFT"
 
 # Hold the lock from input preparation to the last successful link.
-if [[ ${BAREMETAL_LIFT_LOCKED:-} != "$LIFT" ]]; then
-  exec /usr/bin/lockf -k "$LIFT/.lock" env BAREMETAL_LIFT_LOCKED="$LIFT" "$0" "$GAME" "$LIFT" "$JOBS"
+if [[ ${BMVI_LIFT_LOCKED:-} != "$LIFT" ]]; then
+  exec /usr/bin/lockf -k "$LIFT/.lock" env BMVI_LIFT_LOCKED="$LIFT" "$0" "$GAME" "$LIFT" "$JOBS"
 fi
 
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
-export BAREMETAL_LIFT_JOBS="$JOBS"
+export BMVI_LIFT_JOBS="$JOBS"
 export BAREMETAL_UPSCALER=${BAREMETAL_UPSCALER:-6}
 export BAREMETAL_OUTPUT=${BAREMETAL_OUTPUT:-1280x720}
 cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p baremetal-recomp >&2

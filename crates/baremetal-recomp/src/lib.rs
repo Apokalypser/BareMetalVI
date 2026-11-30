@@ -388,7 +388,7 @@ fn write_if_changed(path: &std::path::Path, data: impl AsRef<[u8]>) -> std::io::
 /// Bound the recompiler's parallel work when it shares a machine with other runs.
 fn worker_count() -> usize {
     let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::env::var("BAREMETAL_LIFT_JOBS")
+    std::env::var("BMVI_LIFT_JOBS")
         .ok()
         .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
         .map_or(available, |jobs| jobs.get().min(available))
