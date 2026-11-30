@@ -3713,11 +3713,14 @@ fn gated_args(serial: u64, forget: bool) -> String {
         out.push_str(&format!(" | gpu read {name} {asked:?}"));
         // `BAREMETAL_TRACE_RECT_GATE=1` (with `BAREMETAL_TRACE_GPU_FAILS=names`, #14 diagnostics):
         // each landed rectangle-list record of a pass of four draws or fewer, asked and run.
-        static RECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // `=<text>,...`: also every gated record whose name holds one of the texts.
+        static RECT: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+        let rect = RECT.get_or_init(|| std::env::var("BAREMETAL_TRACE_RECT_GATE").ok().map(|v| v.split(',').filter(|t| *t != "1").map(String::from).collect()));
         if forget
-            && *RECT.get_or_init(|| std::env::var("BAREMETAL_TRACE_RECT_GATE").is_ok_and(|v| v == "1"))
-            && name.starts_with("rect")
-            && name.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n <= 4)
+            && let Some(texts) = rect
+            && ((name.starts_with("rect")
+                && name.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n <= 4))
+                || texts.iter().any(|t| name.contains(t.as_str())))
         {
             tracing::info!("rect gate: serial {serial} {name} asked {asked:?} ran {ran:?}");
         }
@@ -5012,9 +5015,11 @@ impl Metal {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
-                    // #14 diagnostics: a rectangle list's record names its pass size (`BAREMETAL_TRACE_RECT_GATE`).
+                    // #14 diagnostics: a rectangle list's record names its pipeline and pass size (`BAREMETAL_TRACE_RECT_GATE`).
                     let name = if r.kind == 1 || r.kind == 3 || r.kind == 5 {
-                        format!("rect{} draw {draw} of {}", r.kind, rp.draws.len())
+                        let key = Retained::as_ptr(&rp.draws[draw].pipeline.pso) as *const u8 as usize;
+                        let pipe = self.pipe_names.borrow().get(&key).cloned().unwrap_or_default();
+                        format!("rect{} {pipe} draw {draw} of {}", r.kind, rp.draws.len())
                     } else {
                         format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" })
                     };
