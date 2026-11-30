@@ -9,6 +9,8 @@ use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, S
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
+
+pub(crate) mod ambient;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -47,6 +49,69 @@ fn render_stages(bits: u8) -> MTLRenderStages {
         s |= MTLRenderStages::Fragment;
     }
     s
+}
+
+#[derive(Clone, Copy)]
+struct ComputeBufferAccess {
+    start: u64,
+    end: u64,
+    writes: bool,
+}
+
+impl ComputeBufferAccess {
+    fn conflicts(self, other: Self) -> bool {
+        (self.writes || other.writes) && self.start < other.end && other.start < self.end
+    }
+}
+
+/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
+/// Compare those ranges so that two heap entries for the same memory still order each other.
+fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
+    let Some(heap) = d.heaps.resource else { return };
+    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+    for range in d.heap_access.ranges {
+        for index in range.start..range.end.min(heap.count) {
+            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
+            // prepared submission and the title excludes descriptor writes during use.
+            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
+            let size = u64::from(metadata as u32);
+            if start != 0 && size != 0 {
+                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
+            }
+        }
+    }
+}
+
+/// A conflict starts a new compute wave. An explicit title barrier already
+/// orders all earlier accesses, so only the new dispatch belongs to that wave.
+fn order_compute_buffers(
+    wave: &mut Vec<ComputeBufferAccess>,
+    next: &[ComputeBufferAccess],
+    barrier_before: bool,
+) -> bool {
+    let barrier = barrier_before
+        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
+    if barrier {
+        wave.clear();
+    }
+    wave.extend_from_slice(next);
+    barrier
+}
+
+#[test]
+fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
+    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
+    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
+    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
+    let read = ComputeBufferAccess { writes: false, ..clear };
+    let mut wave = Vec::new();
+    assert!(!order_compute_buffers(&mut wave, &[clear], false));
+    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
+    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
+    assert!(order_compute_buffers(&mut wave, &[read], false));
+    assert!(!order_compute_buffers(&mut wave, &[read], false));
+    assert!(order_compute_buffers(&mut wave, &[], true));
+    assert!(!order_compute_buffers(&mut wave, &[clear], false));
 }
 
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
@@ -2490,7 +2555,7 @@ impl GraphicsBackend for Metal {
             let barrier_before = match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
             };
             if let Some(o) = order
                 && barrier_before
@@ -2502,6 +2567,15 @@ impl GraphicsBackend for Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Ambient(pass) => {
+                    if let Err(error) = self.encode_ambient(&cb, pass, order) {
+                        self.ambient.borrow_mut().note_refused(pass.stage, &error);
+                    }
+                    if let Some(order) = order {
+                        order.barrier();
+                    }
+                    Ok(())
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
@@ -2520,7 +2594,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. }) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
@@ -4798,11 +4872,15 @@ impl Metal {
     ) -> Result<(), String> {
         static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let batch_gates = *BATCH_GATES.get_or_init(|| {
             std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
         });
         let concurrent = *CONCURRENT_COMPUTE.get_or_init(|| {
             std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
+        });
+        let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
+            std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
         });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
@@ -4814,12 +4892,19 @@ impl Metal {
         };
         let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
         let mut carry_barrier = false;
+        let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
+        let mut dispatch_buffers = Vec::new();
         for d in dispatches {
             carry_barrier |= d.barrier_before;
             if runs(d) {
-                let b = carry_barrier && !active.is_empty();
+                let mut barrier = carry_barrier;
+                if buffer_barriers {
+                    dispatch_buffers.clear();
+                    compute_buffer_accesses(d, &mut dispatch_buffers);
+                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
+                }
                 carry_barrier = false;
-                active.push((d, b));
+                active.push((d, barrier && !active.is_empty()));
             }
         }
         if active.is_empty() {

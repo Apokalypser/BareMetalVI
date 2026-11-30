@@ -4,6 +4,8 @@ This is the design and status of the host that runs baremetal on macOS with no W
 
 Wine-based work continues on the `test/run-C*` branches. This branch (`native/host-2`) only adds code beside it. On Windows and Wine the loader and runtime behave as before.
 
+See [switch documentation](switches/) for individual switch entries.
+
 ## macOS setup and launcher paths
 
 Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed

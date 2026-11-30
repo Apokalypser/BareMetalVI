@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -19,7 +19,7 @@ permissions:
 
 concurrency:
   # A pull request's own runs supersede each other: the newest run cancels the older.
-  # A push to dev gets a group of its own per commit, so its verdict is never replaced (#259).
+  # A push to main gets a group of its own per commit, so its verdict is never replaced (#259).
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -72,6 +72,10 @@ jobs:
           rustfmt --edition 2024 --check $added
       - name: Asset policy
         run: cargo xtask policy
+      # Advisory for now (#513): lists switch names the registry lacks and entries nothing reads,
+      # and whether docs/switches.md is up to date. It never fails the job.
+      - name: Switch registry (advisory)
+        run: cargo xtask switches --check
 
       - name: Cargo target-directory script regressions (Bash 3.2)
         run: /bin/bash tools/macos/tests/target-directory.sh

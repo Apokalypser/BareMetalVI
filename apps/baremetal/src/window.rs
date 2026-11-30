@@ -352,7 +352,7 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
 /// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
 fn pass_key_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_KEY"))
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_PASSES_KEY.on())
 }
 
 /// The controller `poll_controller` read last (its address, 0 for none), so
@@ -750,7 +750,8 @@ unsafe fn event_loop(
         HudCorner::from_preference,
     );
     let mut hud_preference = SavedPreference::new(hud_path, now, enabled);
-    let mut hud_visible = baremetal_core::env_flag("BAREMETAL_STATS_HUD", hud_preference.saved);
+    let mut hud_visible =
+        baremetal_core::env_flag(baremetal_core::switches::STATS_HUD.name, hud_preference.saved);
     let mut hud_minimal = minimal_preference.saved;
     let mut hud_corner = corner_preference.saved;
     let mut hud = None;
