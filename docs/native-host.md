@@ -10,18 +10,20 @@ See [switch documentation](switches/) for individual switch entries.
 
 Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
 run. Before starting a game, open the same panel with
-`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG or ICNS file,
-preview it, then click **Apply**. The launcher centers and clips the image to a
-rounded square with transparent padding for the Dock and Finder.
-**Restore Default** returns to the standard macOS application icon. The
-saved icon is stored in
+`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG, JPEG, or
+ICNS file, preview it, then click **Apply**. The launcher centers and clips the
+image to a rounded square with transparent padding for the Dock and Finder.
+**Restore Default** uses the first of these files found in `tools/macos`:
+`AppIcon.png`, `AppIcon.webp`, `AppIcon.jpeg`, `AppIcon.jpg`, `AppIcon.icns`.
+When none is present, it uses the standard macOS application icon. The saved
+custom icon is stored in
 `~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
 the launcher prepares the signed app bundle. If the host has already been
 built, Apply also updates its Finder icon without starting the game. The
 pre-launch panel updates the standard Rosetta build, and each other build
 picks up the saved icon on its next launch. Scripted runs can set
-`BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
-for that run.
+`BAREMETAL_APP_ICON` to a PNG, WebP, JPEG, or ICNS path, or to an empty value to use the
+generic macOS icon for that run.
 
 The game window shows shader preparation progress when available and
 **Starting game…** until the **Account Picker / Player** screen is presented.

@@ -9,7 +9,7 @@ apply_icon() {
   local settings_dir saved pending cleanup bundle icon desired previous
   settings_dir=$(launcher_settings_dir) || return 1
   saved="$settings_dir/AppIcon.icns"
-  previous=""
+  previous=$(launcher_default_icon)
   if [[ -f "$saved" ]]; then previous="$saved"; fi
   pending=$(mktemp "$settings_dir/.app-icon.XXXXXX") || return 1
   printf -v cleanup 'rm -f %q' "$pending"
@@ -24,7 +24,12 @@ apply_icon() {
 
   if [[ -n "$bin" && -x "$bin" ]]; then
     desired=""
-    if [[ -n "$candidate" ]]; then desired=$(launcher_resolve_icon "$pending" "$bin") || return 1; fi
+    if [[ -n "$candidate" ]]; then
+      desired=$(launcher_resolve_icon "$pending" "$bin") || return 1
+    else
+      desired=$(launcher_default_icon)
+      if [[ -n "$desired" ]]; then desired=$(launcher_resolve_icon "$desired" "$bin") || return 1; fi
+    fi
     bundle="$(dirname "$bin")/baremetal.app"
     icon="$bundle/Contents/Resources/AppIcon.icns"
     if ! BAREMETAL_APP_ICON="$desired" stage_native_bundle_locked "$bin" >/dev/null ||

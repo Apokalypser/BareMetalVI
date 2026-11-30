@@ -336,11 +336,23 @@ test_launcher_icon_settings() {
     -o "$work/settings"
   /usr/bin/sips -s format png -z 40 80 "$generic" --out "$work/custom.png" > /dev/null
   "$work/settings" --convert-icon "$work/custom.png" "$work/converted.icns"
+  /usr/bin/sips -s format jpeg "$work/custom.png" --out "$work/custom.jpeg" > /dev/null
+  "$work/settings" --convert-icon "$work/custom.jpeg" "$work/jpeg.icns" > "$root/output" 2>&1 ||
+    fail "could not convert a JPEG app icon"
   "$work/settings" --convert-icon "$generic" "$work/imported.icns"
   "$work/settings" --convert-icon "$work/imported.icns" "$work/reimported.icns"
   cmp "$work/imported.icns" "$work/reimported.icns" || fail "reimport changed the rounded icon"
   [[ $(/usr/bin/xattr -p org.baremetalvi.rounded-icon "$work/imported.icns") == 1 ]] ||
     fail "ICNS import did not pass through the rounded icon converter"
+
+  cp "$work/custom.jpeg" "$repo/tools/macos/AppIcon.jpeg"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$work/jpeg.icns" "$icon" || fail "bundled JPEG was not detected"
+  cp "$work/custom.png" "$repo/tools/macos/AppIcon.png"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$work/converted.icns" "$icon" || fail "bundled PNG did not take precedence"
+  cp "$icon" "$work/default.icns"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
 
   mkdir -p "$(dirname "$saved")"
   cp "$generic" "$saved"
@@ -383,12 +395,18 @@ test_launcher_icon_settings() {
   cmp "$work/imported.icns" "$icon" || fail "recovery did not restore the saved preference"
 
   run_script launcher-settings.sh --apply-icon "" "$mach"
-  [[ "$rc" == 0 && ! -e "$icon" && ! -e "$saved" ]] || fail "default icon was not restored"
+  [[ "$rc" == 0 && ! -e "$saved" ]] || fail "custom preference was not removed"
+  cmp "$work/default.icns" "$icon" || fail "bundled icon was not restored"
   /usr/bin/codesign --verify --deep --strict "$bundle"
 
-  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$work/not-built"
-  [[ "$rc" == 0 ]] || fail "preference could not be saved before building the host"
-  cmp "$work/converted.icns" "$saved"
+  rm "$repo/tools/macos/AppIcon.png" "$repo/tools/macos/AppIcon.jpeg"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  [[ ! -e "$icon" ]] || fail "bundle retained an icon after the default artwork was removed"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  run_script launcher-settings.sh --apply-icon "$work/jpeg.icns" "$work/not-built"
+  [[ "$rc" == 0 ]] || fail "JPEG-derived icon could not be saved before building the host"
+  cmp "$work/jpeg.icns" "$saved"
 }
 
 test_launch_preferences() {

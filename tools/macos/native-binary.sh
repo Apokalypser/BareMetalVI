@@ -65,6 +65,18 @@ remember_game_path() {
   return 1
 }
 
+launcher_default_icon() {
+  local directory name
+  directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
+  # Keep this order in sync with defaultIcon in launcher_settings.m.
+  for name in AppIcon.png AppIcon.webp AppIcon.jpeg AppIcon.jpg AppIcon.icns; do
+    if [[ -f "$directory/$name" ]]; then
+      printf '%s\n' "$directory/$name"
+      return 0
+    fi
+  done
+}
+
 is_app_icon() {
   [[ -f "$1" && $(/usr/bin/sips -g format "$1" 2>/dev/null | tail -n 1) == "  format: icns" ]]
 }
@@ -113,6 +125,9 @@ stage_native_bundle_locked() {
   local plist="$contents/Info.plist"
   local icon="$contents/Resources/AppIcon.icns"
   local source_icon="${BAREMETAL_APP_ICON-$(launcher_settings_dir)/AppIcon.icns}"
+  if [[ -z "${BAREMETAL_APP_ICON+x}" && ! -f "$source_icon" ]]; then
+    source_icon=$(launcher_default_icon)
+  fi
   local stamp="${bundle}.sha256"
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
