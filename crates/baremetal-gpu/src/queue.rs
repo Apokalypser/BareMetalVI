@@ -845,7 +845,7 @@ extern "system" fn copy_page_mappings(
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
@@ -856,6 +856,19 @@ extern "system" fn copy_page_mappings(
     #[cfg(windows)]
     if held().holds_work(this as usize) {
         account().mappings += 1;
+    }
+    // The flags (the GDK reference): 1 no hazard, 2 pages of 2 MiB. Counted, and the first call
+    // with each flag value logged, so a run shows which the title uses (#14).
+    {
+        static SEEN: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.iter_mut().find(|s| s.0 == flags) {
+            Some(s) => s.1 += 1,
+            None => {
+                seen.push((flags, 1));
+                tracing::warn!(flags = format_args!("{flags:#x}"), count, pool = format_args!("{pool:#x}"), pool_pages, "CopyPageMappingsBatchX: first call with these flags");
+            }
+        }
     }
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
@@ -876,7 +889,7 @@ extern "system" fn copy_page_mappings(
             // #14 (`BAREMETAL_TRACE_WRITE_LOG`): each mapping, so a zero run lists the pages mapped
             // at its address and when (they are mapped at once, not in queue order).
             if crate::write_log::on() {
-                crate::write_log::note_detail("page-map", at, len, format!("kind={} from={source:#x} n={} queue={:p}", r.kind, r.count, this));
+                crate::write_log::note_detail("page-map", at, len, format!("kind={} from={source:#x} n={} flags={flags:#x} queue={:p}", r.kind, r.count, this));
             }
             ok &= match r.kind {
                 0 if inside(r.count) => map(at, source, len),
