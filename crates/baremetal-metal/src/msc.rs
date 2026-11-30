@@ -401,26 +401,14 @@ impl Msc {
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
-        // A dual-source conversion is a different shader laid out for the same DXIL, so it gets
-        // an entry of its own. Conversions made before the min-LOD clamp flag
-        // and the LOD bias flag ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both:
-        // every key changed so none is read back.
-        let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
-        if dual_source {
-            parts.push(b"dual-source");
-        }
-        // Only modules with typed buffers convert differently with the switch, so only theirs
-        // get a key of their own; the others keep theirs and stay warm.
-        if self.unaligned_typed(dxil) {
-            parts.push(b"unaligned typed buffers");
-        }
-        parts.extend([
+        let key = library_key(
             dxil,
-            entry.unwrap_or("").as_bytes(),
-            layout_text.as_bytes(),
-            self.id.as_bytes(),
-        ]);
-        let key = crate::disk::key(&parts);
+            entry,
+            &layout_text,
+            dual_source,
+            self.unaligned_typed(dxil),
+            &self.id,
+        );
         if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
             let (stage, lib) = b.split_at_checked(4)?;
             Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
@@ -447,12 +435,8 @@ impl Msc {
         } else {
             STAGE_MESH
         };
-        let key = crate::disk::key(&[
-            b"mesh-reflection-v1",
-            dxil,
-            format!("{layout:?}").as_bytes(),
-            self.id.as_bytes(),
-        ]);
+        let layout_text = format!("{layout:?}");
+        let key = mesh_key(dxil, &layout_text, self.unaligned_typed(dxil), &self.id);
         if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
             && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
         {
@@ -688,6 +672,58 @@ impl Msc {
     }
 }
 
+/// The parts of a library's cache key that say how [`Msc::compiled`] set the converter up, which
+/// come before the DXIL, entry, root layout and converter.
+fn setup_parts(dual_source: bool, unaligned_typed: bool) -> Vec<&'static [u8]> {
+    // Conversions made before the min-LOD clamp flag and the LOD bias flag
+    // ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both: every key changed so none is
+    // read back.
+    let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
+    // A dual-source conversion is a different shader laid out for the same DXIL, so it gets an
+    // entry of its own.
+    if dual_source {
+        parts.push(b"dual-source");
+    }
+    // Only modules with typed buffers convert differently with the switch, so only theirs get a
+    // key of their own; the others keep theirs and stay warm.
+    if unaligned_typed {
+        parts.push(b"unaligned typed buffers");
+    }
+    parts
+}
+
+/// The cache key of [`Msc::convert_with`]'s library: `unaligned_typed` is
+/// [`Msc::unaligned_typed`] of `dxil`, `layout` the root layout's `Debug` text and `id` the
+/// converter's.
+fn library_key(
+    dxil: &[u8],
+    entry: Option<&str>,
+    layout: &str,
+    dual_source: bool,
+    unaligned_typed: bool,
+    id: &str,
+) -> String {
+    let mut parts = setup_parts(dual_source, unaligned_typed);
+    parts.extend([
+        dxil,
+        entry.unwrap_or("").as_bytes(),
+        layout.as_bytes(),
+        id.as_bytes(),
+    ]);
+    crate::disk::key(&parts)
+}
+
+/// The cache key of [`Msc::convert_mesh_with`]'s library and reflection, a record of its own,
+/// with the same converter setup parts as [`library_key`]. `v1` records had none of them, so a
+/// mesh program with typed buffers kept a conversion made without the unaligned typed-buffer
+/// switch, whatever `BAREMETAL_MSC_UNALIGNED_TYPED` said (#476); `v2` reads none of them back.
+fn mesh_key(dxil: &[u8], layout: &str, unaligned_typed: bool, id: &str) -> String {
+    let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
+    parts.extend(setup_parts(false, unaligned_typed));
+    parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
+    crate::disk::key(&parts)
+}
+
 fn decode_mesh_cache(bytes: &[u8], wanted: i32) -> Option<(MeshStage, Vec<u8>)> {
     let words: Vec<u32> = bytes
         .get(..36)?
@@ -740,6 +776,50 @@ mod tests {
         assert_eq!(offset_of!(AmplificationInfo, version), 0);
         assert_eq!(offset_of!(AmplificationInfo, threads), 4);
         assert_eq!(offset_of!(AmplificationInfo, payload_bytes), 16);
+    }
+
+    /// The vertex, pixel and compute key is the one it was before [`library_key`] was split out,
+    /// so their libraries on disk stay warm.
+    #[test]
+    fn the_library_key_is_unchanged() {
+        let (dxil, layout, id) = (&b"dxil"[..], "Some(layout)", "/x/converter 1 t");
+        let old = |dual: bool, unaligned: bool| {
+            let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
+            if dual {
+                parts.push(b"dual-source");
+            }
+            if unaligned {
+                parts.push(b"unaligned typed buffers");
+            }
+            parts.extend([dxil, b"main", layout.as_bytes(), id.as_bytes()]);
+            crate::disk::key(&parts)
+        };
+        for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
+            let key = library_key(dxil, Some("main"), layout, dual, unaligned, id);
+            assert_eq!(key, old(dual, unaligned));
+        }
+    }
+
+    /// A mesh or amplification library converted with the unaligned typed-buffer switch on is
+    /// cached apart from one converted with it off (`BAREMETAL_MSC_UNALIGNED_TYPED=0`, or before
+    /// the switch), as vertex and pixel libraries are; and no record made before the switch and
+    /// the min-LOD clamp and LOD bias flags (`mesh-reflection-v1`) is read back (#476).
+    #[test]
+    fn the_mesh_key_follows_the_converter_setup() {
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let v1 = crate::disk::key(&[
+            b"mesh-reflection-v1",
+            dxil,
+            layout.as_bytes(),
+            id.as_bytes(),
+        ]);
+        let off = mesh_key(dxil, layout, false, id);
+        let on = mesh_key(dxil, layout, true, id);
+        assert_ne!(off, on);
+        assert_ne!(off, v1);
+        assert_ne!(on, v1);
+        // Not one of the library keys either: the mesh record holds the reflection too.
+        assert_ne!(on, library_key(dxil, None, layout, false, true, id));
     }
 
     #[test]
