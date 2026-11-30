@@ -108,11 +108,13 @@ tools/macos/run-native.sh /path/to/your/title/folder
 
 A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
 
-**3. Run into the lit world.** These are the switches today's best picture was taken with:
+**3. Run into the lit world.** The `best` profile holds the switches today's best picture was taken with ([profiles/best.toml](profiles/best.toml)):
 
 ```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool BAREMETAL_PIPELINE_TIMEOUT_S=15 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+tools/macos/run-native.sh --profile best --console series-s --seconds 480 /path/to/your/title/folder
 ```
+
+A `BAREMETAL_*` variable you set yourself wins over the profile. `--profile diagnostic` adds the logs a bug report needs; [docs/switches.md](docs/switches.md) lists every switch and profile.
 
 Expect a black or slow window for the first minutes while shaders compile. The world appears after about 4 minutes.
 

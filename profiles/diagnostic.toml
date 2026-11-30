@@ -1,0 +1,15 @@
+# Traces for a bug report: they log, and leave the picture alone.
+description = "Logs for a bug report: GPU failures, failing system calls, a thread dump at a fault"
+extends = "default"
+
+[switches]
+# Labels command buffers and reports GPU failures.
+TRACE_GPU_FAILS = "1"
+# Logs bridged methods that return a failure.
+TRACE_FAILS = "1"
+# 0: one dump of every title thread at the first int3 or unhandled fault.
+DUMP_THREADS = "0"
+# Per present: the textures drawn, cleared and presented, and dropped work.
+TRACE_TARGETS = true
+# Shader and Metal library cache hits and misses in each 64-frame line.
+TRACE_SHADER_CACHE = true

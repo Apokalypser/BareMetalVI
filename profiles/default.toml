@@ -1,0 +1,7 @@
+# The profile every run uses when it names none (`--profile` or BAREMETAL_PROFILE).
+# A variable set in the environment wins over the profile. docs/switches.md lists the switches.
+description = "What a run needs to draw: graphics pipelines built from the console descriptions"
+
+[switches]
+# Nothing draws without it (the debug-graphics skill); run-native.sh set it before profiles.
+GUESS_GRAPHICS = true

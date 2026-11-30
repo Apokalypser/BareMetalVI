@@ -1,12 +1,13 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] <game folder or .exe>
+# Usage: tools/macos/run-native.sh [--profile NAME] [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] <game folder or .exe>
+#   --profile NAME        switch profile: default, best, diagnostic, profiles/<name>.toml (docs/switches.md)
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
 #   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
-# Extra BAREMETAL_* variables in your environment are passed through
-# (see docs/native-host.md, "Bring-up diagnostics").
+# Extra BAREMETAL_* variables in your environment are passed through and win over the profile
+# (docs/switches.md lists them).
 set -uo pipefail
 
 headless=()
@@ -16,6 +17,10 @@ lifted=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --headless) headless=(--headless); shift ;;
+    --profile)
+      [[ -n "${2:-}" && "$2" != -* ]] || { echo "--profile requires a profile name" >&2; exit 2; }
+      export BAREMETAL_PROFILE="$2"; shift 2 ;;
+    --profile=*) export BAREMETAL_PROFILE="${1#--profile=}"; shift ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
       seconds="$2"; shift 2 ;;
@@ -28,7 +33,7 @@ while [[ $# -gt 0 ]]; do
     --lifted)
       [[ -d "${2:-}" ]] || { echo "--lifted requires the folder of the recompiled title" >&2; exit 2; }
       lifted="$(cd "$2" && pwd)"; shift 2 ;;
-    -h|--help) sed -n 2,10p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,11p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -36,7 +41,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -eq 1 ]] || { sed -n 2,10p "$0"; exit 2; }
+[[ $# -eq 1 ]] || { sed -n 2,11p "$0"; exit 2; }
 
 ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 
@@ -72,9 +77,9 @@ log="$run_dir/baremetal.log"
   [[ -z "$lifted" ]] || echo "# arm64, recompiled title in $lifted"
 } > "$log"
 
-# Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
-export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
-export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
+# The binary applies the switch profile (profiles/default.toml unless --profile or
+# BAREMETAL_PROFILE names another): it turns on BAREMETAL_GUESS_GRAPHICS. The hang watchdog
+# patch (BAREMETAL_NO_HANG_WATCHDOG) is on by default in the binary.
 # Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
 export BAREMETAL_KEYS="${BAREMETAL_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)}"
 echo "Running $exe (console=$console)"

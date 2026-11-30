@@ -66,7 +66,7 @@ pub(crate) type This = *const Object;
 #[repr(C)]
 pub(crate) struct Table<const N: usize> {
     /// What the bridge calls the interface (`list`, `queue`): the
-    /// `BAREMETAL_PROFILE` and traced-call lines print `list!0x230`.
+    /// `BAREMETAL_TRACE_CALL_TIMES` and traced-call lines print `list!0x230`.
     area: &'static str,
     len: usize,
     pub f: [*const (); N],
@@ -513,7 +513,7 @@ mod tests {
     use super::*;
 
     /// The bridge reads each table's length and interface name from its header, whatever its
-    /// size, so traced calls and `BAREMETAL_PROFILE` keys say `device!0x230`, not `d3d12!0x230`.
+    /// size, so traced calls and `BAREMETAL_TRACE_CALL_TIMES` keys say `device!0x230`, not `d3d12!0x230`.
     #[test]
     fn tables_name_their_interface() {
         static SMALL: Table<7> = Table::new("small", [std::ptr::null(); 7]);

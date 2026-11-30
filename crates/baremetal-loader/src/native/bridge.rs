@@ -72,7 +72,7 @@ core::arch::global_asm!(
     "mov [r12 + {in_host_ctx}], r14",
     "mov [r12 + {in_host_rbp}], rbp",
     "mov [r12 + {in_host}], r13",
-    // BAREMETAL_PROFILE: the time stamp counter at entry, for traced stubs.
+    // BAREMETAL_TRACE_CALL_TIMES: the time stamp counter at entry, for traced stubs.
     "test r14, 1",
     "jz 9f",
     "rdtsc",
@@ -313,7 +313,7 @@ struct Traced {
     slot: usize,
     /// An import's symbol (the area is its DLL); those log every call.
     name: &'static str,
-    /// BAREMETAL_PROFILE: calls, total and longest time in the call (TSC ticks).
+    /// BAREMETAL_TRACE_CALL_TIMES: calls, total and longest time in the call (TSC ticks).
     calls: AtomicU64,
     ticks: AtomicU64,
     longest: AtomicU64,
@@ -335,11 +335,11 @@ fn new_traced(area: &'static str, slot: usize, name: &'static str) -> &'static T
     t
 }
 
-/// `BAREMETAL_PROFILE=<seconds>`: every title-to-host call is timed (count, total, longest) and the
+/// `BAREMETAL_TRACE_CALL_TIMES=<seconds>`: every title-to-host call is timed (count, total, longest) and the
 /// table is logged, longest total first, every that many seconds.
 pub(crate) fn profile_seconds() -> Option<u64> {
     static SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SECS.get_or_init(|| baremetal_core::switches::PROFILE.var().ok()?.parse().ok())
+    *SECS.get_or_init(|| baremetal_core::switches::TRACE_CALL_TIMES.var().ok()?.parse().ok())
 }
 
 fn tsc() -> u64 {

@@ -17,6 +17,8 @@ super::switches! {
         "Folder of the user's dump of the title";
     LOG: String = "default level", Host, Stable,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
+    PROFILE: String = "default", Host, Stable,
+        "Switch profile for the run: default, best, diagnostic, profiles/<name>.toml or a .toml path";
     TEST_TITLES: List = "config, else none", Host, Stable,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental,
@@ -83,8 +85,6 @@ super::switches! {
         "0 stops load-time patching of clwb, clflushopt and clzero loops; signal handlers take each trap";
     PEEK: List = "unset", Loader, Diagnostic,
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
-    PROFILE: Int = "unset", Loader, Diagnostic,
-        "Seconds between logs of the 40 title-to-host calls with the longest total time; junk is off";
     RENDER_SCALE: Float = "unset", Loader, Stable,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
     SKIP_TITLE_INT3: List = "unset", Loader, Deprecated,
@@ -97,6 +97,8 @@ super::switches! {
         "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
+    TRACE_CALL_TIMES: Int = "unset", Loader, Diagnostic,
+        "Seconds between logs of the 40 title-to-host calls with the longest total time; junk is off";
     TRACE_FAILS: Enum = "unset", Loader, Diagnostic,
         "Bridged method logging: 0 or unset off, 2 every call, any other value (even empty) negative-eax calls";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic,
