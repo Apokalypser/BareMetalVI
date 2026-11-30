@@ -2567,6 +2567,14 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
     l.list.notes.push((at, format!("kind={kind} n={n} out={outcome:?} sh={sh:?} tg={tg:?} rd={reads:?} wr={writes:?} none={none} topo={}", l.topology)));
 }
 
+/// Pass trace: the draw call's arguments after its `PASS` note (#14 diagnostics).
+fn pass_args(l: &mut MetalList, args: &str) {
+    if pass_on() && let Some((_, n)) = l.list.notes.last_mut() {
+        n.push(' ');
+        n.push_str(args);
+    }
+}
+
 fn pass_note_op(l: &mut MetalList, what: &str, src: Option<usize>, dst: Option<usize>) {
     {
         let mut ks = PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5231,6 +5239,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     }
     with_list(this, |t, l| {
         let made = graphics(t, l, false, false);
+        pass_args(l, &format!("args=[{vertices},{instances},{first},{first_instance}]"));
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         }
@@ -5281,6 +5290,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     with_list(this, |t, l| {
         let one = l.topology == 17 && one_rect_indices(l);
         let made = graphics(t, l, false, one);
+        pass_args(l, &format!("args=[{indices},{instances},{first},{base},{first_instance}]"));
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         }
