@@ -100,7 +100,9 @@ fi
 export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
 export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
 # Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
-export BAREMETAL_KEYS="${BAREMETAL_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)}"
+if [[ -z "${BAREMETAL_KEYS+x}" ]]; then
+  export BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)"
+fi
 export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"
 export BAREMETAL_SETTINGS_BINARY="$bin"
 export BAREMETAL_SETTINGS_ICON_PATH="$settings_dir/AppIcon.icns"

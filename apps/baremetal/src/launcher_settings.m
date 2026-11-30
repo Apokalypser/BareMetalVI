@@ -277,6 +277,7 @@ static NSImage *iconPreview(NSURL *url) {
 @property(strong) NSButton *forgetFolderButton;
 @property(strong) NSPopUpButton *consoleMenu;
 @property(strong) NSSwitch *hudSwitch;
+@property(strong) NSButton *minimalHUDCheckbox;
 @property(strong) NSTextField *logStatus;
 @property(strong) NSButton *openLogButton;
 @property(strong) NSButton *reportButton;
@@ -465,6 +466,7 @@ static NSString *logField(NSString *text, NSString *pattern) {
 static LauncherSettings *embeddedSettings;
 static int runningHUDState = -1;
 static int pendingHUDChange = -1;
+static int pendingHUDMinimalChange = -1;
 #endif
 
 @implementation LauncherSettings
@@ -580,6 +582,8 @@ static int pendingHUDChange = -1;
     if (runningHUDState >= 0) enabled = runningHUDState != 0;
 #endif
     self.hudSwitch.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    self.minimalHUDCheckbox.state = [[self readPreference:@"StatsHUDMinimal"] isEqualToString:@"1"]
+        ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)changeHUDPreference:(NSSwitch *)sender {
@@ -593,11 +597,24 @@ static int pendingHUDChange = -1;
 #endif
 }
 
+- (void)changeHUDMinimalPreference:(NSButton *)sender {
+    BOOL minimal = sender.state == NSControlStateValueOn;
+    if (![self savePreference:@"StatsHUDMinimal" value:minimal ? @"1" : @"0"]) {
+        [self refreshHUDPreference];
+        return;
+    }
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+    pendingHUDMinimalChange = minimal ? 1 : 0;
+#endif
+}
+
 - (NSView *)hudSettings {
     self.hudSwitch = [NSSwitch new];
     self.hudSwitch.target = self;
     self.hudSwitch.action = @selector(changeHUDPreference:);
     self.hudSwitch.accessibilityLabel = @"Show performance overlay";
+    self.minimalHUDCheckbox = [NSButton checkboxWithTitle:@"Minimal HUD" target:self
+                                                  action:@selector(changeHUDMinimalPreference:)];
     [self refreshHUDPreference];
     return settingsSection(@[
         settingsRow(@"Show overlay", verticalStack(@[
@@ -606,7 +623,11 @@ static int pendingHUDChange = -1;
             detailLabel(@"Updates the overlay during play."),
         ], 6)),
         settingsSeparator(),
-        settingsRow(@"Display modes", detailLabel(@"Click the corner of the HUD to switch between compact and expanded views.")),
+        settingsRow(@"Appearance", verticalStack(@[
+            self.minimalHUDCheckbox,
+            detailLabel(@"Shows only the values, without a background."),
+            detailLabel(@"In the standard HUD, click the corner to switch views."),
+        ], 6)),
     ], nil);
 }
 
@@ -1139,6 +1160,12 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
 int bm_settings_take_hud_change(void) {
     int change = pendingHUDChange;
     pendingHUDChange = -1;
+    return change;
+}
+
+int bm_settings_take_hud_minimal_change(void) {
+    int change = pendingHUDMinimalChange;
+    pendingHUDMinimalChange = -1;
     return change;
 }
 

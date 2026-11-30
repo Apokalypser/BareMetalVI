@@ -47,6 +47,7 @@ pub const HEIGHT: usize = 1080;
 /// it returns, or the window is closed (then the process exits). Call on the main thread.
 pub fn run<T: Send + 'static>(
     layer: *mut std::ffi::c_void,
+    engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
     title: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<Option<T>> {
     anyhow::ensure!(
@@ -56,6 +57,9 @@ pub fn run<T: Send + 'static>(
     );
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer) }?;
+    if engagement_menu.is_none() {
+        baremetal_gpu::watch_first_window_drawable();
+    }
     let done: Arc<Mutex<Option<Result<T>>>> = Arc::default();
     let slot = done.clone();
     std::thread::Builder::new()
@@ -66,7 +70,7 @@ pub fn run<T: Send + 'static>(
         })
         .context("starting the title")?;
     // SAFETY: as above.
-    unsafe { event_loop(&window, || done.lock().is_ok_and(|d| d.is_some())) };
+    unsafe { event_loop(&window, engagement_menu, || done.lock().is_ok_and(|d| d.is_some())) };
     let finished = done.lock().unwrap_or_else(|e| e.into_inner()).take();
     match finished {
         Some(result) => result.map(Some),
@@ -617,19 +621,37 @@ impl HudPreference {
 
 unsafe extern "C" {
     fn bm_settings_take_hud_change() -> std::ffi::c_int;
+    fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;
     fn bm_settings_set_hud_state(visible: std::ffi::c_int);
     fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
     fn bm_stats_update(view: *mut AnyObject, fps: f64);
+    fn bm_stats_set_minimal(view: *mut AnyObject, minimal: std::ffi::c_int);
+    fn bm_startup_loading_attach(window: *const AnyObject) -> *mut AnyObject;
+    fn bm_startup_loading_set_hidden(view: *mut AnyObject, hidden: std::ffi::c_int);
+}
+
+fn hud_setting_change(value: std::ffi::c_int) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 /// The content view owns the panel. Keep it when hidden to preserve its display mode.
-unsafe fn set_hud_visible(window: &AnyObject, hud: &mut Option<NonNull<AnyObject>>, visible: bool) {
+unsafe fn set_hud_visible(
+    window: &AnyObject,
+    hud: &mut Option<NonNull<AnyObject>>,
+    visible: bool,
+    minimal: bool,
+) {
     // SAFETY: the caller is on AppKit's main thread and owns the live window.
     unsafe {
         if visible && hud.is_none() {
             *hud = NonNull::new(bm_stats_attach(window));
         }
         if let Some(view) = hud {
+            bm_stats_set_minimal(view.as_ptr(), i32::from(minimal));
             let _: () = msg_send![view.as_ptr(), setHidden: Bool::new(!visible)];
         }
         bm_settings_set_hud_state(i32::from(visible));
@@ -637,7 +659,11 @@ unsafe fn set_hud_visible(window: &AnyObject, hud: &mut Option<NonNull<AnyObject
 }
 
 /// Runs the loop until `finished`, or the window is gone.
-unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
+unsafe fn event_loop(
+    window: &AnyObject,
+    mut engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
+    finished: impl Fn() -> bool,
+) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
     let mut stats = FrameStats::default();
     // SAFETY: the window's content view hosts our layer (`open`).
@@ -645,14 +671,21 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
         let view: *mut AnyObject = msg_send![window, contentView];
         msg_send![view, layer]
     };
-    let mut hud_preference = HudPreference::new(
-        std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from),
-        Instant::now(),
+    let now = Instant::now();
+    let mut next_menu_check = now;
+    let hud_path = std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from);
+    let mut minimal_preference = HudPreference::new(
+        hud_path.as_ref().map(|path| path.with_file_name("StatsHUDMinimal")),
+        now,
     );
+    let mut hud_preference = HudPreference::new(hud_path, now);
     let mut hud_visible = baremetal_core::env_flag("BAREMETAL_STATS_HUD", hud_preference.saved);
+    let mut hud_minimal = minimal_preference.saved;
     let mut hud = None;
     // SAFETY: the live window and its retained content view own the HUD throughout this loop.
-    unsafe { set_hud_visible(window, &mut hud, hud_visible) };
+    unsafe { set_hud_visible(window, &mut hud, hud_visible, hud_minimal) };
+    // SAFETY: AppKit owns the indicator as a subview of the game's window.
+    let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
     loop {
         let go_on = autoreleasepool(|_| {
@@ -673,16 +706,14 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     let _: () = msg_send![app, sendEvent: event];
                 }
                 let now = Instant::now();
-                let local_change = match bm_settings_take_hud_change() {
-                    0 => Some(false),
-                    1 => Some(true),
-                    _ => None,
-                };
-                if let Some(visible) = hud_preference.change(now, local_change)
-                    && visible != hud_visible
-                {
+                let local_change = hud_setting_change(bm_settings_take_hud_change());
+                let minimal_change = hud_setting_change(bm_settings_take_hud_minimal_change());
+                let visible = hud_preference.change(now, local_change).unwrap_or(hud_visible);
+                let minimal = minimal_preference.change(now, minimal_change).unwrap_or(hud_minimal);
+                if visible != hud_visible || minimal != hud_minimal {
                     hud_visible = visible;
-                    set_hud_visible(window, &mut hud, visible);
+                    hud_minimal = minimal;
+                    set_hud_visible(window, &mut hud, visible, minimal);
                 }
                 let sample = stats.sample(now, baremetal_gpu::native::frame_stats);
                 if let (true, Some(view), Some(sample)) = (hud_visible, hud, &sample) {
@@ -702,7 +733,34 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
                 baremetal_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
-                match (crate::warm::PROGRESS.shown(), layer.as_ref()) {
+                let prewarm = crate::warm::PROGRESS.shown();
+                if let Some(indicator) = startup_loading {
+                    if now >= next_menu_check
+                        && prewarm.is_none()
+                        && let Some((base, menu)) = engagement_menu
+                    {
+                        next_menu_check = now + Duration::from_millis(100);
+                        if menu.is_engaged(base, |address| {
+                            let mut bytes = [0; size_of::<usize>()];
+                            baremetal_gpu::native::safe_read(address as *const u8, &mut bytes)
+                                .then(|| usize::from_le_bytes(bytes))
+                        }) {
+                            engagement_menu = None;
+                            baremetal_gpu::watch_first_window_drawable();
+                            tracing::debug!("startup: engagement menu is interactive");
+                        }
+                    }
+                    let presented = engagement_menu.is_none()
+                        && baremetal_gpu::first_window_drawable_presented();
+                    let preparing_shaders = prewarm.is_some() && !layer.is_null();
+                    bm_startup_loading_set_hidden(indicator.as_ptr(), i32::from(presented || preparing_shaders));
+                    if presented {
+                        let _: () = msg_send![indicator.as_ptr(), removeFromSuperview];
+                        startup_loading = None;
+                        tracing::debug!("startup: first Metal drawable displayed, hiding loading indicator");
+                    }
+                }
+                match (prewarm, layer.as_ref()) {
                     // Ten times a second: the counts change thousands of times.
                     (Some((text, fraction)), Some(layer)) => {
                         if bar.as_ref().is_none_or(|b| b.1.elapsed().as_millis() >= 100) {

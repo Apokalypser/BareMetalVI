@@ -5,6 +5,7 @@
 
 extern void *bm_stats_attach(NSWindow *window);
 extern void bm_stats_update(void *hud, double fps);
+extern void bm_stats_set_minimal(void *hud, int minimal);
 
 int main(void) {
     @autoreleasepool {
@@ -38,6 +39,32 @@ int main(void) {
             [corner performClick:nil];
             [window setContentSize:NSMakeSize(640, 480)];
         }
+
+        // The loop leaves the standard HUD in compact mode.
+        bm_stats_set_minimal((__bridge void *)hud, 1);
+        bm_stats_update((__bridge void *)hud, 29.75);
+        [content layoutSubtreeIfNeeded];
+        assert(corner.hidden && NSHeight(hud.frame) == 22);
+        assert([hud hitTest:[hud convertPoint:NSMakePoint(5, 5) toView:content]] == nil);
+        assert([[(NSAttributedString *)[hud valueForKey:@"frames"] string] isEqualToString:@"29.8 FPS"]);
+        assert(![[(NSAttributedString *)[hud valueForKey:@"ram"] string] containsString:@"/"]);
+
+        NSBitmapImageRep *minimal = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:ceil(NSWidth(hud.bounds)) pixelsHigh:22
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+            bytesPerRow:0 bitsPerPixel:0];
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:minimal];
+        [NSColor.clearColor setFill];
+        NSRectFillUsingOperation(hud.bounds, NSCompositingOperationCopy);
+        [hud drawRect:hud.bounds];
+        [NSGraphicsContext restoreGraphicsState];
+        assert([minimal colorAtX:0 y:0].alphaComponent == 0);
+
+        bm_stats_set_minimal((__bridge void *)hud, 0);
+        [content layoutSubtreeIfNeeded];
+        assert(!corner.hidden && NSHeight(hud.frame) == 46);
+        assert([corner.accessibilityLabel isEqualToString:@"Expand statistics"]);
     }
     return 0;
 }
