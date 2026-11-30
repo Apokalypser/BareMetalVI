@@ -15,6 +15,18 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
 extern __thread u64 rt_resume_va;
+
+/* Whether on/off switch `name` is on, by the rule of the Rust registry (baremetal_core::switches):
+ * 1, true or on is on; unset, empty, 0, false, off or anything else is off. Case and surrounding
+ * spaces do not matter. */
+static int rt_switch_on(const char *name) {
+  const char *v = getenv(name);
+  if (!v) return 0;
+  while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r') v++;
+  size_t n = strlen(v);
+  while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\n' || v[n - 1] == '\r')) n--;
+  return (n == 1 && v[0] == '1') || (n == 4 && strncasecmp(v, "true", 4) == 0) || (n == 2 && strncasecmp(v, "on", 2) == 0);
+}
 void rt_trap(const char *why) {
   if (rt_resume_va) fprintf(stderr, "rt_trap: last resume address %#llx\n", (unsigned long long)rt_resume_va);
   /* Which lifted function trapped: its symbol (f_<rva> or fb_<rva>) and the image it is in. */
@@ -23,7 +35,7 @@ void rt_trap(const char *why) {
     fprintf(stderr, "rt_trap: %s (in %s, %s)\n", why, di.dli_sname, di.dli_fname ? di.dli_fname : "?");
   else fprintf(stderr, "rt_trap: %s\n", why);
   /* BAREMETAL_TRAP_TLS=1: also the thread's TLS array (its first two slots and the first one's epoch). */
-  if (getenv("BAREMETAL_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
+  if (rt_switch_on("BAREMETAL_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
   abort();
 }
 
@@ -138,11 +150,11 @@ static void import_call(Cpu *c, const RtImport *m) {
   const RtImport *saved_imp = rt_cur_imp;
   rt_cur = c;
   rt_cur_imp = m;
-  /* BAREMETAL_TRACE_IMPORTS=1 (the switch the Rosetta path's bridge reads, `0` off as there): one line per import
+  /* BAREMETAL_TRACE_IMPORTS=1 (the switch the Rosetta path's bridge reads, by the same rule): one line per import
    * call (thread, name, the first four integer arguments, and the result below), the sequence to compare against
    * another host. */
   static int trace = -1;
-  if (trace < 0) { const char *v = getenv("BAREMETAL_TRACE_IMPORTS"); trace = v && strcmp(v, "0") != 0; }
+  if (trace < 0) trace = rt_switch_on("BAREMETAL_TRACE_IMPORTS");
   if (trace) {
     uint64_t tid; pthread_threadid_np(0, &tid);
     fprintf(stderr, "imp t%llu %s(%llx,%llx,%llx,%llx)\n", (unsigned long long)tid, m->name, (unsigned long long)c->r[1], (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);

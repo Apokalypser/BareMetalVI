@@ -109,6 +109,8 @@ super::switches! {
         "<d|p><hex rva>[,<seconds>]: logs the structure's first 32 words when they change, every 5 s by default";
     TRACE_SPIN: Int = "unset", Loader, Diagnostic,
         "Sample interval in ms to find title threads stuck in known spin sites; 0 or junk means 1000";
+    TRAP_TLS: Bool = "off", Loader, Diagnostic,
+        "Arm64 recompiled path: a trap in lifted code also logs the thread's TLS array (read in rt_host.c)";
     TRAP_WRITES: List = "unset", Loader, Diagnostic,
         "<hex page>,<hex address>,...: keeps the page read-only and logs title writes to the listed addresses";
     UPSCALER: Enum = "unset", Loader, Stable,
