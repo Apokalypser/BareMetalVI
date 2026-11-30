@@ -1518,7 +1518,7 @@ fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
     waiting.dispatch(1, 1, 1).unwrap();
     use baremetal_metal::backend::ComputeBackend;
     let backend = &t.host.backend;
-    let (q, gate, done) = (backend.create_queue().unwrap(), backend.create_fence(0).unwrap(), backend.create_fence(0).unwrap());
+    let (q, gate, done) = (backend.create_queue().unwrap(), std::rc::Rc::new(backend.create_fence(0).unwrap()), backend.create_fence(0).unwrap());
     t.host.execute(&q, &[&waiting], &[(&gate, 1)], &[(&done, 1)]).unwrap();
 
     // Dispatches of memory no pool shows (nothing written), each after VA_A moved in the pool.
@@ -1618,7 +1618,7 @@ fn a_page_table_lasts_until_the_gpu_ran_the_draw_submitted_with_it() {
     let waiting = described_memory_draw(&pipe, &color);
     use baremetal_metal::backend::ComputeBackend;
     let backend = &t.host.backend;
-    let (q, gate, done) = (backend.create_queue().unwrap(), backend.create_fence(0).unwrap(), backend.create_fence(0).unwrap());
+    let (q, gate, done) = (backend.create_queue().unwrap(), std::rc::Rc::new(backend.create_fence(0).unwrap()), backend.create_fence(0).unwrap());
     t.host.execute(&q, &[&waiting], &[(&gate, 1)], &[(&done, 1)]).unwrap();
     // Draws into another target, each after VA_A moved in the pool (to bytes of other values).
     for k in 0..12 {

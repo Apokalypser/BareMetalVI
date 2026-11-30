@@ -310,6 +310,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     failed: std::cell::Cell<u64>,
     /// Passes handed to the backend.
     passes: std::cell::Cell<u64>,
+    /// The value writes of submissions that never committed and waited for a fence value not yet
+    /// reached, oldest first ([`Self::pay_held_fills`]).
+    held_fills: RefCell<std::collections::VecDeque<HeldFills<B>>>,
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     typed_views: std::cell::Cell<u64>,
     /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
@@ -477,6 +480,15 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
             heap_ranges: self.heap_ranges,
         }
     }
+}
+
+/// The fills of a submission that never committed, held on the CPU until every fence it waited
+/// for reaches its value (#484).
+struct HeldFills<B: GraphicsBackend> {
+    waits: Vec<(Rc<B::Fence>, u64)>,
+    /// Title address, length and byte value of each fill, in queue order. The address is
+    /// resolved again when the fill is paid: the title may have unmapped it meanwhile.
+    fills: Vec<(u64, usize, u8)>,
 }
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
@@ -732,6 +744,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cleared: std::cell::Cell::new(0),
             failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
+            held_fills: RefCell::default(),
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
@@ -4934,13 +4947,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         queue: &B::Queue,
         lists: &[&NativeList<B>],
-        waits: &[(&B::Fence, u64)],
+        waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
+        self.pay_held_fills();
         self.refresh_spans();
         self.flush_twin_remirror();
         #[cfg(target_os = "macos")]
@@ -5489,10 +5503,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
+        let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
-                waits,
+                waits: &gpu_waits,
                 passes: &passes,
                 signals,
             },
@@ -5515,32 +5530,74 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
         //
         // A submission that never committed lost every pass, and no GPU work of its is in
-        // flight: its fills are paid here on the CPU. Pass `n` is group `n` below.
+        // flight: its fills are paid on the CPU. They still come after the fence values the
+        // submission waited for (#484): while one is not reached, the fills are held and paid by
+        // [`Self::pay_held_fills`] once it is. A later lost submission behind held fills is held
+        // too, so the fills keep their order. Pass `n` is group `n` below.
         if let Err(f) = &submitted
             && !f.committed
         {
-            let mut paid = 0usize;
+            let mut fills = Vec::new();
             for group in &groups {
                 let Group::Blit(a, b) = group else { continue };
-                for k in *a..*b {
-                    if let Cmd::Fill { len, value, .. } = cmds[k] {
-                        let (_, ptr) = &preps[k].blit[0];
-                        // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
-                        unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
-                        paid += 1;
+                for cmd in &cmds[*a..*b] {
+                    if let Cmd::Fill { dst, len, value } = cmd {
+                        fills.push((*dst, *len, *value));
                     }
                 }
             }
-            if paid > 0 {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            if !fills.is_empty() {
+                let paid = fills.len();
+                self.held_fills.borrow_mut().push_back(HeldFills {
+                    waits: waits.iter().map(|(f, v)| (Rc::clone(f), *v)).collect(),
+                    fills,
+                });
+                let (_, left) = self.pay_held_fills();
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
                 });
-                tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
+                if left == 0 {
+                    tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
+                } else {
+                    tracing::debug!(
+                        "native host holds {paid} value writes of a submission that never committed until its waits are reached ({left} submissions held): {f}"
+                    );
+                }
             }
         }
         submitted.map_err(|e| e.to_string())
+    }
+
+    /// Pays the held fills of submissions that never committed ([`Self::execute`]) whose waits
+    /// are now reached, oldest first, and stops at the first whose waits are not. Returns how
+    /// many submissions' fills it paid and how many are still held.
+    pub fn pay_held_fills(&self) -> (usize, usize) {
+        let mut held = self.held_fills.borrow_mut();
+        let mut paid = 0;
+        while let Some(front) = held.front() {
+            if !front.waits.iter().all(|(f, v)| self.backend.completed(f) >= *v) {
+                break;
+            }
+            let front = held.pop_front().expect("front exists");
+            for &(dst, len, value) in &front.fills {
+                match self.resolve_or_alias(dst, len as u64) {
+                    // SAFETY: the range lies inside title memory mapped now: it resolved.
+                    Ok((_buffer, ptr)) => unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) },
+                    Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
+                }
+            }
+            paid += 1;
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+        (paid, held.len())
+    }
+
+    /// Whether fills of a submission that never committed wait for a fence value.
+    pub fn holds_fills(&self) -> bool {
+        !self.held_fills.borrow().is_empty()
     }
 }
 
