@@ -15,7 +15,7 @@
                                          baremetal-hle ── host Windows (shared APIs)
                                             │ D3D12.X
                                             ▼
-                                         baremetal-gpu ─► host D3D12
+                                         baremetal-gpu ─► Metal (native host)
                                             │ shaders at pipeline creation
                                             ▼
                                          baremetal-shader ◄─► cache_dir
@@ -24,11 +24,7 @@
 Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files (`baremetal translate --cache`) is
-only a warm-up: it fills the same cache, under the same key. With
-`--pipelines` it also makes the host pipelines of the title's shader pack
-into the pipeline library, from the creation streams the engine would pass
-(`baremetal-game` builds them, `baremetal-gpu` reads them as it reads the
-title's), so a run finds them under the names it gives them itself.
+only a warm-up: it fills the same cache, under the same key.
 
 ## Crates
 
@@ -38,7 +34,7 @@ title's), so a run finds them under the names it gives them itself.
 | `baremetal-pe` | read-only PE32+ and import-library analysis |
 | `baremetal-loader` | prepare, map, bind and start the title image |
 | `baremetal-hle` | console API implementations, host pass-through policy |
-| `baremetal-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
+| `baremetal-gpu` | D3D12.X objects, command lists and GPU memory → the native host (Metal) |
 | `baremetal-shader` | Xbox shader containers → host shaders |
 | `baremetal-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `baremetal-pipeline` | converter trait, content-addressed cache |

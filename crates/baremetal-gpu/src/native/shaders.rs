@@ -73,7 +73,6 @@ fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
     })
 }
 
-
 /// Whether 64-bit image atomics run under lock words (`emit`, "Atomic locks"): on a GPU without
 /// them (Apple7, #117). `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides. Part of the options, so of
 /// the shader cache key.

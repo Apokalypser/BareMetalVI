@@ -59,9 +59,6 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     baremetal_hle::modules::lifecycle::wait_for_previous();
     let cfg = baremetal_core::Config::load()?;
-    // Before the import registry is first used: it holds the module only
-    // when the host's FidelityFX serves.
-    baremetal_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = baremetal_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -87,7 +84,6 @@ pub fn run(
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
-    baremetal_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = baremetal_loader::load(&prepared, &images)?;
     // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
     drop(prepared);
@@ -99,7 +95,7 @@ pub fn run(
         image.info().image_base
     );
     // Masked stores redone as plain stores Rosetta can resume, so fault
-    // tracking (`BAREMETAL_FAULT_TRACKING=1`) can run under Rosetta (#50).
+    // tracking (of the retired D3D12 host) could run under Rosetta (#50).
     if let (Some(which), Some(original)) = (patching, original) {
         let wanted = baremetal_loader::masked::wanted_from(Some(&which));
         let n = baremetal_loader::masked::patch(image.base() as u64, image.info(), &original, wanted);

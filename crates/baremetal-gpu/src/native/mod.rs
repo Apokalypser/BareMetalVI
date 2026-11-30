@@ -1,11 +1,9 @@
 //! The native host: baremetal-gpu's work for a host GPU API reached through `baremetal_backend`'s
-//! traits instead of `windows::Win32::Graphics::Direct3D12`. Platform neutral and generic over the
-//! backend, so it builds (and is linted) on the Windows target too; on macOS it is instantiated with
-//! `baremetal_metal::metal::Metal` ([`Host`]). The D3D12 host (`host.rs`, `draw.rs`, ...) is untouched.
+//! traits. Platform neutral and generic over the backend, so it builds (and is linted) on the
+//! Windows target too; on macOS it is instantiated with `baremetal_metal::metal::Metal` ([`Host`]).
 //!
-//! Module selection is by `cfg`, not at run time: `crate::host` and everything under it exist only
-//! with `cfg(windows)`, and this module is what a macOS build links the title-facing objects
-//! (`list.rs`, `queue.rs`, `fence.rs`) to.
+//! Module selection is by `cfg`, not at run time: this module is what a macOS build links the
+//! title-facing objects (`list.rs`, `queue.rs`, `fence.rs`) to; elsewhere they run without a GPU.
 //!
 //! [`memory`] title memory as zero-copy pools (no shadow, watch or copy-back), [`descriptors`]
 //! the title's views for the backend, [`list`] a command list, [`host`] queues, pipelines, heaps and
@@ -92,11 +90,7 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
         };
         r == 0 && got == out.len() as u64
     }
-    #[cfg(windows)]
-    {
-        crate::host::read_into(at, out)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (at, out);
         false

@@ -13,13 +13,8 @@ mod inspect;
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
-#[cfg(windows)]
-mod prebuild;
 mod run;
 mod shader;
-#[cfg(windows)]
-mod translate;
-#[cfg(not(windows))]
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;
@@ -282,11 +277,6 @@ fn stop_gpu_on_signals() {
     }
 }
 
-/// Diagnostics: the heap bytes Rust code holds, for the statistics.
-#[cfg(all(windows, feature = "diagnostics"))]
-#[global_allocator]
-static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
-
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
 /// is set, so older scripts and notes keep working, and each one warns with the new name.
 fn old_switch_names() {
@@ -354,10 +344,6 @@ fn main() -> Result<()> {
             cache: true,
             ..
         } => {
-            #[cfg(windows)]
-            {
-                translate::warm(paths, jobs, pipelines)
-            }
             // The native host's warm-up goes from the containers earlier runs
             // kept, and its Metal libraries and pipelines are made in the run.
             #[cfg(target_os = "macos")]
@@ -369,7 +355,7 @@ fn main() -> Result<()> {
                 );
                 warm::native(jobs)
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             {
                 anyhow::ensure!(!pipelines, "pipeline warm-up needs a Windows host");
                 translate_native::run(paths, false, jobs, true)
@@ -385,25 +371,17 @@ fn main() -> Result<()> {
             mesh_pairs,
             sets,
         } => {
-            #[cfg(windows)]
-            {
-                anyhow::ensure!(mesh_pairs.is_none() && sets.is_none(), "--mesh-pairs and --sets are for the native host");
-                translate::run(paths, validate, pipelines, list, jobs)
+            if let Some(pairs) = mesh_pairs {
+                return translate_native::mesh_pairs(&pairs, paths);
             }
-            #[cfg(not(windows))]
-            {
-                if let Some(pairs) = mesh_pairs {
-                    return translate_native::mesh_pairs(&pairs, paths);
-                }
-                #[cfg(target_os = "macos")]
-                if let Some(sets) = sets {
-                    return translate_native::sets(&sets, paths);
-                }
-                #[cfg(not(target_os = "macos"))]
-                anyhow::ensure!(sets.is_none(), "--sets needs Metal");
-                anyhow::ensure!(!validate && !pipelines, "DXIL validation and pipeline checks need a Windows host");
-                translate_native::run(paths, list, jobs, false)
+            #[cfg(target_os = "macos")]
+            if let Some(sets) = sets {
+                return translate_native::sets(&sets, paths);
             }
+            #[cfg(not(target_os = "macos"))]
+            anyhow::ensure!(sets.is_none(), "--sets needs Metal");
+            anyhow::ensure!(!validate && !pipelines, "DXIL validation and pipeline checks need a Windows host");
+            translate_native::run(paths, list, jobs, false)
         }
         Command::Run {
             exe,

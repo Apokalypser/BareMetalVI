@@ -1,10 +1,11 @@
-//! D3D12.X on host D3D12.
+//! D3D12.X on the native host.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
 //! calls the list's method otherwise. Our lists keep the limits at zero, so
-//! every command arrives here as a call, to be run on host D3D12. The
-//! title's GPU addresses are CPU addresses (console memory is unified).
+//! every command arrives here as a call, to be run by the [`native`] host
+//! (Metal on macOS; elsewhere the title-facing objects run without a GPU).
+//! The title's GPU addresses are CPU addresses (console memory is unified).
 //!
 //! [`device`] is the device object titles create, [`dxgi`] its adapter side,
 //! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
@@ -12,52 +13,26 @@
 //! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
 //! [`signature`] command signatures, [`pipeline`] pipeline states,
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees, `external` host
-//! libraries recording into title lists. Planned:
+//! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-mod bindless;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
 pub mod clock;
-#[cfg(windows)]
-#[cfg(windows)]
-mod composite;
-#[cfg(windows)]
-mod compute;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
 pub mod descriptor;
 pub mod device;
-#[cfg(windows)]
-mod draw;
 pub mod dxgi;
-#[cfg(windows)]
-pub mod external;
 pub mod fence;
 pub mod frame;
 mod hold;
-#[cfg(windows)]
-mod host;
-#[cfg(windows)]
-mod indirect;
 pub mod kit;
 mod linked_cache;
 pub mod list;
-#[cfg(windows)]
-mod memory;
 pub mod object;
 pub mod pipeline;
-#[cfg(windows)]
-mod placement;
-#[cfg(windows)]
-mod primitive;
 pub mod query;
 pub mod queue;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 mod ranges;
 pub mod resource;
 pub mod root;
@@ -68,25 +43,11 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(target_os = "macos")]
 mod prewarm;
-#[cfg(windows)]
-mod shadow;
 pub mod signature;
 #[cfg(target_os = "macos")]
 mod variant;
 pub mod native;
-#[cfg(windows)]
-mod tdr;
-#[cfg(windows)]
-mod texture;
-#[cfg(windows)]
-mod twin;
-#[cfg(windows)]
-mod watch;
 
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use copystat::CountingAlloc;
-#[cfg(windows)]
-pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
@@ -98,11 +59,6 @@ pub use baremetal_metal::save_pipeline_archives;
 /// The window's visibility, for its presents (`baremetal_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::present::set_window_hidden;
-#[cfg(windows)]
-pub use watch::{
-    Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,
-    writing as kernel_will_write,
-};
 
 /// A whole file, read without asking for its size or other metadata.
 /// `std::fs::read` and `read_to_end` call `File::metadata()`, which Wine

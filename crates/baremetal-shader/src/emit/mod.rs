@@ -239,7 +239,7 @@ pub use mesh::{
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod flow_tests;
-#[cfg(all(windows, any(test, feature = "host")))]
+#[cfg(all(windows, test))]
 pub mod host;
 mod lockstep;
 #[cfg(test)]
