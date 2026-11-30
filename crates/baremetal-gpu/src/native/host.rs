@@ -309,8 +309,12 @@ fn watch_asset_zeroing(name: &str, root: u64) {
     const SPAN: u64 = 1 << 20;
     const STEP: u64 = 256;
     const SAMPLES: usize = (SPAN / STEP) as usize;
-    // Per root: the frame last sampled, and which samples read non-zero then.
-    static SEEN: std::sync::Mutex<Option<HashMap<u64, (u64, Vec<bool>)>>> = std::sync::Mutex::new(None);
+    /// A sample must have held the same non-zero bytes this many sampled frames: static
+    /// geometry, not the dynamic data a MiB around an asset also holds.
+    const STABLE: u32 = 60;
+    // Per root: the frame last sampled, and per sample its bytes and how many samplings they held.
+    type Samples = Vec<([u8; 16], u32)>;
+    static SEEN: std::sync::Mutex<Option<HashMap<u64, (u64, Samples)>>> = std::sync::Mutex::new(None);
     static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let frame = crate::frame::current();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -332,26 +336,34 @@ fn watch_asset_zeroing(name: &str, root: u64) {
         let ranges: Vec<(usize, usize)> = roots.iter().take(baremetal_platform::watch::RANGES).map(|&r| (r as usize, (r + SPAN) as usize)).collect();
         baremetal_platform::watch::watch(&ranges);
     }
-    let mut now = vec![false; SAMPLES];
-    for (i, n) in now.iter_mut().enumerate() {
+    let was = seen.remove(&root);
+    let mut now: Samples = Vec::with_capacity(SAMPLES);
+    let mut zeroed: Vec<u64> = Vec::new();
+    for i in 0..SAMPLES {
         let mut b = [0u8; 16];
-        if super::safe_read((root + i as u64 * STEP) as *const u8, &mut b) {
-            *n = b.iter().any(|&x| x != 0);
+        if !super::safe_read((root + i as u64 * STEP) as *const u8, &mut b) {
+            b = [0; 16];
         }
+        let (held, before) = match &was {
+            Some((_, w)) => (w[i].1, w[i].0),
+            None => (0, b),
+        };
+        let stable = if before == b { held.saturating_add(1) } else { 0 };
+        if before != b && held >= STABLE && before.iter().any(|&x| x != 0) && b.iter().all(|&x| x == 0) {
+            zeroed.push(i as u64 * STEP);
+        }
+        now.push((b, stable));
     }
-    if let Some((was_frame, was)) = seen.get(&root) {
-        for (i, (&before, &after)) in was.iter().zip(&now).enumerate() {
-            if before && !after && LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
-                let at = root + i as u64 * STEP;
-                let sites = if sites_on {
-                    let (all, overflow) = baremetal_platform::watch::sites();
-                    format!("{:x?} overflow {overflow}", &all[..all.len().min(16)])
-                } else {
-                    String::new()
-                };
-                tracing::warn!(program = name, root = format!("{root:#x}"), offset = format!("{:#x}", i as u64 * STEP), from_frame = was_frame, to_frame = frame, writes = %crate::write_log::around(at, 16), sites, "asset bytes went from non-zero to zero");
-            }
-        }
+    if !zeroed.is_empty() && LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+        let from = was.as_ref().map_or(0, |w| w.0);
+        let sites = if sites_on {
+            let (all, overflow) = baremetal_platform::watch::sites();
+            format!("{:x?} overflow {overflow}", &all[..all.len().min(16)])
+        } else {
+            String::new()
+        };
+        let first = root + zeroed[0];
+        tracing::warn!(program = name, root = format!("{root:#x}"), offsets = ?zeroed.iter().take(12).map(|o| format!("{o:#x}")).collect::<Vec<_>>(), samples = zeroed.len(), from_frame = from, to_frame = frame, writes = %crate::write_log::around(first, 16), sites, "stable asset bytes went to zero");
     }
     seen.insert(root, (frame, now));
 }
