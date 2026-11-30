@@ -1510,11 +1510,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
             }
+            // Unordered-access buffer views: does the pool location the entry's GPU address shows
+            // still hold the title address the record names? A write through an entry whose title
+            // pages moved under an unchanged record lands on whatever the old pool page holds now.
+            let (mut uavs, mut uav_moved) = (0u64, 0u64);
+            let mut uav_first: Vec<String> = Vec::new();
+            {
+                let (_, maps) = self.memory.mappings();
+                let mut pools: HashMap<usize, (usize, usize)> = HashMap::new();
+                for (_, _, info, _) in &maps {
+                    pools.insert(info.id, (info.base, info.len));
+                }
+                let ranges: Vec<(u64, u64, usize)> = self
+                    .buffers
+                    .borrow()
+                    .iter()
+                    .filter_map(|(id, buf)| {
+                        let &(base, len) = pools.get(id)?;
+                        Some((self.backend.gpu_address(buf, base as *const u8), len as u64, base))
+                    })
+                    .collect();
+                let resources = self.resources.borrow();
+                for (index, stamp) in h.mirrored.borrow().iter() {
+                    let Some(view) = crate::descriptor::view_record(stamp.record) else { continue };
+                    let uav = matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
+                    if !uav {
+                        continue;
+                    }
+                    let Some(Decoded::Buffer { addr, size, .. }) = decode(&view, &resources) else { continue };
+                    if addr == 0 || size == 0 {
+                        continue;
+                    }
+                    let Some(words) = self.backend.entry_words(&h.heap, index) else { continue };
+                    let gpu = words[0];
+                    let Some(&(g0, _, base)) = ranges.iter().find(|&&(g0, len, _)| gpu >= g0 && gpu < g0 + len) else { continue };
+                    uavs += 1;
+                    let stored = base as u64 + (gpu - g0);
+                    let now = self.memory.resolve(addr, 1).map(|(_, p)| p as u64);
+                    if now != Some(stored) {
+                        uav_moved += 1;
+                        if uav_first.len() < 6 {
+                            uav_first.push(format!("{index}:{addr:#x}+{size:#x}:stored {stored:#x} now {:?}", now.map(|p| format!("{p:#x}"))));
+                        }
+                    }
+                }
+            }
             let pending = h.pending_mirror.borrow().len();
             let total: u64 = stale.values().sum();
             let mut by: Vec<(&str, u64)> = stale.into_iter().collect();
             by.sort_unstable();
-            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, ?aged, pending, ?first, followed, moved, ?moved_first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
+            tracing::info!(heap = format!("{:#x}", h.start), frame = crate::frame::current(), mirrored, stale = total, ?by, ?aged, pending, ?first, followed, moved, ?moved_first, uavs, uav_moved, ?uav_first, ms = started.elapsed().as_millis() as u64, "heap mirrors against the title's records");
         }
     }
 

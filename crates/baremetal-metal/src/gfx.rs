@@ -944,6 +944,15 @@ fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: 
     count
 }
 
+/// The three words heap entry `index` holds now (diagnostics), or `None` out of range.
+pub(crate) fn entry_words(heap: &Heap, index: usize) -> Option<[u64; 3]> {
+    if index >= heap.count {
+        return None;
+    }
+    // SAFETY: the index is inside the shared heap; a plain read of three words.
+    Some(unsafe { heap.buf.contents().as_ptr().cast::<u64>().add(index * ENTRY / 8).cast::<[u64; 3]>().read_volatile() })
+}
+
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);

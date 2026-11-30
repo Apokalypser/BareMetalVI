@@ -1006,6 +1006,10 @@ impl ComputeBackend for Metal {
         Ok(())
     }
 
+    fn entry_words(&self, heap: &crate::gfx::Heap, index: usize) -> Option<[u64; 3]> {
+        crate::gfx::entry_words(heap, index)
+    }
+
     fn gpu_address(&self, b: &Buffer, title: *const u8) -> u64 {
         let mut gpu = b.gpu.get();
         if gpu == 0 {

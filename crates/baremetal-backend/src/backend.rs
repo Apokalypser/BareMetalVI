@@ -199,6 +199,11 @@ pub trait ComputeBackend {
     }
     /// The GPU address of a title address inside `buffer` (`gpu = title + delta`).
     fn gpu_address(&self, buffer: &Self::Buffer, title: *const u8) -> u64;
+    /// The words a resource heap entry holds now (diagnostics: what the GPU will read), where the
+    /// backend can tell.
+    fn entry_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
+        None
+    }
     /// DXIL container (`baremetal_shader::emit` output) to a compute pipeline.
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Self::Pipeline, String>;
     /// The same for DXIL without a root signature, laid out as `layout` says.
