@@ -358,12 +358,13 @@ struct Wordmark: View {
 /// The big pill: gradient fill, bold italic label, a glow that breathes on hover, darker pressed.
 struct NeonPillStyle: ButtonStyle {
     var colors: [Color]
+    var ink: Color = .white
     var glow: Color
     var hovering: Bool
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(.white)
+            .foregroundStyle(ink)
             .background {
                 Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
                     .brightness(configuration.isPressed ? -0.12 : 0)
