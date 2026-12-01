@@ -87,6 +87,9 @@ test_invalid_run_options() {
     [[ "$rc" == 2 ]] || fail "expected status 2 for missing $option value, got $rc"
     contains "$option"
   done
+  run_script run-native.sh --settings "$input"
+  [[ "$rc" == 2 ]] || fail "expected status 2 for --settings with a game path"
+  contains '--settings takes no game path'
   [[ ! -e "$RECORD" && ! -e "$repo/runs" ]] || fail "invalid option reached launcher setup"
 }
 test_decimal_seconds() {
@@ -315,13 +318,242 @@ UPDATED
   fi
 }
 
+test_launcher_icon_settings() {
+  local work="$(dirname "$repo")"
+  local mach="$work/fake target/baremetal"
+  local bundle="$(dirname "$mach")/baremetal.app"
+  local icon="$bundle/Contents/Resources/AppIcon.icns"
+  local saved="$HOME/Library/Application Support/BareMetalVI/AppIcon.icns"
+  local generic="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns"
+  mkdir -p "$(dirname "$mach")"
+  mkdir -p "$repo/apps/baremetal/src"
+  cp "$scripts/../../apps/baremetal/src/launcher_settings.m" "$repo/apps/baremetal/src/"
+  cp /usr/bin/true "$mach"
+
+  xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework ImageIO \
+    -framework GameController -framework UniformTypeIdentifiers \
+    "$scripts/../../apps/baremetal/src/launcher_settings.m" \
+    -o "$work/settings"
+  /usr/bin/sips -s format png -z 40 80 "$generic" --out "$work/custom.png" > /dev/null
+  "$work/settings" --convert-icon "$work/custom.png" "$work/converted.icns"
+  "$work/settings" --convert-icon "$generic" "$work/imported.icns"
+  "$work/settings" --convert-icon "$work/imported.icns" "$work/reimported.icns"
+  cmp "$work/imported.icns" "$work/reimported.icns" || fail "reimport changed the rounded icon"
+  [[ $(/usr/bin/xattr -p org.baremetalvi.rounded-icon "$work/imported.icns") == 1 ]] ||
+    fail "ICNS import did not pass through the rounded icon converter"
+
+  mkdir -p "$(dirname "$saved")"
+  cp "$generic" "$saved"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$work/imported.icns" "$icon" || fail "legacy icon was not rounded on launch"
+  cmp "$generic" "$saved" || fail "masking replaced the legacy preference's original file"
+
+  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$mach"
+  [[ "$rc" == 0 ]] || fail "could not apply the PNG-derived icon"
+  cmp "$saved" "$icon" || fail "saved icon differs from the staged copy"
+  [[ $(/usr/bin/plutil -extract CFBundleIconFile raw -o - "$bundle/Contents/Info.plist") == AppIcon.icns ]] ||
+    fail "the app does not declare its custom icon"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  local before after
+  before=$(stat -f '%i' "$bundle/Contents/MacOS/baremetal")
+  run_script launcher-settings.sh --apply-icon "$work/imported.icns" "$mach"
+  [[ "$rc" == 0 ]] || fail "could not replace the icon"
+  after=$(stat -f '%i' "$bundle/Contents/MacOS/baremetal")
+  [[ "$before" != "$after" ]] || fail "the icon change overwrote the executable vnode"
+  cmp "$work/imported.icns" "$icon"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  run_script launcher-settings.sh --apply-icon "$input" "$mach"
+  [[ "$rc" != 0 ]] || fail "an invalid icon was accepted"
+  cmp "$work/imported.icns" "$saved"
+  cmp "$work/imported.icns" "$icon"
+
+  (source "$repo/tools/macos/native-binary.sh"; BAREMETAL_APP_ICON= stage_native_bundle "$mach" >/dev/null)
+  [[ ! -e "$icon" && -e "$saved" ]] || fail "script override altered the saved preference"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$saved" "$icon" || fail "launcher did not restore the saved choice"
+
+  touch "$bundle/Contents/unsealed"
+  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$mach"
+  [[ "$rc" != 0 ]] || fail "signing failure was treated as success"
+  cmp "$work/imported.icns" "$saved" || fail "signing failure changed the saved preference"
+  rm "$bundle/Contents/unsealed"
+  (source "$repo/tools/macos/native-binary.sh"; stage_native_bundle "$mach" >/dev/null)
+  cmp "$work/imported.icns" "$icon" || fail "recovery did not restore the saved preference"
+
+  run_script launcher-settings.sh --apply-icon "" "$mach"
+  [[ "$rc" == 0 && ! -e "$icon" && ! -e "$saved" ]] || fail "default icon was not restored"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+
+  run_script launcher-settings.sh --apply-icon "$work/converted.icns" "$work/not-built"
+  [[ "$rc" == 0 ]] || fail "preference could not be saved before building the host"
+  cmp "$work/converted.icns" "$saved"
+}
+
+test_app_name() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  local mach="$default/x86_64-apple-darwin/release/baremetal"
+  local name='My Game & Friends'
+  local bundle="$(dirname "$mach")/$name.app"
+  fixture "$default"
+  cp /usr/bin/true "$mach"
+
+  run_script launcher-settings.sh --apply-name "$name" "$mach"
+  [[ "$rc" == 0 && $(cat "$settings/AppName") == "$name" ]] || fail "custom name was not saved"
+  local plist="$bundle/Contents/Info.plist"
+  [[ $(/usr/bin/plutil -extract CFBundleDisplayName raw -o - "$plist") == "$name" ]] ||
+    fail "custom display name was not staged"
+  [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist") == dev.baremetal.native ]] ||
+    fail "custom name changed the bundle identity"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+  local test_icon="$(dirname "$repo")/test.icns"
+  cp /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns "$test_icon"
+  /usr/bin/xattr -w org.baremetalvi.rounded-icon 1 "$test_icon"
+  run_script launcher-settings.sh --apply-icon "$test_icon" "$mach"
+  [[ "$rc" == 0 ]] && cmp -s "$test_icon" "$bundle/Contents/Resources/AppIcon.icns" ||
+    fail "the icon update did not reach the renamed bundle"
+
+  run_script launcher-settings.sh --apply-name "../escape" "$mach"
+  [[ "$rc" != 0 && $(cat "$settings/AppName") == "$name" ]] || fail "invalid name changed the preference"
+  mkdir "$(dirname "$mach")/Occupied.app"
+  run_script launcher-settings.sh --apply-name Occupied "$mach"
+  [[ "$rc" != 0 && $(cat "$settings/AppName") == "$name" &&
+     ! -e "$(dirname "$mach")/Occupied.app/Contents" ]] || fail "an unrelated app was replaced"
+  run_script launcher-settings.sh --apply-name baremetal "$mach"
+  [[ "$rc" == 0 && $(cat "$settings/AppName") == baremetal ]] || fail "default name was not restored"
+}
+
+test_restart_with_app_name() {
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s\n' "$0" "$@" "$BAREMETAL_DATA_DIR" >> "$RECORD"
+if [[ "$0" == */baremetal.app/* ]]; then
+  printf '%s' 'My Game' > "$HOME/Library/Application Support/BareMetalVI/AppName"
+  touch "$BAREMETAL_SETTINGS_RESTART_PATH"
+fi
+FIXTURE
+  cd "$(dirname "$input")"
+  local profile="$(dirname "$input")/isolated profile"
+  BAREMETAL_DATA_DIR="$profile" run_script run-native.sh --console series-s "$(basename "$input")"
+  [[ "$rc" == 0 && $(grep -Fc '/baremetal.app/Contents/MacOS/baremetal' "$RECORD") == 1 &&
+     $(grep -Fc '/My Game.app/Contents/MacOS/baremetal' "$RECORD") == 1 &&
+     $(grep -Fxc -- series-s "$RECORD") == 2 &&
+     $(grep -Fxc -- "$profile" "$RECORD") == 2 &&
+     $(grep -Fxc -- "$input" "$RECORD") == 2 ]] || fail "restart did not preserve the game and arguments"
+}
+
+test_launch_preferences() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  local game="$repo/title with spaces"
+  mkdir -p "$settings" "$game"
+  fixture "$default"
+  printf 'fixture\n' > "$game/game_TESTmaster.exe"
+
+  run_script run-native.sh
+  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
+  contains 'Choose a game folder with --settings'
+
+  printf '%s' series-x > "$settings/Console"
+  run_script run-native.sh "$game"
+  [[ "$rc" == 0 ]] || fail "launch with a saved console failed"
+  [[ $(cat "$settings/GamePath") == "$game" ]] || fail "the valid explicit folder was not remembered"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "saved console was not used"
+
+  run_script run-native.sh --console series-s
+  [[ "$rc" == 0 ]] || fail "launch with a saved game path failed"
+  grep -Fx -- "$game/game_TESTmaster.exe" "$RECORD" >/dev/null || fail "saved folder was not used"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "CLI console did not override the preference"
+  [[ $(cat "$settings/Console") == series-x ]] || fail "CLI override replaced the saved console"
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$settings/GamePath") == "$input" ]] || fail "explicit executable path was not remembered"
+  run_script run-native.sh "$game/missing.exe"
+  [[ "$rc" == 2 && $(cat "$settings/GamePath") == "$input" ]] || fail "invalid path replaced the saved path"
+}
+
+test_window_mode_preference() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  mkdir -p "$settings"
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s' "$BAREMETAL_SETTINGS_WINDOW_MODE" > "$RECORD"
+FIXTURE
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "default launch was not windowed"
+
+  printf fullscreen > "$settings/WindowMode"
+  run_script run-native.sh
+  [[ "$rc" == 0 && $(cat "$RECORD") == fullscreen ]] || fail "saved full screen mode was not used"
+  run_script run-native.sh --headless
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "headless launch requested full screen"
+  [[ $(cat "$settings/WindowMode") == fullscreen ]] || fail "headless launch changed the saved mode"
+
+  printf windowed > "$settings/WindowMode"
+  run_script run-native.sh
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "could not switch back to windowed mode"
+  printf invalid > "$settings/WindowMode"
+  run_script run-native.sh
+  [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "unrecognized mode did not fall back to windowed"
+}
+
+test_hud_preference() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  mkdir -p "$settings"
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s\n%s' "$BAREMETAL_SETTINGS_HUD_PATH" "${BAREMETAL_STATS_HUD-unset}" > "$RECORD"
+FIXTURE
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(head -n 1 "$RECORD") == "$settings/StatsHUD" ]] ||
+    fail "HUD preference path was not forwarded"
+  [[ $(tail -n 1 "$RECORD") == unset ]] || fail "an override was set by default"
+
+  printf 1 > "$settings/StatsHUD"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == unset ]] || fail "saved HUD became an override"
+
+  BAREMETAL_STATS_HUD=0 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == 0 ]] || fail "explicit HUD override was ignored"
+  [[ $(cat "$settings/StatsHUD") == 1 ]] || fail "override changed the saved HUD preference"
+
+  printf 0 > "$settings/StatsHUD"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == unset ]] || fail "saved off preference became an override"
+  BAREMETAL_STATS_HUD=1 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(tail -n 1 "$RECORD") == 1 ]] || fail "scripted HUD opt-in stopped working"
+}
+
+test_start_button_preference() {
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s' "${BAREMETAL_KEYS-unset}" > "$RECORD"
+FIXTURE
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,6:Enter,*,80:Enter ]] || fail "windowed default keys changed"
+  run_script run-native.sh --headless "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,* ]] || fail "headless default keys changed"
+  BAREMETAL_KEYS= run_script run-native.sh --headless "$input"
+  [[ "$rc" == 0 && ! -s "$RECORD" ]] || fail "explicit empty keys did not disable headless input"
+  BAREMETAL_KEYS= run_script run-native.sh "$input"
+  [[ "$rc" == 0 && ! -s "$RECORD" ]] || fail "explicit empty keys did not disable windowed input"
+  BAREMETAL_KEYS=2:Enter run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 2:Enter ]] || fail "explicit windowed input was ignored"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences window_mode_preference hud_preference start_button_preference
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

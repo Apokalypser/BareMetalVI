@@ -617,6 +617,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
+        && !super::ambient::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -748,12 +749,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
-            if super::textures::barrier_ownership() {
-                drain_barrier_owned(t);
-                for key in t.host.take_gpu_written() {
-                    t.gpu_written(key);
-                }
-            }
+            take_dispatch_writes(t);
             if t.names_wanted() {
                 let segs = segments(t);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
@@ -816,10 +812,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
-        if t.ensure_queue(queue as usize).is_err() {
-            t.let_named_go(named);
-            return;
+        // Textures made while this submission read title memory off the lock: their first upload
+        // before the work below writes them, not at the next sync over what it wrote.
+        if unlocked && super::textures::load_before_write() {
+            t.load_before_gpu_writes();
         }
+        // A queue that cannot be made yet still takes the work: the pump makes it when the work
+        // may run, or pays the work's value writes on the CPU (#532).
+        let _ = t.ensure_queue(queue as usize);
         let segments = segments(t);
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -944,6 +944,21 @@ pub(crate) fn barrier_gpu_owned(resource: This) {
     }
 }
 
+/// Before a submission's sync reads title memory: the barrier-owned textures
+/// (`BAREMETAL_BARRIER_OWNERSHIP`), and under it or `BAREMETAL_WRITTEN_BEFORE_SYNC` what earlier
+/// submissions' dispatches wrote, are the GPU's (off, those marks are taken after the sync, so a
+/// change in their memory meanwhile is still uploaded over what the dispatches wrote).
+pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
+    if super::textures::barrier_ownership() {
+        drain_barrier_owned(t);
+    }
+    if super::textures::barrier_ownership() || super::textures::written_before_sync() {
+        for key in t.host.take_gpu_written() {
+            t.gpu_written(key);
+        }
+    }
+}
+
 pub(crate) fn drain_barrier_owned(t: &mut MetalTitle) {
     let owned = std::mem::take(&mut *BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()));
     for key in owned {
@@ -1065,7 +1080,7 @@ fn a_dump_makes_its_folder_and_reports_a_write_it_cannot_make() {
 
 /// `BAREMETAL_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
 /// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`; HDR
-/// and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, their range logged.
+/// and packed colour targets (DXGI 2, 10, 24, 26, 67) are tone-mapped into `..._f<format>.ppm`, their range logged.
 fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     use std::sync::atomic::AtomicBool;
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -1093,10 +1108,9 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
-            if matches!(info.format, 2 | 10 | 24 | 26) {
-                // HDR and 10-bit targets: tone-mapped to 8 bits, with their range logged.
+            if let Some(bpp) = hdr_target_bpp(info.format) {
+                // HDR and packed colour targets: tone-mapped to 8 bits, with their range logged.
                 let Some(tex) = t.texture_of(*key) else { continue };
-                let bpp = match info.format { 2 => 16, 10 => 8, _ => 4 };
                 let mut raw = vec![0u8; w * h * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
                 let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
@@ -1170,7 +1184,17 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     });
 }
 
-/// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
+/// Bytes per texel for HDR and packed colour targets decoded by [`decode_hdr`].
+fn hdr_target_bpp(format: u32) -> Option<usize> {
+    match format {
+        2 => Some(16),
+        10 => Some(8),
+        24 | 26 | 67 => Some(4),
+        _ => None,
+    }
+}
+
+/// One texel of an HDR or packed colour target (DXGI 2, 10, 24, 26, 67) as linear RGB.
 fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
     let word = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
     // The magnitude of a small float with `mbits` mantissa bits and a 5-bit exponent.
@@ -1191,6 +1215,13 @@ fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
             if h >> 15 == 1 { -v } else { v }
         }),
         24 => [0, 10, 20].map(|s| ((word(0) >> s) & 0x3ff) as f32 / 1023.0),
+        // RGB9E5: 9-bit mantissas (no implicit leading 1) with one shared 5-bit exponent (bias 15);
+        // no infinities or NaNs.
+        67 => {
+            let v = word(0);
+            let scale = 2f32.powi((v >> 27) as i32 - 24);
+            [0, 9, 18].map(|s| ((v >> s) & 0x1ff) as f32 * scale)
+        }
         _ => {
             let v = word(0);
             [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5)]
@@ -1219,6 +1250,29 @@ fn hdr_dump_preserves_non_finite_channels() {
     assert!(g.is_nan());
     assert_eq!(b, f32::INFINITY);
     assert_eq!(rgb11(0x3c0, 1, 0x1c0), [1.0, 2f32.powi(-20), 0.5]);
+}
+
+#[test]
+fn hdr_dump_decodes_rgb9e5() {
+    assert_eq!(hdr_target_bpp(2), Some(16));
+    assert_eq!(hdr_target_bpp(10), Some(8));
+    assert_eq!(hdr_target_bpp(24), Some(4));
+    assert_eq!(hdr_target_bpp(26), Some(4));
+    assert_eq!(hdr_target_bpp(67), Some(4));
+    assert_eq!(hdr_target_bpp(28), None);
+
+    let rgb9 = |exp: u32, r: u32, g: u32, b: u32| {
+        decode_hdr(67, &((exp << 27) | (b << 18) | (g << 9) | r).to_le_bytes())
+    };
+
+    // Channel order and shared-exponent scaling.
+    assert_eq!(rgb9(16, 256, 128, 64), [1.0, 0.5, 0.25]);
+    assert_eq!(rgb9(24, 1, 2, 3), [1.0, 2.0, 3.0]);
+    // Exponent boundaries: smallest positive (2^-24), zero at max exponent, largest finite (511 * 2^7).
+    assert_eq!(rgb9(0, 1, 0, 0), [2f32.powi(-24), 0.0, 0.0]);
+    assert_eq!(rgb9(31, 0, 0, 0), [0.0; 3]);
+    assert_eq!(rgb9(31, 0, 0, 511), [0.0, 0.0, 65_408.0]);
+    assert_eq!(decode_hdr(67, &u32::MAX.to_le_bytes()), [65_408.0; 3]);
 }
 
 /// A texture operation the native host does not do (copies, resolves), counted by the trace.
@@ -2061,9 +2115,11 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). The title was not seen calling these in its first world
-/// frames (2026-11-27), so this is exercised by the GPU test only.
+/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
+/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
+/// bits into its channel, with no format conversion (D3D12): [`super::uav_clear`] (#528).
+/// All zeros clear any view, whatever its format. The title was not seen calling these in its
+/// first world frames (2026-11-27), so this is exercised by the GPU tests only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
 /// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
 pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
@@ -2093,18 +2149,21 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             }
         }
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
+            // Zero bits are 0.0 in every format, known or not (the commonest clear).
+            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
+                l.list.clear_render_target_exact(&texture, [0.0; 4]);
             }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
-                } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
-                }
+            super::host::ClearTarget::Texture(texture, _) if float => {
+                l.list.clear_render_target(&texture, values.map(f32::from_bits));
             }
+            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                Some(color) => l.list.clear_render_target_exact(&texture, color),
+                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
+            },
+            super::host::ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
 }
@@ -2921,7 +2980,14 @@ fn pass_present(resource: This) {
         for key in keys {
             let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
-            let bpp = match info.format { 2 => 16, 10 | 11 | 16 => 8, 24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4, 49 | 54 | 56 | 57 => 2, 61 | 62 | 65 => 1, _ => 0 };
+            let hdr_bpp = hdr_target_bpp(info.format);
+            let bpp = hdr_bpp.unwrap_or(match info.format {
+                11 | 16 => 8,
+                28 | 29 | 34 | 41 | 42 | 87 | 91 => 4,
+                49 | 54 | 56 | 57 => 2,
+                61 | 62 | 65 => 1,
+                _ => 0,
+            });
             // A 3D texture (a colour grading table) is read whole, and a 2D array (a noise or
             // dither table whose layer a shader may pick by frame) layer by layer: either is
             // written as one image of its slices stacked top to bottom.
@@ -2951,7 +3017,7 @@ fn pass_present(resource: This) {
             let mut out = format!("P6\n{w} {}\n255\n", h * d).into_bytes();
             let mut extra = String::new();
             match info.format {
-                2 | 10 | 24 | 26 => {
+                _ if hdr_bpp.is_some() => {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
                     // Keep the existing raw half-component count, including alpha.
                     let infnan16 = if info.format == 10 {
@@ -3806,6 +3872,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
             Pipe::Compute(pso) => {
+                let previous_len = l.list.cmds_len();
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
                 if pass_on() {
@@ -3820,6 +3887,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                     tracing::warn!(error = %e, "dispatch");
                 }
                 super::ic_trace::after(t, l, &pso);
+                super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
@@ -4404,11 +4472,7 @@ fn flow_image(address: usize, format: u32, [w, h, _]: [usize; 3], raw: &[u8], bp
     let texel = |p: &[u8]| -> [u8; 3] {
         let word = || u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
         match (format, bpp) {
-            (42 | 67, 4) => {
-                let v = word();
-                let scale = 2f32.powi((v >> 27) as i32 - 24);
-                [v & 0x1ff, (v >> 9) & 0x1ff, (v >> 18) & 0x1ff].map(|m| tone(m as f32 * scale))
-            }
+            (42 | 67, 4) => decode_hdr(67, p).map(tone),
             (10 | 26, _) => decode_hdr(format, p).map(tone),
             (24, 4) => decode_hdr(24, p).map(|v| (v * 255.0) as u8),
             (41, 4) => [tone(f32::from_bits(word()).abs()); 3],
@@ -5054,6 +5118,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Threads, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
             Pipe::Compute(pso) => {
+                let previous_len = l.list.cmds_len();
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
                 }
@@ -5065,6 +5130,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                     tracing::warn!(error = %e, "dispatch of thread counts");
                 }
                 super::ic_trace::after(t, l, &pso);
+                super::ambient::after(l, previous_len, Some(&pso), threads.contains(&0));
             }
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
@@ -5113,6 +5179,12 @@ pub(crate) fn blend_factor(this: This, factor: Option<[f32; 4]>) {
 
 pub(crate) fn stencil_ref(this: This, reference: u32) {
     with_plain_list(this, |l| l.list.set_stencil_ref(reference));
+}
+
+pub(crate) fn sample_mask(this: This, mask: u64) {
+    if super::shaders::sample_mask_on() {
+        with_plain_list(this, |l| l.list.set_sample_mask(mask));
+    }
 }
 
 /// `IASetIndexBuffer`: the buffer's address, byte size, and whether its indices are 32 bits.
@@ -5496,6 +5568,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         return;
     }
     with_list(this, |t, l| {
+        let previous_len = l.list.cmds_len();
         let made = graphics(t, l, false, false, 1);
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
@@ -5523,6 +5596,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
+                    super::ambient::after(l, previous_len, None, false);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "draw"),
@@ -5545,6 +5619,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
         return;
     }
     with_list(this, |t, l| {
+        let previous_len = l.list.cmds_len();
         let one = l.topology == 17 && one_rect_indices(l);
         let made = graphics(t, l, false, one, 1);
         if flow_capturing() {
@@ -5557,6 +5632,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                     Ok(()) => {
                         ENCODED.fetch_add(1, Ordering::Relaxed);
                         trace_present_draw(t, l);
+                        super::ambient::after(l, previous_len, None, false);
                         l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                     }
                     Err(e) => tracing::warn!(error = %e, "indexed rectangle draw"),
@@ -5577,6 +5653,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
                     trace_present_draw(t, l);
+                    super::ambient::after(l, previous_len, None, false);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "indexed draw"),
@@ -5622,6 +5699,7 @@ pub(crate) fn execute_indirect(
             with_compute_dispatch(this, max, "indirect", ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, lookup_started| {
                 match pso {
                     Pipe::Compute(pso) => {
+                        let previous_len = l.list.cmds_len();
                         let timing = lookup_started.map(|start| (start, std::time::Instant::now()));
                         let _timed = Defer(|| {
                             if let Some((start, found)) = timing {
@@ -5681,6 +5759,7 @@ pub(crate) fn execute_indirect(
                             }
                         }
                         super::ic_trace::after(t, l, &pso);
+                        super::ambient::after(l, previous_len, Some(&pso), false);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.
@@ -6504,7 +6583,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     let Some((queue, gate, done)) = with_title(|t| {
         (
             t.host.backend.create_queue().unwrap(),
-            t.host.backend.create_fence(0).unwrap(),
+            std::rc::Rc::new(t.host.backend.create_fence(0).unwrap()),
             t.host.backend.create_fence(0).unwrap(),
         )
     }) else {

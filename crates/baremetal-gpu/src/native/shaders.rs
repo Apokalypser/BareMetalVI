@@ -39,6 +39,11 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
 }
 
+pub(super) fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
@@ -54,6 +59,8 @@ pub fn options() -> Options {
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
+        lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        quad_sample_mask: sample_mask_on(),
         ..Options::default()
     }
 }
@@ -108,6 +115,17 @@ fn gpu_image_atomics_64() -> bool {
 /// A console shader container as DXIL for the native host.
 pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
+}
+
+/// A translation and whether it came from a valid cache entry. A repaired entry is a miss.
+pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let translated = AtomicBool::new(false);
+    let result = translate_cached_on_miss(container, options(), || {
+        translated.store(true, Ordering::Relaxed);
+    });
+    (result, !translated.load(Ordering::Relaxed))
 }
 
 /// Whether [`translate`]'s translation is in the disk cache already.
@@ -175,12 +193,22 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+    translate_cached_on_miss(container, o, || {})
+}
+
+fn translate_cached_on_miss(
+    container: &[u8],
+    o: Options,
+    on_miss: impl Fn() + Send + Sync,
+) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
-    });
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
     #[cfg(not(any(windows, target_os = "macos")))]
-    return baremetal_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
+    return translate(container);
 }
 
 /// A compute shader's container translated for dispatches of thread counts

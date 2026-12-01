@@ -41,6 +41,10 @@ pub mod descriptors;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
+pub(crate) mod ambient;
+#[cfg(target_os = "macos")]
+pub(crate) mod bvh_copy_trace;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
@@ -62,6 +66,8 @@ pub mod state;
 pub mod textures;
 pub mod title;
 pub(crate) mod twin;
+#[cfg(target_os = "macos")]
+pub(crate) mod uav_clear;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
@@ -161,3 +167,6 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod refusal_tests;

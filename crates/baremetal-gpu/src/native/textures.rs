@@ -61,20 +61,40 @@ pub(super) mod switch {
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR;
+    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
     /// `BAREMETAL_PROBE_PER_FRAME=1`: the hot and blank texture probes share one budget per
     /// presented frame instead of per submission (`Title::round_probe_budget`).
     pub const PROBE_PER_FRAME: u32 = 32;
-    const NAMES: [(&str, u32); 6] = [
+    /// `BAREMETAL_TABLE_TEXTURE_INDICES` (on unless `0`): follow exact texture indices loaded from
+    /// raw table SRVs using draw constants, so their textures are made before the draw (#230).
+    pub const TABLE_TEXTURE_INDICES: u32 = 64;
+    /// `BAREMETAL_LOAD_BEFORE_WRITE` (on unless `0`): a texture the GPU may write that was made
+    /// after a submission's sync read title memory (a descriptor creation drained off the lock)
+    /// takes its first upload before that submission's work, not at the next sync, after the work
+    /// wrote it ([`super::Title::load_before_gpu_writes`]).
+    pub const LOAD_BEFORE_WRITE: u32 = 128;
+    /// `BAREMETAL_WRITTEN_BEFORE_SYNC=1`: the textures dispatches already wrote are the GPU's
+    /// before the next submission's sync reads title memory, as `BARRIER_OWNERSHIP` orders it; off,
+    /// a change in their memory since then is still uploaded over what the dispatch wrote.
+    pub const WRITTEN_BEFORE_SYNC: u32 = 256;
+    /// `BAREMETAL_UAV_DECLARED_ONLY=1`: a dispatch marks GPU-written only the table entries its
+    /// shader's metadata declares for that table, not at least 16 (unused neighbours then keep
+    /// taking the title's uploads).
+    pub const UAV_DECLARED_ONLY: u32 = 512;
+    const NAMES: [(&str, u32); 10] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
+        ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("BAREMETAL_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
+        ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
+        ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
     ];
 
     #[cfg(test)]
@@ -190,6 +210,13 @@ pub struct TextureInfo {
 }
 
 impl TextureInfo {
+    /// The pool and offset when one pool range covers the entire texture.
+    fn pool_origin(&self, pools: &PoolTable) -> Option<(usize, u64)> {
+        let ranges = pools.pool_ranges(self.memory as u64, self.size as u64);
+        (ranges.len() == 1 && ranges[0].2 >= self.size as u64)
+            .then(|| (ranges[0].0, ranges[0].1))
+    }
+
     pub fn render_target(&self) -> bool {
         self.flags & (RENDER_TARGET | DEPTH_STENCIL) != 0
     }
@@ -989,6 +1016,23 @@ pub(crate) fn barrier_ownership() -> bool {
     switch::on(switch::BARRIER_OWNERSHIP)
 }
 
+/// `BAREMETAL_LOAD_BEFORE_WRITE` ([`Title::load_before_gpu_writes`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn load_before_write() -> bool {
+    switch::on(switch::LOAD_BEFORE_WRITE)
+}
+
+/// `BAREMETAL_WRITTEN_BEFORE_SYNC` ([`switch::WRITTEN_BEFORE_SYNC`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn written_before_sync() -> bool {
+    switch::on(switch::WRITTEN_BEFORE_SYNC)
+}
+
+/// `BAREMETAL_UAV_DECLARED_ONLY` ([`switch::UAV_DECLARED_ONLY`]).
+pub(crate) fn uav_declared_only() -> bool {
+    switch::on(switch::UAV_DECLARED_ONLY)
+}
+
 fn trace_watch() -> bool {
     env_set!("BAREMETAL_TRACE_WATCH")
 }
@@ -1310,8 +1354,10 @@ pub struct Tracked<B: ResourceBackend> {
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
-    /// and UAV textures that GPU passes may write). Clear bits sit at zero in the fresh host
-    /// texture, so all-zero fine mips of streamed textures skip detile and `upload_texture`.
+    /// and UAV textures that GPU passes may write, and for a sampled texture handed back to the
+    /// CPU after the GPU wrote it: [`Title::follow_memory`], [`Title::cpu_wrote_texture`]). Clear
+    /// bits sit at zero in the fresh host texture, so all-zero fine mips of streamed textures skip
+    /// detile and `upload_texture`.
     uploaded_mips: u32,
     /// Submission serial (`Title::sync_serial`) through which its memory is probed at submission
     /// rather than left to the scanner (0: cold; `u64::MAX`: until its first write,
@@ -2115,9 +2161,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.host.is_evicted(key) {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let pool_ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
-        let pool_origin = (pool_ranges.len() == 1 && pool_ranges[0].2 >= info.size as u64)
-            .then(|| (pool_ranges[0].0, pool_ranges[0].1));
+        let pool_origin = info.pool_origin(&pools);
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
         if !owned
             && let Some(owner) = self.identical_copy(&info, pool_origin)
@@ -2250,8 +2294,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return None;
         }
         let matches = |k: &usize| -> bool {
-            let o = &self.textures[k].info;
-            (!self.textures[k].gpu_written || switch::on(switch::SHARE))
+            let Some(texture) = self.textures.get(k) else {
+                return false;
+            };
+            let o = &texture.info;
+            (!texture.gpu_written || switch::on(switch::SHARE))
                 && !o.render_target()
                 && o.size == info.size
                 && o.layout == info.layout
@@ -2274,7 +2321,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// The key whose copy title texture `key` uses: its own, or the identical copy it shares.
-    fn owner_of(&self, key: usize) -> usize {
+    pub(super) fn owner_of(&self, key: usize) -> usize {
         self.copies_of.get(&key).map_or(key, |&(owner, _)| owner)
     }
 
@@ -2390,6 +2437,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// Takes the first upload of the textures not uploaded yet that this submission's work may
+    /// write (a view for unordered access, or drawn, cleared or copied into: [`Self::gpu_written`]),
+    /// now, before the work goes to the GPU. A submission reads title memory off the lock; a
+    /// texture made meanwhile (a descriptor creation drained by another thread) was left to the
+    /// next sync, which uploaded title memory over what this work wrote: a texture a dispatch
+    /// fills once (zeros in title memory) stayed black (`BAREMETAL_LOAD_BEFORE_WRITE`).
+    pub fn load_before_gpu_writes(&mut self) {
+        if self.unloaded.is_empty() {
+            return;
+        }
+        let keys: Vec<usize> = self
+            .unloaded
+            .iter()
+            .copied()
+            .filter(|k| {
+                self.textures
+                    .get(k)
+                    .is_some_and(|t| t.gpu_written || t.info.flags & UNORDERED_ACCESS != 0)
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for k in &keys {
+            self.unloaded.remove(k);
+        }
+        let jobs = self.jobs(keys);
+        self.sync(jobs);
+    }
+
     /// Marks `key` GPU-owned because an enhanced barrier transitioned it from `UNDEFINED` or
     /// with `DISCARD` (`BAREMETAL_BARRIER_OWNERSHIP=1`). Even an `rt=false` texture with
     /// `uploads == 0` stays out of `unloaded` and `Watch` unless the CPU writes it later.
@@ -2432,6 +2509,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if unmapped {
             t.gpu_written = false;
             (t.last, t.probe) = (None, None);
+            // The host texture holds what the GPU wrote, so no level is known to be zero there:
+            // a level that reads zero now is uploaded as zeros (#489, as in `follow_memory`).
+            t.uploaded_mips = u32::MAX;
             if t.info.desc().is_none_or(|d| d.format.is_depth()) {
                 return;
             }
@@ -2766,14 +2846,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if self.unloaded.contains(&key) {
                     self.unloaded.insert(first);
                 }
+                let mut t = t;
+                t.info = info;
+                let pools = self.host.memory();
+                t.pool_origin = t.info.pool_origin(&pools);
+                let heir_at = t.info.memory as usize;
                 self.budget.live += t.host_bytes;
-                self.at_memory.entry(at).or_default().push(first);
+                self.at_memory.entry(heir_at).or_default().push(first);
                 if let Some(origin) = t.pool_origin {
                     self.at_pool.entry(origin).or_default().push(first);
                 }
-                watch(|w| w.entries.insert(first, (at, info.size, false, t.serial)));
-                let mut t = t;
-                t.info = info;
+                watch(|w| {
+                    w.entries.insert(first, (heir_at, t.info.size, false, t.serial));
+                    w.pools.insert(first, pools);
+                });
                 if t.dropped > t.info.dropped_levels() {
                     self.trimmed.insert(first);
                 }
@@ -3396,11 +3482,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
-        let origin_of = |info: &TextureInfo| {
-            let ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
-            (ranges.len() == 1 && ranges[0].2 >= info.size as u64)
-                .then(|| (ranges[0].0, ranges[0].1))
-        };
         let owner_keys: Vec<usize> = self
             .textures
             .iter()
@@ -3409,7 +3490,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
-                (t.pool_origin, origin_of(&t.info))
+                (t.pool_origin, t.info.pool_origin(&pools))
             };
             if old_origin != new_origin {
                 if let Some(old) = old_origin
@@ -3436,11 +3517,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if info.memory == owner_t.info.memory {
                     return None;
                 }
-                if !owners_touched.contains(owner) && !touched(info) {
+                // A promoted owner may already have lost its pool origin before this refresh.
+                let owner_moved = owners_touched.contains(owner)
+                    || (owner_t.pool_origin.is_none() && touched(&owner_t.info));
+                if !owner_moved && !touched(info) {
                     return None;
                 }
                 let still_aliased = owner_t.pool_origin.is_some()
-                    && origin_of(info) == owner_t.pool_origin;
+                    && info.pool_origin(&pools) == owner_t.pool_origin;
                 (!still_aliased).then(|| (key, info.clone()))
             })
             .collect();
@@ -5174,7 +5258,9 @@ mod tests {
     #[test]
     fn download_undoes_upload_for_every_mip_and_slice() {
         use baremetal_formats::texture::{Desc, Swizzle};
-        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let Some(metal) = baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new()) else {
+            return;
+        };
         use Dimension::{Tex1d, Tex2d, Tex3d};
         // (dimension, DXGI format, element bytes, width, height, depth or layers, mips)
         let shapes = [
@@ -6258,6 +6344,69 @@ mod barrier_ownership_tests {
         );
     }
 
+    /// #489: after an `Unmap` of a barrier-owned sampled texture its host texture still holds
+    /// what the GPU wrote, so the levels the CPU wrote as zeros must be uploaded as zeros, not
+    /// skipped as "still zero in a fresh host texture".
+    #[test]
+    fn unmap_of_a_gpu_written_texture_uploads_its_zero_levels() {
+        let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mips: 2,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        // Key 1: the CPU writes zeros over all of it. Key 2: texels in level 0, zeros in level 1.
+        let blank = vec![0u8; size];
+        let mut half = vec![0u8; size];
+        half[layout.mips[0].offset as usize..layout.slice_size as usize].fill(0x5a);
+        let info = |memory: *const u8| TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 8,
+            height: 8,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory,
+            size,
+        };
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.texture_created(1, info(blank.as_ptr()));
+        t.texture_created(2, info(half.as_ptr()));
+        for key in [1, 2] {
+            assert!(t.realize(key));
+            // An enhanced barrier from `UNDEFINED`: the GPU writes every level from here on.
+            t.gpu_owned_by_barrier(key);
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert!(t.host.backend.take_texture_uploads().is_empty(), "GPU-owned: nothing uploaded");
+
+        // A post-write `Unmap` with no pre-write `Map` seen.
+        t.cpu_wrote_texture(1, true);
+        t.cpu_wrote_texture(2, true);
+        t.sync_dirty_without_probe_deadline();
+        let uploads = t.host.backend.take_texture_uploads();
+        for (key, zero) in [(1, [true, true]), (2, [false, true])] {
+            let host = *t.textures[&key].texture;
+            let mut levels: Vec<_> =
+                uploads.iter().filter(|u| u.0 == host).map(|u| (u.1, u.3)).collect();
+            levels.sort_unstable();
+            assert_eq!(
+                levels,
+                [(0, zero[0]), (1, zero[1])],
+                "texture {key}: every level replaces what the GPU wrote"
+            );
+        }
+    }
+
     #[test]
     fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
@@ -6319,8 +6468,7 @@ mod barrier_ownership_tests {
         assert_eq!(t.host.dropped_count(1), 0);
     }
 
-    #[test]
-    fn identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk() {
+    fn aliased_texture_pair() -> (Title<Recording>, TextureInfo, TextureInfo, Vec<u8>) {
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
         use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -6351,7 +6499,6 @@ mod barrier_ownership_tests {
         pools.mapped(va1, size, &pool, 0);
         pools.mapped(va2, size, &pool, 0);
 
-        let mut t = Title::new(Recording::default(), pools);
         let make = |va: usize| TextureInfo {
             dimension: Dimension::Tex2d,
             format: 28,
@@ -6363,12 +6510,60 @@ mod barrier_ownership_tests {
             memory: va as *const u8,
             size,
         };
-        t.texture_created(1, make(va1));
-        t.texture_created(2, make(va2));
+        (Title::new(Recording::default(), pools), make(va1), make(va2), pool_mem)
+    }
+
+    #[test]
+    fn inherited_copy_can_be_found_and_original_address_reused() {
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        let owner_at = owner.memory as usize;
+        let heir_at = heir.memory as usize;
+        t.texture_created(1, owner.clone());
+        t.texture_created(2, heir.clone());
         assert!(t.realize(1));
         assert!(t.realize(2));
-        assert_eq!(t.textures.len(), 1, "second VA alias should share the first host texture");
-        assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+        assert_eq!(t.owner_of(2), 1);
+
+        t.texture_released(1);
+        let found_heir = t.identical_copy(&heir, None);
+        let watched_at = watch(|w| w.entries.get(&2).map(|entry| entry.0));
+        let heir_pool_keys = t.at_pool.get(&(7, 0)).cloned();
+
+        t.texture_released(2);
+        t.texture_created(3, owner);
+        assert!(t.realize(3));
+        assert_eq!(t.at_memory.get(&owner_at).map(Vec::as_slice), Some(&[3][..]));
+        assert!(!t.at_memory.contains_key(&heir_at));
+        assert_eq!(t.at_pool.get(&(7, 0)).map(Vec::as_slice), Some(&[3][..]));
+        assert_eq!(found_heir, Some(2));
+        assert_eq!(watched_at, Some(heir_at));
+        assert_eq!(heir_pool_keys, Some(vec![2]));
+        t.texture_released(3);
+    }
+
+    #[test]
+    fn unmapped_heir_loses_pool_origin_and_splits_remaining_alias() {
+        use crate::native::memory::PoolObserver;
+
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        t.texture_created(1, owner.clone());
+        t.texture_created(2, heir.clone());
+        t.texture_created(3, owner);
+        assert!(t.realize(1));
+        assert!(t.realize(2));
+        assert!(t.realize(3));
+        assert_eq!(t.owner_of(2), 1);
+        assert_eq!(t.owner_of(3), 1);
+        t.refresh_pool_aliases();
+
+        t.host.memory().unmapped(heir.memory as usize, heir.size);
+        t.texture_released(1);
+        let promoted_origin = t.textures[&2].pool_origin;
+        t.refresh_pool_aliases();
+        assert_eq!(t.owner_of(3), 3, "the old pool alias has its own copy");
+        assert_eq!(promoted_origin, None, "the heir is unmapped at promotion");
+        t.texture_released(2);
+        t.texture_released(3);
     }
 
     #[test]

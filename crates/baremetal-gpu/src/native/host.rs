@@ -42,6 +42,8 @@ thread_local! {
     pub(crate) static FOLLOW_VISITS: Cell<u64> = const { Cell::new(0) };
     /// Entries [`NativeHost::follow_title_pages`] mirrored again, for tests.
     pub(crate) static FOLLOW_MIRRORED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Pair lookups [`NativeHost::root_view`] made, for tests.
+    pub(crate) static ROOT_VIEWS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
@@ -310,6 +312,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     failed: std::cell::Cell<u64>,
     /// Passes handed to the backend.
     passes: std::cell::Cell<u64>,
+    /// The value writes of submissions that never committed and waited for a fence value not yet
+    /// reached, oldest first ([`Self::pay_held_fills`]).
+    held_fills: RefCell<std::collections::VecDeque<HeldFills<B>>>,
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     typed_views: std::cell::Cell<u64>,
     /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
@@ -395,9 +400,17 @@ struct Span<B: GraphicsBackend> {
 /// still queued behind held work, and the GPU then faulted on the unmapped pages (docs/hang-notes.md).
 const SPAN_GRACE: u64 = 64;
 
-/// Released pools ([`NativeHost::held_pools`]): the backend's work mark when the host heard of
-/// the release, the buffers that wrapped them, and their ids.
-type HeldPools<Buf> = (Option<u64>, Vec<Rc<Buf>>, Vec<usize>);
+/// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
+/// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
+/// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
+/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
+struct HeldPools<Buf> {
+    release_gen: u64,
+    mark: Option<u64>,
+    flushed: bool,
+    buffers: Vec<Rc<Buf>>,
+    ids: Vec<usize>,
+}
 
 /// Whether released pools held with work mark `mark` may go: once the work before the mark has
 /// finished (`done`); at once on a backend that cannot tell (`None`), as before.
@@ -477,6 +490,15 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
             heap_ranges: self.heap_ranges,
         }
     }
+}
+
+/// The fills of a submission that never committed, held on the CPU until every fence it waited
+/// for reaches its value (#484).
+struct HeldFills<B: GraphicsBackend> {
+    waits: Vec<(Rc<B::Fence>, u64)>,
+    /// Title address, length and byte value of each fill, in queue order. The address is
+    /// resolved again when the fill is paid: the title may have unmapped it meanwhile.
+    fills: Vec<(u64, usize, u8)>,
 }
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
@@ -573,6 +595,8 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
 }
 
 enum Group {
+    #[cfg(target_os = "macos")]
+    Ambient(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -730,6 +754,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cleared: std::cell::Cell::new(0),
             failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
+            held_fills: RefCell::default(),
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
@@ -776,8 +801,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What an unordered access clear of `view` clears: the level of a texture the view names
-    /// (the plane of its twin, for a depth texture), as an attachment, with a description for
-    /// traces; or a buffer view's range. A texture the host has not realized gives `None`.
+    /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
+    /// known and a description for traces; or a buffer view's range. A texture the host has not
+    /// realized gives `None`.
     #[cfg(target_os = "macos")]
     pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
         let resources = self.resources.borrow();
@@ -789,7 +815,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let info = texture_info_of(resource);
                 let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
-                    return Some((ClearTarget::Texture(plane), format!("depth twin of format {format}"), size));
+                    return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
@@ -802,16 +828,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     return None;
                 }
                 let mip = mips.map_or(0, |m| m.0 as usize);
+                let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
                 } else {
-                    let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own?, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
                 };
-                Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
+                Some((ClearTarget::Texture(target, own), format!("texture of format {format} level {mip}"), size))
             }
             Decoded::Sampler { .. } => None,
         }
+    }
+
+    /// The format an unordered access clear of `view` writes to twin `plane` of depth texture
+    /// `resource` in: the plane's own (`twin::plane_formats`), whatever the view's, as the plane
+    /// is a texture of that format; but R16_UNORM for a 16-bit unorm view of a float plane (the
+    /// console's 16-bit depth held as host float depth), so a uint clear's 16 bits are its value.
+    #[cfg(target_os = "macos")]
+    fn twin_clear_format(&self, resource: usize, plane: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<Format> {
+        use crate::descriptor::View;
+        let desc = self.depths.borrow().get(&resource)?.1;
+        let twins = self.twins.borrow();
+        let i = twins.get(&resource)?.as_ref()?.planes.iter().position(|p| Rc::ptr_eq(&p.texture, plane))?;
+        let physical = twin::plane_formats(desc.format)?.get(i)?.0;
+        let requested = match view {
+            View::Unordered(_, _, Some(d)) => super::descriptors::format(d[0]),
+            View::Placed(_, _, d) => super::descriptors::format(d[0]),
+            _ => None,
+        };
+        Some(match (physical, requested) {
+            (Format::R32Float, Some(Format::R16Unorm)) => Format::R16Unorm,
+            _ => physical,
+        })
     }
 
     /// The title texture the table bound at root `slot` shows at `entry` (debugging).
@@ -825,6 +873,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
             crate::descriptor::View::Shader(r, Some(d)) | crate::descriptor::View::Unordered(r, _, Some(d)) if d[1] != 1 => Some(r),
             _ => None,
         }
+    }
+
+    /// Resolves the exact bound image at submission, including trimmed mips and typed views.
+    #[cfg(target_os = "macos")]
+    fn ambient_image(
+        &self, root: &[Option<Root<B>>], (slot, entry): (usize, usize), write: bool,
+    ) -> Option<Rc<B::Texture>> {
+        use crate::descriptor::View;
+        let Some(Some(Root::Table(heap, start))) = root.get(slot) else { return None };
+        let index = start.checked_add(entry)?;
+        if heap.kind != HeapKind::Resource || index >= heap.count {
+            return None;
+        }
+        let view = crate::descriptor::view(heap.start + index as u64 * Self::step(heap.kind))?;
+        match &view {
+            View::Unordered(..) | View::Placed(true, ..) if write => {}
+            View::Shader(..) | View::Placed(false, ..) if !write => {}
+            _ => return None,
+        }
+        let resources = self.resources.borrow();
+        let Decoded::Image { resource, mips, slices, dim, format, swizzle, .. } = decode(&view, &resources)? else {
+            return None;
+        };
+        let Res::Texture(texture) = resources.get(&resource)? else { return None };
+        if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
+            let desc = ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
+        }
+        let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
+            return Some(texture.clone());
+        };
+        // The resolve can bind the stencil plane of a packed depth-stencil resource.
+        // Ambient shading reads the depth plane of that same resource and subresource.
+        let format = if !write && format == Format::X32Stencil8 {
+            Format::D32FloatS8
+        } else {
+            format
+        };
+        let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+        let desc = ViewDesc {
+            format,
+            dim,
+            mips: super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips),
+            slices: slices.map_or((0, usize::MAX), |(a, b)| (a as usize, b as usize)),
+            swizzle,
+        };
+        self.backend.create_texture_view(texture, &desc).ok().map(Rc::new)
     }
 
     /// Every twin plane there is: its depth texture's key, the plane's index, its texture, and
@@ -1091,9 +1186,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        let (generation, maps) = self.mapping_list();
-        let Some(i) = maps.partition_point(|m| m.at <= addr).checked_sub(1) else { return Ok(None) };
-        let m = maps[i];
+        // One lookup in the pool table, not a snapshot of all of it (`mapping_list`): streaming
+        // changes the table between draws, and a snapshot made again per change cost about a
+        // fifth of the remirror time in the world (#537). `generation` was read before the
+        // lookup, so a change after it only makes the hit below stale, never wrong.
+        let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
         if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
         let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
         let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
@@ -1354,6 +1451,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
+    /// Pays on the CPU the value writes of lists that will never reach the GPU (their queue has
+    /// no backend queue): as for a submission that never committed ([`Self::execute`]), no GPU
+    /// work of theirs is in flight, and a waiter on one has no other way to go on (#80, #532).
+    pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
+        let mut paid = 0usize;
+        for c in lists.iter().flat_map(|l| &l.cmds) {
+            let Cmd::Fill { dst, len, value } = c else { continue };
+            match self.resolve_or_alias(*dst, *len as u64) {
+                Ok((_, ptr)) => {
+                    // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    paid += 1;
+                }
+                Err(e) => lost_fill(c, &e),
+            }
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        paid
+    }
+
     /// Resolves the mapped prefix of `[addr, addr + len)` for a hardware vertex or index buffer
     /// view: uses the pool buffer directly when all mapped pages of the view follow linearly in one
     /// pool, wraps the title's own virtual pages via [`Self::title_alias`] when the mapped prefix
@@ -1418,8 +1537,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, entry)| addr < entry.stop)
     }
 
-    /// Drops what the host keeps of pools released since the last call: their buffers, and their
-    /// view pairs (free for other pools from now on). [`Self::released_pools`] lists them.
+    /// Drops what the host keeps of pools released since the last call: their buffers, invalidated
+    /// title aliases, cached descriptors, and reserved pair slots (free for other pools from now
+    /// on). [`Self::released_pools`] lists them.
     fn forget_released(&self) {
         let generation = self.memory.generation();
         if self.release_generation.replace(generation) == generation { return; }
@@ -1427,50 +1547,124 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if gone.is_empty() {
             return;
         }
-        // A wrap over pages of a released pool no longer matches the mappings there: later
-        // mirrors make new ones. The others stay, so a heap entry mirrored again reuses its wrap
-        // (dropping them all made a new 174 MB wrap at each release, while the old ones stayed
-        // alive in the heap entries and in-flight work: Metal's count rose by gigabytes).
-        // `generation` (above) is the table's now: a wrap that still matches is current again.
-        self.aliases.borrow_mut().retain(|&(base, end), (sig, g, _, _)| {
-            let ok = self.memory.signature(base, end - base) == Some(*sig);
-            if ok {
-                *g = generation;
-            }
-            ok
+        // Purge cached descriptor snapshots from earlier pool-table generations now so
+        // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = c.current_memory(generation);
+            self.note_cache_removal(*record, keep);
+            keep
         });
-        *self.last_pool.borrow_mut() = Default::default();
         let mut kept = Vec::new();
+        // A wrap over pages of a released pool no longer matches the mappings there: later
+        // mirrors make new ones, while removed wraps stay in `held_pools` until GPU work finishes.
+        // The others stay, so a heap entry mirrored again reuses its wrap (dropping them all made
+        // a new 174 MB wrap at each release, while the old ones stayed alive in the heap entries
+        // and in-flight work: Metal's count rose by gigabytes).
         {
+            let mut aliases = self.aliases.borrow_mut();
+            let mut stale = Vec::new();
+            for (&(base, end), (sig, g, _, _)) in aliases.iter_mut() {
+                if self.memory.signature(base, end - base) == Some(*sig) {
+                    *g = generation;
+                } else {
+                    stale.push((base, end));
+                }
+            }
+            for key in stale {
+                if let Some((_, _, _, buf)) = aliases.remove(&key) {
+                    kept.push(buf);
+                }
+            }
+        }
+        *self.last_pool.borrow_mut() = Default::default();
+        let mut freed_pairs = Vec::new();
+        let contract_heap = {
             let mut buffers = self.buffers.borrow_mut();
             let mut c = self.contract.borrow_mut();
             for &id in &gone {
                 kept.extend(buffers.remove(&id));
-                c.pairs.release(id);
+                freed_pairs.extend(c.pairs.release(id));
+            }
+            c.heap.clone()
+        };
+        // Immediately overwrite released pair slots with the null view on every heap that already
+        // wrote pairs, so an idle heap (or one whose next shader lacks `memory`/`root_views`) does
+        // not retain the released pool's buffer in its residency set across `let_go_of_pool`.
+        if !freed_pairs.is_empty()
+            && let Ok(null) = self.null_view()
+        {
+            let clear_pairs = |heap: &NativeHeap<B>| {
+                let have = heap.pairs.get().1;
+                if have == 0 {
+                    return;
+                }
+                for &n in &freed_pairs {
+                    if (n as usize) < have {
+                        let index = addr::pair_index(heap.count as u32, n) as usize;
+                        for i in [index, index + 1] {
+                            self.backend.write_buffer(&heap.heap, i, &null.buf, null.ptr().cast_const(), 0);
+                        }
+                    }
+                }
+            };
+            for heap in self.heaps.borrow().iter() {
+                clear_pairs(heap);
+            }
+            if let Some(heap) = &contract_heap {
+                clear_pairs(heap);
             }
         }
-        self.held_pools.borrow_mut().push_back((self.backend.work_mark(), kept, gone.clone()));
+        self.held_pools.borrow_mut().push_back(HeldPools {
+            release_gen: generation,
+            mark: self.backend.work_mark(),
+            flushed: false,
+            buffers: kept,
+            ids: gone.clone(),
+        });
         self.released.borrow_mut().extend(gone);
         self.let_go_of_pools();
     }
 
-    /// Lets go of released pools once the work submitted before the host heard of their release
-    /// has finished: their buffers, and the pools' own mappings (`memory::let_go_of_pool`, which
-    /// unmaps them). A buffer over a pool is reached by heap entries and the residency set, which
-    /// retain nothing, so work queued behind slow frames could still write a pool the title had
-    /// freed; the GPU then faulted on the unmapped pages ("MMU interrupt", docs/hang-notes.md).
+    /// Lets go of released pools once heap entries have followed the release, dirty heap sets have
+    /// been reconciled into the backend's completion queue, and the work submitted before then has
+    /// finished: their buffers (and invalidated aliases), and the pools' own mappings
+    /// (`memory::let_go_of_pool`, which unmaps them). A buffer over a pool is reached by heap
+    /// entries and the residency set, which retain nothing, so unmapping a pool while a heap or
+    /// queued command buffer still references it faults the GPU ("MMU interrupt", docs/hang-notes.md).
     fn let_go_of_pools(&self) {
+        let has_heaps = !self.heaps.borrow().is_empty();
+        let followed = self.followed.get();
+        let mut flushed_now = false;
         loop {
             let gone = {
                 let mut held = self.held_pools.borrow_mut();
-                match held.front() {
-                    Some(&(mark, ..)) if pool_may_go(mark, |m| self.backend.work_done(m)) => held.pop_front(),
-                    _ => None,
+                let Some(front) = held.front_mut() else { break };
+                if has_heaps && followed < front.release_gen {
+                    break;
+                }
+                if !front.flushed {
+                    if !flushed_now {
+                        for heap in self.heaps.borrow().iter() {
+                            self.backend.flush_heap(&heap.heap);
+                        }
+                        if let Some(heap) = &self.contract.borrow().heap {
+                            self.backend.flush_heap(&heap.heap);
+                        }
+                        flushed_now = true;
+                    }
+                    front.mark = self.backend.work_mark();
+                    front.flushed = true;
+                }
+                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                    held.pop_front()
+                } else {
+                    None
                 }
             };
-            let Some((_, buffers, ids)) = gone else { break };
-            drop(buffers);
-            for id in ids {
+            let Some(batch) = gone else { break };
+            self.backend.reclaim_completed();
+            drop(batch.buffers);
+            for id in batch.ids {
                 super::memory::let_go_of_pool(id);
             }
         }
@@ -1538,7 +1732,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
         let before = (len >= LARGE_BYTES).then(measure);
-        let buf = Rc::new(self.backend.wrap_title_memory(base as *mut u8, (end - base) as usize).ok()?);
+        let buf = Rc::new(self.backend.wrap_title_alias(base as *mut u8, (end - base) as usize).ok()?);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
@@ -1686,8 +1880,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
-                    // No longer a view the host can write (the title put another record there):
-                    // nothing to follow until it is one again.
+                    // The old buffer view's title mappings changed or disappeared and the slot's
+                    // record is no longer a valid view (e.g. zeroed or overwritten with foreign
+                    // bytes): clear the stale backend entry so a released pool or alias buffer is
+                    // not left retained in the heap or its residency set.
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    heap.shows(index, None);
+                    self.backend.clear_entry(&heap.heap, index);
                     heap.title_views.borrow_mut().remove(&index);
                 }
                 // Large views apart, so the few that matter are not lost among small ones.
@@ -1730,7 +1929,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let own_bytes: u64 = own.iter().map(|(&(start, _), entry)| entry.stop - start).sum();
         let own_wrapped = own.values().filter(|entry| entry.wrap.is_some()).count();
         let held = self.held_pools.borrow();
-        let held_pools: usize = held.iter().map(|(_, _, ids)| ids.len()).sum();
+        let held_pools: usize = held.iter().map(|b| b.ids.len()).sum();
         let depths = self.depths.borrow();
         let depth_bytes: u64 = depths.values().map(|(t, _)| self.backend.texture_bytes(t)).sum();
         let twins = self.twins.borrow();
@@ -3078,6 +3277,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn note_written_key_for_test(&self, key: usize) {
+        self.gpu_written.borrow_mut().insert(key);
+    }
+
     /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
     /// dispatch may write. More than it does write (the shader may not use every entry).
     ///
@@ -3090,7 +3295,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let span = Self::table_span(h, slot, *at, binding);
+            // `BAREMETAL_UAV_DECLARED_ONLY=1`: only the entries the shader's metadata declares for
+            // this table, so a neighbour it never names keeps taking the title's uploads.
+            let declared = super::textures::uav_declared_only()
+                .then(|| table_declared_count(slot, binding))
+                .flatten();
+            let span = match declared {
+                Some(n) => *at..(*at + n).min(h.count),
+                None => Self::table_span(h, slot, *at, binding),
+            };
             let words = |r: [u8; 12]| -> [u32; 3] {
                 std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
             };
@@ -3554,9 +3767,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         b: &Binding,
         heap: Option<&Rc<NativeHeap<B>>>,
         threads: [u32; 3],
+        quad_sample_mask: Option<u8>,
         p: &mut Prep<B>,
     ) -> Result<(), String> {
-        use baremetal_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
         use baremetal_shader::RootType;
         let set = |slot: u8| {
             root.get(usize::from(slot))
@@ -3564,14 +3778,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .ok_or_else(|| format!("root parameter {slot} {NEVER_SET}"))
         };
         let mut args = std::mem::take(&mut p.root);
+        // Every draw and dispatch comes here (a draw twice, with its pixel stage): the user data is
+        // written in place in one reservation, with no scratch vector, second copy or regrowth
+        // for the view addresses after it (about 6.5 ms a world frame went to this loop, #23).
+        args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
         if b.dwords > 0 {
-            let mut values = vec![0u32; b.dwords];
+            let block = args.zeroed_dwords(b.dwords);
+            // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
+            // Keyed on the heap too, since the pair index depends on it (`heap.count`).
+            let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
-                    values[u.index as usize] = threads.get(u.dword as usize).copied().unwrap_or(u32::MAX);
+                    args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
                     continue;
                 }
-                values[u.index as usize] = match (u.root, set(u.slot)?) {
+                if u.slot == QUAD_SAMPLE_MASK {
+                    args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
+                    continue;
+                }
+                let value = match (u.root, set(u.slot)?) {
                     (RootType::Constants, Root::Constants(c)) => {
                         c.get(u.dword as usize).copied().unwrap_or(0)
                     }
@@ -3601,7 +3826,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             },
                         };
                         p.heap = Some(heap.clone());
-                        let (view, offset) = self.root_view(&heap, *a);
+                        let (view, offset) = match last_view {
+                            Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
+                            _ => {
+                                let found = self.root_view(&heap, *a);
+                                last_view = Some((Rc::as_ptr(&heap), *a, found));
+                                found
+                            }
+                        };
                         // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
                         if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
                             super::silent::used("root-view", &b.name, u32::from(u.slot));
@@ -3623,8 +3855,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         ));
                     }
                 };
+                args.set_dword(block, u.index as usize, value);
             }
-            args = args.constants(&values);
         }
         for &(slot, _) in &b.views {
             // The translator's own table, not a title root parameter: the strides of the views
@@ -3707,7 +3939,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
     /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
-    fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+    pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
         if !addr::fits(heap.count) {
             return Err(format!(
                 "a resource heap of {} entries has no room for title memory views",
@@ -3762,7 +3994,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
-    fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
+    pub(super) fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
         let null = self.null_view()?;
         let c = self.contract.borrow();
         let (epoch, have) = heap.pairs.get();
@@ -3790,6 +4022,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The pair view and the offset in it of root view address `a` (see [`addr::root_view`]).
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        #[cfg(test)]
+        ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
         addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
     }
@@ -4573,6 +4807,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (None, None, None)
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
+                #[cfg(target_os = "macos")]
+                Cmd::Ambient { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -4694,7 +4930,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
-                    self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
+                    self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), &mut p)?;
                     } else if let Some(h) = p.heap.clone() {
@@ -4734,6 +4970,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 targets,
                 indirect,
                 count,
+                state,
                 ..
             } => {
                 if let Some(a) = indirect {
@@ -4753,7 +4990,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 match binding {
                     Some(b) => {
-                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
                         if b.memory {
                             self.memory_args(heaps.0.as_ref(), &mut p)?;
                         }
@@ -4765,7 +5002,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
-                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                            self.translated_args(
+                                root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
+                            )?;
                             if ps.memory {
                                 self.memory_args(heaps.0.as_ref(), &mut p)?;
                             }
@@ -4848,6 +5087,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
+            #[cfg(target_os = "macos")]
+            Cmd::Ambient { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
@@ -4859,20 +5100,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         queue: &B::Queue,
         lists: &[&NativeList<B>],
-        waits: &[(&B::Fence, u64)],
+        waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
+        self.pay_held_fills();
         self.refresh_spans();
         self.flush_twin_remirror();
         #[cfg(target_os = "macos")]
         let released = Timer::new(Metric::Released);
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
-        self.let_go_of_pools();
         self.refresh_pending_own();
         #[cfg(target_os = "macos")]
         drop(released);
@@ -4886,6 +5127,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.follow_title_pages();
         #[cfg(target_os = "macos")]
         drop(follow);
+        #[cfg(target_os = "macos")]
+        let released = Timer::new(Metric::Released);
+        self.let_go_of_pools();
+        #[cfg(target_os = "macos")]
+        drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
@@ -5055,6 +5301,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
                             Cmd::Clear { .. } => "clear",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Ambient { .. } => "ambient",
                             Cmd::Barrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
@@ -5114,6 +5362,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     j = i + 1;
                     Group::Clear(i)
                 }
+                #[cfg(target_os = "macos")]
+                Cmd::Ambient { .. } => Group::Ambient(i),
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
@@ -5179,15 +5429,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             .collect();
 
+        #[cfg(target_os = "macos")]
+        let ambient: Vec<_> = groups.iter().map(|group| {
+            let Group::Ambient(k) = group else { return None };
+            let Cmd::Ambient { request, root, sky } = cmds[*k] else { unreachable!() };
+            let image = match sky {
+                Some(sky) => sky.clone(),
+                None => {
+                    let Some(texture) = request.output.and_then(|at| self.ambient_image(root, at, true)) else {
+                        super::ambient::warn_missing(request.stage);
+                        return None;
+                    };
+                    texture
+                }
+            };
+            let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
+            Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
+        }).collect();
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
+                #[cfg(target_os = "macos")]
+                Group::Ambient(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
             }
             passes.push(match g {
+                #[cfg(target_os = "macos")]
+                Group::Ambient(_) => {
+                    let Some(pass) = ambient[n].as_ref() else { continue };
+                    Pass::Ambient(pass)
+                }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
                     (*a..*b)
@@ -5386,10 +5660,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
+        let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
-                waits,
+                waits: &gpu_waits,
                 passes: &passes,
                 signals,
             },
@@ -5412,39 +5687,83 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
         //
         // A submission that never committed lost every pass, and no GPU work of its is in
-        // flight: its fills are paid here on the CPU. Pass `n` is group `n` below.
+        // flight: its fills are paid on the CPU. They still come after the fence values the
+        // submission waited for (#484): while one is not reached, the fills are held and paid by
+        // [`Self::pay_held_fills`] once it is. A later lost submission behind held fills is held
+        // too, so the fills keep their order. Pass `n` is group `n` below.
         if let Err(f) = &submitted
             && !f.committed
         {
-            let mut paid = 0usize;
+            let mut fills = Vec::new();
             for group in &groups {
                 let Group::Blit(a, b) = group else { continue };
-                for k in *a..*b {
-                    if let Cmd::Fill { len, value, .. } = cmds[k] {
-                        let (_, ptr) = &preps[k].blit[0];
-                        // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
-                        unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
-                        paid += 1;
+                for cmd in &cmds[*a..*b] {
+                    if let Cmd::Fill { dst, len, value } = cmd {
+                        fills.push((*dst, *len, *value));
                     }
                 }
             }
-            if paid > 0 {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            if !fills.is_empty() {
+                let paid = fills.len();
+                self.held_fills.borrow_mut().push_back(HeldFills {
+                    waits: waits.iter().map(|(f, v)| (Rc::clone(f), *v)).collect(),
+                    fills,
+                });
+                let (_, left) = self.pay_held_fills();
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
                 });
-                tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
+                if left == 0 {
+                    tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
+                } else {
+                    tracing::debug!(
+                        "native host holds {paid} value writes of a submission that never committed until its waits are reached ({left} submissions held): {f}"
+                    );
+                }
             }
         }
         submitted.map_err(|e| e.to_string())
+    }
+
+    /// Pays the held fills of submissions that never committed ([`Self::execute`]) whose waits
+    /// are now reached, oldest first, and stops at the first whose waits are not. Returns how
+    /// many submissions' fills it paid and how many are still held.
+    pub fn pay_held_fills(&self) -> (usize, usize) {
+        let mut held = self.held_fills.borrow_mut();
+        let mut paid = 0;
+        while let Some(front) = held.front() {
+            if !front.waits.iter().all(|(f, v)| self.backend.completed(f) >= *v) {
+                break;
+            }
+            let front = held.pop_front().expect("front exists");
+            for &(dst, len, value) in &front.fills {
+                match self.resolve_or_alias(dst, len as u64) {
+                    // SAFETY: the range lies inside title memory mapped now: it resolved.
+                    Ok((_buffer, ptr)) => unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) },
+                    Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
+                }
+            }
+            paid += 1;
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+        (paid, held.len())
+    }
+
+    /// Whether fills of a submission that never committed wait for a fence value.
+    pub fn holds_fills(&self) -> bool {
+        !self.held_fills.borrow().is_empty()
     }
 }
 
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
 #[cfg(target_os = "macos")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
-    Texture(Rc<B::Texture>),
+    /// The attachment and the host format a clear writes it in (`None`: not known, a texture
+    /// the title did not describe).
+    Texture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }
@@ -5648,6 +5967,19 @@ pub(crate) fn heap_set_trace() -> Option<u32> {
     *N.get_or_init(|| std::env::var("BAREMETAL_TRACE_HEAP_SET").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
 }
 
+/// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
+/// stage's, the larger), if it declares that table at all.
+fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+    let slot = u8::try_from(slot).ok()?;
+    let b = binding?;
+    std::iter::once(b)
+        .chain(b.ps.as_deref())
+        .flat_map(|b| b.table_entries.iter())
+        .filter(|&&(s, _)| s == slot)
+        .map(|&(_, n)| n)
+        .max()
+}
+
 fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
     let mut count = floor;
     let Ok(slot) = u8::try_from(slot) else {
@@ -5722,6 +6054,79 @@ mod tests {
         h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x4000);
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
+        assert!(h.maps.borrow().is_none());
+    }
+
+    /// The user-data block is written in place, word for word what the scratch-vector form gave,
+    /// and a root view's SRV, UAV and offset dwords share one pair lookup.
+    #[test]
+    fn translated_args_write_user_data_in_place_with_one_lookup_per_root_view() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        use baremetal_shader::RootType;
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+        let root = vec![Some(Root::View(0x7000_0180)), Some(Root::Constants(vec![7, 8]))];
+        let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
+        let b = Binding {
+            dwords: 8,
+            user_data: vec![
+                ud(0, 1, RootType::Constants, 1),
+                ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
+                ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
+                ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(4, QUAD_SAMPLE_MASK, RootType::Constants, 0),
+                ud(5, 0, RootType::Descriptor, 0),
+                ud(6, 0, RootType::Descriptor, 1),
+                ud(7, DISPATCH_THREADS, RootType::Constants, 1),
+            ],
+            ..Binding::default()
+        };
+        let mut p = Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: vec![],
+            vertex: vec![],
+            index: None,
+            blit: vec![],
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (0, 0),
+        };
+        ROOT_VIEWS.with(|n| n.set(0));
+        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p).unwrap();
+        assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
+        let view = addr::pair_index(8, 1);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5]);
+        assert_eq!(p.root.0, want.0);
+    }
+
+    #[test]
+    fn a_pool_view_resolves_without_rebuilding_the_mapping_list() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let base = mem.as_ptr() as usize;
+        let pool = PoolInfo { id: 1, base, len: mem.len(), memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+
+        let (_, ptr, _) = h.resolve_pool_followed(0x7000_0180, 16).unwrap().expect("mapped");
+        assert_eq!(ptr as usize, base + 0x2180);
+        assert!(h.maps.borrow().is_none(), "a resolve should not snapshot all mappings");
+
+        // Streaming maps another range and changes the generation: the next resolve finds it,
+        // still without a snapshot, and an address in neither range resolves to nothing.
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
+        let (_, ptr, _) = h.resolve_pool_followed(0x7002_0040, 16).unwrap().expect("mapped");
+        assert_eq!(ptr as usize, base + 0x1_0040);
+        assert!(h.resolve_pool_followed(0x7001_5000, 16).unwrap().is_none());
+        // A view running past its mapping goes to the multi-mapping resolver.
+        assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
     }
 }
