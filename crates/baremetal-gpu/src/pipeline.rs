@@ -1067,7 +1067,7 @@ pub(crate) extern "system" fn create_unread_1c8(
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
     if !desc.is_null() && std::env::var_os("BAREMETAL_GUESS_GRAPHICS").is_some() {
-        // The root signature at +0: it sizes the programs' root constants.
+        // The root signature at +0: its flags place the heaps the programs index (#11).
         // SAFETY: the title passes a description of this layout.
         let root = crate::root::blob_of(unsafe { desc.cast::<This>().read_unaligned() });
         // SAFETY: as above.
@@ -1823,12 +1823,12 @@ mod tests {
     }
 
     /// The root signature of a graphics description (+0) reaches the guessed programs' parts,
-    /// where it sizes their root constants: b500 at user data 0 takes the 2 dwords its root
-    /// signature gives, where the guess stretches it up to the table at user data 3. A root
-    /// signature the program disagrees with is refused by the translation, not by the pipeline.
+    /// where its flags place the heaps (`native::graphics_heaps`, #11): the part ends with the
+    /// blob, its size and the tag `RTS0`. The root parameters are guessed as without it (b500 at
+    /// user data 0 stretched up to the table at 3), and a part made without one has no tag.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_graphics_descriptions_root_signature_sizes_its_programs_root_constants() {
+    fn a_graphics_descriptions_root_signature_reaches_its_programs_parts() {
         let code: Vec<u8> = [
             0x7E00_02F2u32, // v_mov_b32 v0, 1.0
             0xF800_08CF,
@@ -1864,29 +1864,26 @@ mod tests {
         let mut pairs = [[0; 2]; 8];
         pairs[4] = piece(&code);
         pairs[5] = piece(&meta);
-        let constants = |root: Option<&[u8]>| {
+        let part = |root: Option<&[u8]>| {
             // SAFETY: pairs covers the slot's eight entries and the live slices above back them.
             let stages = unsafe { graphics_containers(root, pairs.as_ptr().cast()) }.unwrap();
             let bytes = stages[0].container.lock().unwrap().clone();
             let c = baremetal_shader::Container::parse(&bytes).unwrap();
-            let part = c.part(baremetal_shader::FourCC::ACCC).unwrap().data;
-            assert_eq!(root.is_some(), part.ends_with(b"RTS0"));
+            c.part(baremetal_shader::FourCC::ACCC).unwrap().data.to_vec()
+        };
+        let constants = |part: &[u8]| {
             let p = baremetal_shader::native_programs(part).unwrap().remove(0);
             p.layout
                 .iter()
                 .find(|r| r.root == baremetal_shader::native::RootType::Constants)
                 .map(|r| (r.user_data, r.sgprs))
         };
-        assert_eq!(constants(Some(&root)), Some((0, 2)));
-        assert_eq!(constants(None), Some((0, 3)));
-        // A root signature that makes b500 run into the table (4 dwords from user data 0): the
-        // pipeline's containers are still made, and the vertex program's translation refuses it.
-        let mut wide = root.clone();
-        wide[56..60].copy_from_slice(&4u32.to_le_bytes());
-        // SAFETY: as above.
-        let stages = unsafe { graphics_containers(Some(&wide), pairs.as_ptr().cast()) }.unwrap();
-        let why = stages[0].native().err().expect("refused").to_owned();
-        assert!(why.contains("root constants overlapping another root parameter"), "{why}");
+        let (with, without) = (part(Some(&root)), part(None));
+        let trailer = [&root[..], &(root.len() as u32).to_le_bytes(), b"RTS0"].concat();
+        assert!(with.ends_with(&trailer), "the part does not end with the root signature");
+        assert!(!without.ends_with(b"RTS0"));
+        assert_eq!(constants(&with), Some((0, 3)));
+        assert_eq!(constants(&without), Some((0, 3)));
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {

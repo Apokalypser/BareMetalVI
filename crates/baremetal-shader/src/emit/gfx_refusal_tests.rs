@@ -5311,7 +5311,9 @@ fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
 /// (`native::graphics_heaps`) and the program translates. It stays "a descriptor outside the
 /// heaps" without a root signature, without the flag, and for a twin whose base is user data 14,
 /// which that root signature makes b500's second dword. With a one-dword b500 (the G-buffer
-/// programs' root signature, `6727d4b9c8c84c2f`), the heap is at 14, and that twin translates.
+/// programs' root signature, `6727d4b9c8c84c2f`), the heap is at 14, and that twin translates:
+/// the guesses that widen root constants (`expand_constants`, up to a heap) leave b500 one dword,
+/// clear of the placed heap.
 #[test]
 fn a_mesh_waterfall_over_the_heap_the_root_signature_places_translates() {
     use crate::native::tests::rts0;

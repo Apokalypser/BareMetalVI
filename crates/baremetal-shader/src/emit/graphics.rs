@@ -26,7 +26,7 @@ use crate::gfx10::{Fields, Instruction, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use crate::native::{
     HwStage, NativeProgram, PsInput, RootParam, RootType, StageIo, Usage, VsOutput,
-    expand_constants, metadata_resources, root_constant_counts,
+    expand_constants, metadata_resources,
 };
 
 /// The part a graphics piece pair is carried in: `"FSPG"`, u32 stage (0 vertex, 1 pixel), u32
@@ -87,9 +87,9 @@ pub fn container_with_inputs(
 }
 
 /// [`container_with_inputs`], with the blob of the root signature the title created the pipeline
-/// with (`RTS0`, bare or in a DXBC container), when it has one: it sizes the program's root
-/// constants, which the metadata names only by their first user-data dword. The part carries it
-/// after the input words (both written, 0 for none), followed by its size and [`ROOT_TAG`].
+/// with (`RTS0`, bare or in a DXBC container), when it has one: its flags and parameters place
+/// the heaps the program may index (`native::graphics_heaps`, #11). The part carries it after the
+/// input words (both written, 0 for none), followed by its size and [`ROOT_TAG`].
 pub fn container_with_root(
     stage: HwStage,
     code: &[u8],
@@ -100,16 +100,7 @@ pub fn container_with_root(
 ) -> Result<Vec<u8>, ShaderError> {
     let ps_input = ps_input.filter(|_| stage == HwStage::Ps);
     let user_sgprs = user_sgprs.filter(|_| stage == HwStage::Ps);
-    let (program, sigs) = match infer_with(stage, code, meta, ps_input, user_sgprs, root) {
-        Ok(made) => made,
-        // A program the root signature disagrees with (its root constants' sizes): the part
-        // still carries the root signature, with the signatures inferred without it, so the
-        // translation refuses the program with that reason (as any refusal: logged when used,
-        // dumped by `BAREMETAL_DUMP_REFUSED`, seen by a corpus sweep) and the pipeline is made
-        // as without it.
-        Err(why) if root.is_some() => infer_with(stage, code, meta, ps_input, user_sgprs, None).map_err(|_| why)?,
-        Err(why) => return Err(why),
-    };
+    let (program, sigs) = infer_with(stage, code, meta, ps_input, user_sgprs, root)?;
     let mut part = MAGIC.to_vec();
     for w in [u32::from(program.stage == HwStage::Ps), code.len() as u32, meta.len() as u32] {
         part.extend(w.to_le_bytes());
@@ -201,30 +192,6 @@ pub fn ps_user_sgprs(image: &[u8]) -> Option<u8> {
 
 type Signatures = (Vec<SigElement>, Vec<SigElement>);
 
-/// Root constants sized by the root signature must lie in the 32 user-data dwords and clear of
-/// every other parameter (as compute's, `native::fspx_program`): a size that runs into another
-/// parameter disagrees with the program's metadata.
-fn sized_constants_fit(layout: &[RootParam]) -> Result<(), ShaderError> {
-    let span = |p: &RootParam| u32::from(p.user_data)..u32::from(p.user_data) + p.sgprs;
-    for (i, p) in layout.iter().enumerate().filter(|(_, p)| p.root == RootType::Constants) {
-        let a = span(p);
-        let what = if a.end > 32 {
-            "root constants past the user SGPRs"
-        } else if layout.iter().enumerate().any(|(j, q)| {
-            let b = span(q);
-            i != j && a.start < b.end && b.start < a.end
-        }) {
-            "root constants overlapping another root parameter"
-        } else {
-            continue;
-        };
-        // 0 is the records' raw root type of root constants (`RootType::from_raw`), as compute's
-        // same check reports it (`native::fspx_program`); 2 in those records is the kind (a CBV).
-        return Err(ShaderError::FspxRoot { root: 0, what });
-    }
-    Ok(())
-}
-
 fn element(name: &str, index: u32, kind: u8, row: u32, mask: u8) -> SigElement {
     let lo = mask.trailing_zeros().min(3) as u8;
     let hi = 8 - mask.leading_zeros() as u8;
@@ -271,17 +238,7 @@ fn infer_with(
     } else {
         stage
     };
-    // With the pipeline's root signature, each root constant takes its own `Num32BitValues`, as
-    // compute's do (`native::fspx_program`); without one, its size is guessed below.
-    let sized = root.and_then(root_constant_counts);
-    let (mut layout, mut used) = metadata_resources(meta, RECORDS, |slot| match &sized {
-        None => Ok(1),
-        Some(counts) => counts
-            .get(usize::from(slot))
-            .copied()
-            .flatten()
-            .ok_or("root constants the root signature does not size"),
-    })?;
+    let (mut layout, mut used) = metadata_resources(meta, RECORDS, |_| Ok(1))?;
     // The registers the program names: its VGPR count, and what it reads on entry.
     let p = crate::ir::build(code, wave64, 256)?;
     if stage == HwStage::Vs
@@ -309,14 +266,8 @@ fn infer_with(
             }
         }
     }
-    if sized.is_some() {
-        sized_constants_fit(&layout)?;
-    } else {
-        expand_constants(&mut layout);
-    }
-    // Not with a root signature, which sizes the last root constants too.
+    expand_constants(&mut layout);
     let vertex_constant_tail = (stage == HwStage::Vs
-        && sized.is_none()
         && baremetal_core::switches::GUESS_VERTEX_CONSTANT_TAIL.on())
         .then(|| layout.iter().max_by_key(|param| param.user_data))
         .flatten()
@@ -357,9 +308,8 @@ fn infer_with(
     }
     // Guess: the heaps' SGPRs follow the last root parameter's, so root constants the metadata
     // leaves at one SGPR, with no parameter after them but a heap, reach up to the heap (the
-    // title's mesh programs read b500 as two dwords, the heap SGPR after them). Not with a root
-    // signature, which sizes them.
-    for i in (0..layout.len()).filter(|_| sized.is_none()) {
+    // title's mesh programs read b500 as two dwords, the heap SGPR after them).
+    for i in 0..layout.len() {
         let (start, end) = (layout[i].user_data, u32::from(layout[i].user_data) + layout[i].sgprs);
         let next = layout.iter().map(|p| p.user_data).filter(|&u| u > start).min();
         let heap = |u: u8| {
@@ -383,7 +333,6 @@ fn infer_with(
     // leaves one of them unread stops that guess short: the Series X upscale program reads s9,
     // s10 and s12 of b500, and its image gives 13 user SGPRs.
     if stage == HwStage::Ps
-        && sized.is_none()
         && let Some(last) = layout.iter_mut().max_by_key(|r| r.user_data)
         && last.root == RootType::Constants
     {
@@ -1780,90 +1729,9 @@ mod tests {
         crate::native_programs(c.part(FourCC::ACCC).unwrap().data).unwrap().remove(0)
     }
 
-    /// The pipeline's root signature, carried at the end of the part, sizes root constants: b500
-    /// at user data 0 (slot 0) has 2 dwords, though a table follows at user data 3 (slot 1), up
-    /// to which the guess (`expand_constants`) would stretch them. A container without one keeps
-    /// the guess, and its part is as before (no tag).
-    #[test]
-    fn a_root_signature_in_the_part_sizes_root_constants() {
-        let meta = meta_with(&[rec(2, 0, 0, 0), rec(0, 3, 3, 1)]);
-        let root = crate::native::tests::rts0(&[(1, 2), (0, 0)]);
-        let constants = |p: &NativeProgram| {
-            p.layout.iter().find(|r| r.root == RootType::Constants).map(|r| (r.user_data, r.sgprs))
-        };
-        let c = container_with_root(HwStage::Vs, &ngg_code(), &meta, None, None, Some(&root)).unwrap();
-        let p = part_program(&c);
-        assert_eq!(p.stage, HwStage::Ms);
-        assert_eq!(constants(&p), Some((0, 2)), "{:?}", p.layout);
-        let bare = container(HwStage::Vs, &ngg_code(), &meta).unwrap();
-        assert_eq!(constants(&part_program(&bare)), Some((0, 3)));
-        assert!(!bare.ends_with(ROOT_TAG));
-        assert_eq!(bare, container_with_root(HwStage::Vs, &ngg_code(), &meta, None, None, None).unwrap());
-        // A root signature that does not read as `RTS0` sizes nothing: the guess again.
-        let c = container_with_root(HwStage::Vs, &ngg_code(), &meta, None, None, Some(&[7; 12])).unwrap();
-        assert_eq!(constants(&part_program(&c)), Some((0, 3)));
-    }
-
-    /// A vertex program (no primitive export) whose last root parameter is root constants of 4
-    /// dwords, which its metadata names only by their first (user data 8), and which reads the
-    /// second and the fourth (s9 and s11, not s10) and exports them: the shape of the vertex
-    /// programs the root signature changed on a corpus (#11). The root signature sizes the record
-    /// to 4, and s11 is read from user data (slot 0, dword 3). Without one, the trailing-constants
-    /// guess (`GUESS_VERTEX_CONSTANT_TAIL`) stops at the unread s10: s9 is user data, s11 is not
-    /// (it reads 0).
-    #[test]
-    fn a_vertex_programs_last_root_constants_grow_to_the_root_signatures_size() {
-        let code = words(&[
-            0x7E00_0209, // v_mov_b32 v0, s9
-            0x7E02_020B, // v_mov_b32 v1, s11
-            0xF800_08CF, 0x0100_0100, // exp pos0 v0, v1, v0, v1 done
-            ENDPGM,
-        ]);
-        let meta = meta_with(&[rec(2, 0, 8, 0)]);
-        let root = crate::native::tests::rts0(&[(1, 4)]);
-        let fourth = super::super::UserData { index: 11, slot: 0, root: RootType::Constants, dword: 3 };
-        let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
-        let c = container_with_root(HwStage::Vs, &code, &meta, None, None, Some(&root)).unwrap();
-        let p = part_program(&c);
-        assert_eq!(p.stage, HwStage::Vs);
-        let constants = p.layout.iter().find(|r| r.root == RootType::Constants).map(|r| (r.user_data, r.sgprs));
-        assert_eq!(constants, Some((8, 4)), "{:?}", p.layout);
-        let h = super::super::translate_with(&c, options).unwrap();
-        assert!(h.user_data.contains(&fourth), "{:?}", h.user_data);
-        let bare = container(HwStage::Vs, &code, &meta).unwrap();
-        let h = super::super::translate_with(&bare, options).unwrap();
-        assert!(h.user_data.iter().any(|u| u.index == 9), "{:?}", h.user_data);
-        assert!(!h.user_data.iter().any(|u| u.index == 11), "{:?}", h.user_data);
-    }
-
-    /// Root constants the root signature makes run into another parameter, or past the 32
-    /// user-data dwords, disagree with the metadata: refused. A constants record whose slot the
-    /// root signature does not give as constants is refused too. The refusal is the translation's:
-    /// the container is still made, with the root signature, and its translation fails with the
-    /// reason.
-    #[test]
-    fn root_constants_the_root_signature_sizes_wrongly_are_refused() {
-        let meta = meta_with(&[rec(2, 0, 0, 0), rec(0, 3, 3, 1)]);
-        let refused = |root: &[u8]| infer_with(HwStage::Vs, &ngg_code(), &meta, None, None, Some(root)).err().map(|e| e.to_string());
-        let why = refused(&crate::native::tests::rts0(&[(1, 4), (0, 0)])).unwrap();
-        assert!(why.contains("root constants overlapping another root parameter"), "{why}");
-        let why = refused(&crate::native::tests::rts0(&[(0, 0), (0, 0)])).unwrap();
-        assert!(why.contains("root constants the root signature does not size"), "{why}");
-        let last = meta_with(&[rec(2, 0, 30, 0)]);
-        let why = infer_with(HwStage::Vs, &ngg_code(), &last, None, None, Some(&crate::native::tests::rts0(&[(1, 3)])))
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(why.contains("root constants past the user SGPRs"), "{why}");
-        let root = crate::native::tests::rts0(&[(1, 4), (0, 0)]);
-        let c = container_with_root(HwStage::Vs, &ngg_code(), &meta, None, None, Some(&root)).unwrap();
-        let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
-        let why = super::super::translate_with(&c, options).err().unwrap().to_string();
-        assert!(why.contains("root constants overlapping another root parameter"), "{why}");
-    }
-
     /// A pixel part with a root signature but no input words writes them as 0, which reads as
-    /// none: the inputs are guessed as without it, and the root signature is found after them.
+    /// none: the inputs and root parameters are guessed as without it, and the root signature is
+    /// found after them. A part without one is as before (no tag).
     #[test]
     fn a_pixel_part_with_a_root_signature_and_no_input_words_reads_as_none() {
         let meta = meta_with(&[rec(2, 0, 0, 0)]);
@@ -1876,6 +1744,8 @@ mod tests {
         let part = c.part(FourCC::ACCC).unwrap().data;
         let after_meta = 16 + u32_at(part, 8).unwrap() as usize + u32_at(part, 12).unwrap() as usize;
         assert_eq!(root_of(part, after_meta + 8), Some(&root[..]));
+        assert!(!without.ends_with(ROOT_TAG));
+        assert_eq!(without, container_with_root(HwStage::Ps, &pixel_code(), &meta, None, None, None).unwrap());
     }
 
     /// The vertex buffer table (s0/s1) is no root argument: where root views are title memory
