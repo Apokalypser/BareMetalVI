@@ -3963,6 +3963,18 @@ fn emit_cs_by(
     lds: bool,
     fast: bool,
 ) -> Result<super::HostShader, ShaderError> {
+    emit_cs_opts(words, wave64, threads, lds, Options { wave32_host: true, ..Options::default() }, fast)
+}
+
+/// [`emit_cs`] with the caller's options, as the paired form needs `paired_waves`.
+fn emit_cs_opts(
+    words: &[u32],
+    wave64: bool,
+    threads: u32,
+    lds: bool,
+    options: Options,
+    fast: bool,
+) -> Result<super::HostShader, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -3982,7 +3994,6 @@ fn emit_cs_by(
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
-    let options = Options { wave32_host: true, ..Options::default() };
     if fast {
         return super::emit_fast(&c, &native, &p, &st, &io, &res, options, None, super::MeshFit::default());
     }
@@ -4071,6 +4082,44 @@ fn a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses() {
             panic!("{threads}: {e}");
         }
     }
+}
+
+/// A wave64 group of several console waves whose waves may reach a title barrier unevenly: the
+/// barrier under a guard only the first console wave's lanes pass, and LDS under another guard
+/// the barrier does not cover, in a loop whose trip count is a user SGPR (the fast path refuses
+/// the barrier, the console flow its loop, and the unroller its count; the shape of the sixteen
+/// #308 programs, of #254's making). The paired form is one host program counter and still
+/// refuses; the last-chance lockstep retry falls back to the unpaired form, each console wave on
+/// host waves of its own, where every wave arrives at the barrier as on the console, which each
+/// wave follows its own program counter to. A wave32 group is that form already and still
+/// refuses.
+#[test]
+fn a_wave64_group_reaching_a_barrier_unevenly_runs_unpaired_instead() {
+    let both = [
+        0xBE8D_0380, // s_mov_b32 s13, 0 (the loop counter)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (the lane's LDS slot)
+        0x7D88_00FF,
+        0x0000_0064, // v_cmp_gt_u32 vcc, 100, v0: lanes below 100 write LDS (both waves)
+        0xD4C4_0018,
+        0x0002_00C0, // v_cmp_gt_u32 s[24:25], 64, v0: the first console wave's lanes
+        0xBE88_246A, // LOOP: s_and_saveexec_b64 s[8:9], vcc
+        0xBF88_0002, // s_cbranch_execz SKIPW (+2): the lanes the write's guard misses
+        0xD834_0000,
+        0x0000_0001, // ds_write_b32 v1, v0 (LDS in divergent code: the fast path refuses)
+        0xBEFE_0408, // SKIPW: s_mov_b64 exec, s[8:9] (the write's join)
+        0xBE8C_2418, // s_and_saveexec_b64 s[12:13], s[24:25] (the barrier's guard)
+        0xBF88_0001, // s_cbranch_execz SKIPB (+1)
+        0xBF8A_0000, // s_barrier, the first wave's lanes only: the others never arrive
+        0xBEFE_040C, // SKIPB: s_mov_b64 exec, s[12:13] (the barrier's join)
+        0x808D_810D, // s_sub_u32 s13, s13, 1
+        0xBF09_040D, // s_cmp_ge_u32 s13, s4 (a user SGPR: the unroller cannot take the loop)
+        0xBF84_FFF4, // s_cbranch_scc0 LOOP (-12)
+        0xBF81_0000, // s_endpgm
+    ];
+    let paired = Options { wave32_host: true, paired_waves: true, ..Options::default() };
+    emit_cs_opts(&both, true, 128, true, paired, false).unwrap();
+    let err = emit_cs(&both, false, 64, true).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains(super::lockstep::UNEVEN_BARRIER), "{err:?}");
 }
 
 /// [`SPILLED_JOIN_32`] with an `s_barrier` of its own. Each wave of a lockstep group follows its

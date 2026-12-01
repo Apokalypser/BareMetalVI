@@ -486,6 +486,22 @@ tested here at the scale of a world dispatch; the earlier test of it (`a_32_lane
 ran one group. The `split_wave_tests` that check a refusal of the paths before the retry now
 ask without it (`fast_path`).
 
+#### The unpaired fallback for a barrier a wave64 group reaches unevenly (#12, #308)
+
+The paired form is one host program counter for the group's console waves, so a title `s_barrier`
+only some waves reach refuses ("an s_barrier the console waves of a lockstep group may reach
+unevenly"). Refused there after every proof (each thread once, each live wave alike in a group
+loop, the unroller), a wave64 group now falls back to the unpaired form: each console wave on host
+waves of its own, as a wave32 group runs (above), where every wave arrives at the barrier as on
+the console, which each wave follows its own program counter to; nothing shares a program counter
+across console waves, so a wave that takes another way around the barrier runs apart from the
+others, as on the console. A wave32 group is that form already and still refuses. #254's LDS
+write-after-write and write-after-read barriers put 16 world-corpus programs in this shape (the
+barrier under a guard one wave's lanes pass and the other's do not, LDS under another the barrier
+does not cover, in a loop whose trip count is not constants); the fallback translates all 16 and
+no other output changes. Test:
+`gfx_refusal_tests::a_wave64_group_reaching_a_barrier_unevenly_runs_unpaired_instead`.
+
 ### If-conversion for groups of several console waves (#376)
 
 `emit/lower/predicate.rs` implements the acyclic part of this design for wave64 compute
