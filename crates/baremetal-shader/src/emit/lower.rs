@@ -35,6 +35,9 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod shader_opt;
+#[cfg(test)]
+pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
 type Why = &'static str;
 
@@ -159,6 +162,9 @@ pub(crate) struct Lowered {
     /// The raw buffer loads, with their constant arguments.
     #[cfg(test)]
     pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
+    /// The quad reads and quad operations, with their constant arguments.
+    #[cfg(test)]
+    pub quad_calls: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -200,6 +206,7 @@ pub(crate) struct Parts<'a> {
     pub wave32_host: bool,
     /// See [`Options::zero_copy_memory`](super::Options).
     pub zero_copy_memory: bool,
+    pub volume_uav_range: bool,
     /// See [`Options::rect_list`](super::Options).
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
@@ -352,10 +359,12 @@ fn lower_program_with(
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host));
+        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host), options.particle_local_waves);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
+        lower.shadow_occlusion = options.shadow_occlusion;
+        lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
@@ -760,7 +769,10 @@ struct Lower<'a> {
     split_lds_schedule: bool,
     /// [`Options::barrier_fence`](super::Options).
     barrier_fence: BarrierFence,
+    /// Whether the disabled BVH returns synthetic hits for the shadow pass.
+    shadow_occlusion: bool,
     lds_bounds: bool,
+    frame_seconds_at: Option<u32>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1134,6 +1146,24 @@ fn scalar_constant(operand: Operand) -> Option<u32> {
     }
 }
 
+fn frame_seconds_word(byte: Option<u32>, static_table_cbv: bool, offset: u32, base: u32, count: u32) -> Option<u32> {
+    if !static_table_cbv {
+        return None;
+    }
+    let delta = byte?.checked_sub(offset.checked_add(base)?)?;
+    (delta.is_multiple_of(4) && delta / 4 < count).then_some(delta / 4)
+}
+
+#[test]
+fn frame_seconds_replaces_only_one_dword_of_a_static_cbv_load() {
+    assert_eq!(frame_seconds_word(Some(0x3a4), true, 0x3a0, 0, 4), Some(1));
+    assert_eq!(frame_seconds_word(Some(0x3a4), true, 0x3a0, 4, 4), Some(0));
+    assert_eq!(frame_seconds_word(Some(0x3a4), true, 0x3a0, 0, 1), None);
+    assert_eq!(frame_seconds_word(Some(0x3a5), true, 0x3a0, 0, 4), None);
+    assert_eq!(frame_seconds_word(Some(0x3a4), false, 0x3a0, 0, 4), None);
+    assert_eq!(frame_seconds_word(None, true, 0x3a0, 0, 4), None);
+}
+
 /// The dwords an `s_load_dword*` reads.
 fn smem_dwords(name: &str) -> Option<u32> {
     match name.strip_prefix("s_load_dword")? {
@@ -1357,7 +1387,7 @@ impl<'a> InterpUses<'a> {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, console: bool, guessed: bool, keep: Option<&KeptOutputs>, console_cf: bool) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, console: bool, guessed: bool, keep: Option<&KeptOutputs>, console_cf: bool, local_waves: bool) -> Self {
         let p = x.p;
         let mut phi_at = Map::default();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1498,7 +1528,7 @@ impl<'a> Lower<'a> {
                 }
                 // Whole-wave sections are reductions over the console's
                 // 64 lanes (`halves.rs`).
-                halves = !paired
+                halves = !local_waves && !paired
                     && lanes > 32
                     && (console_lanes || super::wave::has_sections(p) || x.st.lockstep);
                 // No host wave is 64 lanes: LDS a wave shares unsynced
@@ -1689,6 +1719,8 @@ impl<'a> Lower<'a> {
             split_lds_schedule: false,
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
+            shadow_occlusion: false,
+            frame_seconds_at: None,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -1892,6 +1924,13 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
+        if let (None, Some(h), true) = (sub, h, n > 1 && shader_opt::on(shader_opt::WIDE_LOADS)) {
+            for (k, x) in self.wide_dwords(h, off, n, tail).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         for k in 0..n {
             let x = match sub {
                 None => {
@@ -2786,6 +2825,8 @@ impl<'a> Lower<'a> {
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
             #[cfg(test)]
             raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
+            #[cfg(test)]
+            quad_calls: self.s.m.written_call_args("dx.op.quad"),
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -7211,9 +7252,13 @@ impl<'a> Lower<'a> {
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    fn quad_pick(&mut self, x: V, src: V) -> V {
+    /// lane must be a constant; `pattern`, where the permutation is a
+    /// constant one, for its quad form (`BAREMETAL_SHADER_OPT` bit 128).
+    fn quad_pick(&mut self, x: V, src: V, pattern: Option<u8>) -> V {
         self.s.flags |= flags::WAVE_OPS;
+        if let Some(r) = self.quad_form_pick(x, pattern) {
+            return r;
+        }
         let c = self.cur;
         let three = self.s.m.i32(3);
         let q = self.s.m.bin(c, Bin::And, src, three);
@@ -7430,7 +7475,7 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
             let r = if mesh_quad || self.helpers_read(quad) {
-                self.quad_pick(x, src)
+                self.quad_pick(x, src, shader_opt::swizzle_pattern(offset))
             } else {
                 self.read_in_half(x, src)
             };
@@ -8918,8 +8963,35 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
+            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
+            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let c = self.cur;
+            let frame_word = frame_seconds_word(
+                self.frame_seconds_at,
+                table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
+                *offset as u32,
+                base,
+                count,
+            );
             for k in 0..count {
+                if frame_word == Some(k) {
+                    let index = self.x.native.layout.iter()
+                        .map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+                    let seconds = self.user_at(UserData {
+                        // Leave room for the pixel coverage mask at the first free dword.
+                        index: index + 1,
+                        slot: super::FRAME_SECONDS,
+                        root: RootType::Constants,
+                        dword: 0,
+                    });
+                    self.write(inst, Reg::S(code + k as u8), seconds, None);
+                    continue;
+                }
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let mask = self.s.m.i8(1);
@@ -11872,8 +11944,13 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl, fi)
             }
         };
+        // A quad permutation's pattern, for its quad form.
+        let pattern = match dpp {
+            Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } => Some(ctrl as u8),
+            _ => None,
+        };
         let mut r = if mesh_quad || self.helpers_read(quad) {
-            self.quad_pick(x, src)
+            self.quad_pick(x, src, pattern)
         } else {
             self.read_in_half(x, src)
         };
@@ -11899,7 +11976,7 @@ impl<'a> Lower<'a> {
                     return Err("a DPP quad read in divergent pixel control flow");
                 }
                 let on = self.s.m.cast(c, Cast::ZExt, on, self.s.t.i32);
-                let bit = self.quad_pick(on, src);
+                let bit = self.quad_pick(on, src, pattern);
                 let z = k(self, 0);
                 self.s.m.cmp(c, pred::NE, bit, z)
             } else {
@@ -15563,7 +15640,7 @@ impl<'a> Lower<'a> {
                 // `n` have gone on. An arm inside a loop's body is no back edge.
                 k != n
                     && !self.dominates(b, preds[k])
-                    && !self.merge_keeps_edge(b, args, n, k)
+                    && self.merge_keeps_edge(b, args, n, k) != Some(true)
                     && st.masks.get(arg).is_some_and(|&m| {
                         [true, false].into_iter().any(|set| {
                             let mut lanes = on_n.clone();
@@ -15589,12 +15666,11 @@ impl<'a> Lower<'a> {
             })
     }
 
-    /// Whether edge `k` into the join `b` brings the console compiler's merge of a boolean
-    /// into a lane mask, `s_andn2 t, old, exec` then `s_or d, t, vcc` with `vcc` a compare
-    /// under that EXEC, whose `old` is what edge `n` brings, as the wave runs from edge `n`'s
-    /// block to the merge. The lanes of edge `n` are outside that EXEC (they skip the merge's
-    /// block), where a compare writes 0, so `d` holds their bit of `old`: what edge `n` brings.
-    fn merge_keeps_edge(&self, b: usize, args: &[Value], n: usize, k: usize) -> bool {
+    /// For a compare merged into a mask between edge `n`'s block and join `b`, check whether
+    /// the merge's old mask is what edge `n` brings. Edge `k` must bring `s_or d, t, vcc`,
+    /// where `t` is `s_andn2 t, old, exec` and the compare uses the same EXEC. Outside that
+    /// EXEC the compare writes zero, so the skipping lanes read their bit of `old`.
+    fn merge_keeps_edge(&self, b: usize, args: &[Value], n: usize, k: usize) -> Option<bool> {
         let p = self.x.p;
         let w = if self.x.native.wave64 { "_b64" } else { "_b32" };
         let dwords = if self.x.native.wave64 { 2 } else { 1 };
@@ -15640,25 +15716,25 @@ impl<'a> Lower<'a> {
             }
             v
         };
-        let Some(or) = def(args[k]).filter(|i| i.name() == format!("s_or{w}")) else { return false };
+        let or = def(args[k]).filter(|i| i.name() == format!("s_or{w}"))?;
         if !self.def_block.get(&args[k]).is_some_and(|&d| after[d]) || after[start] {
-            return false;
+            return None;
         }
-        (0..2).any(|s| {
-            let (Some(t), Some(c)) = (scalar(or, s), scalar(or, 1 - s)) else { return false };
-            let (Some(t), Some(cmp)) = (pair_def(or, t), pair_def(or, c)) else { return false };
-            let Some(old) = scalar(t, 0) else { return false };
-            t.name() == format!("s_andn2{w}")
+        (0..2).find_map(|s| {
+            let t = pair_def(or, scalar(or, s)?)?;
+            let cmp = pair_def(or, scalar(or, 1 - s)?)?;
+            let old = scalar(t, 0)?;
+            (t.name() == format!("s_andn2{w}")
                 && scalar(t, 1) == Some(EXEC)
                 && cmp.name().starts_with("v_cmp_")
                 && matches!(cmp.fields, Fields::Valu(_))
-                && exec(cmp) == exec(t)
-                && (0..dwords).all(|h| {
+                && exec(cmp) == exec(t))
+                .then(|| (0..dwords).all(|h| {
                     let want = if h == 0 { Some(args[n]) } else { self.pair_high(args[n]) };
                     // A value made again on the way to the merge is another value there.
                     want.is_some_and(|x| !self.def_block.get(&x).is_some_and(|&d| after[d]))
                         && t.read(Reg::S(old + h)).map(resolve) == want
-                })
+                }))
         })
     }
 
@@ -15787,6 +15863,64 @@ impl<'a> Lower<'a> {
             &[bitmap, k2, word, iu, iu, bit],
         );
         self.end_guarded(at, &[]);
+    }
+
+    /// Metal 3D texture views keep the physical mip depth. The descriptor
+    /// table supplies the W offset and count, in the word SRVs use for LOD.
+    fn volume_uav_bounds(&mut self, handle: V, dimensions: Option<V>) -> Option<(V, V)> {
+        if !self.x.volume_uav_range {
+            return None;
+        }
+        let index = *self.s.view_index.get(&handle)?;
+        let c = self.cur;
+        let offset = self.s.m.i32(super::HEAP_VIEWS);
+        let at = self.s.m.bin(c, Bin::Add, index, offset);
+        let word = self.view_word(at);
+        let zero = self.s.m.i32(0);
+        let max = self.s.m.i32(u16::MAX.into());
+        let shift = self.s.m.i32(16);
+        let first = self.s.m.bin(c, Bin::And, word, max);
+        let count = self.s.m.bin(c, Bin::LShr, word, shift);
+        let unwritten = self.s.m.cmp(c, pred::EQ, word, zero);
+        let count = self.s.m.select(c, unwritten, max, count);
+        let dimensions = dimensions.unwrap_or_else(|| {
+            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![self.s.t.i32; 4]);
+            self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[handle, zero])
+        });
+        let depth = self.s.m.extract(c, dimensions, 2);
+        let remaining = self.s.m.bin(c, Bin::Sub, depth, first);
+        let past = self.s.m.cmp(c, pred::IUGE, first, depth);
+        let remaining = self.s.m.select(c, past, zero, remaining);
+        let smaller = self.s.m.cmp(c, pred::IULT, count, remaining);
+        let count = self.s.m.select(c, smaller, count, remaining);
+        Some((first, count))
+    }
+
+    fn volume_uav_z(&mut self, kind: u32, handle: V, z: &mut V) -> Option<V> {
+        if kind != 4 {
+            return None;
+        }
+        let (first, count) = self.volume_uav_bounds(handle, None)?;
+        let c = self.cur;
+        let valid = self.s.m.cmp(c, pred::IULT, *z, count);
+        let physical = self.s.m.bin(c, Bin::Add, *z, first);
+        let zero = self.s.m.i32(0);
+        *z = self.s.m.select(c, valid, physical, zero);
+        Some(valid)
+    }
+
+    fn volume_uav_atomic_guard(&mut self, kind: u32, handle: V, z: &mut V, active: Option<V>, old: &mut [V]) -> Option<V> {
+        let Some(valid) = self.volume_uav_z(kind, handle, z) else {
+            return active;
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        for value in old {
+            // An inactive lane keeps the VGPR. An active lane outside the view reads zero.
+            let invalid = self.s.m.select(c, valid, *value, zero);
+            *value = active.map_or(invalid, |active| self.s.m.select(c, active, invalid, *value));
+        }
+        Some(active.map_or(valid, |active| self.s.m.bin(c, Bin::And, active, valid)))
     }
 
     fn image_op(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -15970,6 +16104,7 @@ impl<'a> Lower<'a> {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 self.s.flags |= flags::ROVS | flags::TYPED_UAV_LOADS | flags::INT64;
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x2000, 0x205))?;
+                let guard = self.volume_uav_atomic_guard(kind, h, &mut cs[2], guard, &mut old);
                 let at = self.begin_guarded(guard);
                 let (lo, hi) = self.read_modify_write64(self.cur, h, &cs, op, value, compare);
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
@@ -15983,6 +16118,7 @@ impl<'a> Lower<'a> {
             if wide && self.x.atomic_locks {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
+                let guard = self.volume_uav_atomic_guard(kind, h, &mut cs[2], guard, &mut old);
                 let at = self.begin_guarded(guard);
                 let (lo, hi) = self.locked_atomic64(h, &cs, coords, op, value, compare);
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
@@ -15999,6 +16135,7 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
             let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
+            let guard = self.volume_uav_atomic_guard(kind, h, &mut cs[2], guard, &mut old);
             let at = self.begin_guarded(guard);
             let (ty, suffix) = if wide {
                 (i64t, "i64")
@@ -16099,6 +16236,9 @@ impl<'a> Lower<'a> {
                 k += 1;
             }
             let h = self.handle(site, src, false, props)?;
+            let guard = self.volume_uav_z(kind, h, &mut cs[2]).map_or(guard, |valid| {
+                Some(guard.map_or(valid, |active| self.s.m.bin(c, Bin::And, active, valid)))
+            });
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
             args.extend(cs);
@@ -16161,6 +16301,11 @@ impl<'a> Lower<'a> {
             let d = self
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            let volume_depth = if uav && kind == 4 {
+                self.volume_uav_bounds(h, Some(d)).map(|(_, count)| count)
+            } else {
+                None
+            };
             let one = self.s.m.i32(1);
             let present = match kind {
                 1 => [true, false, false, true],
@@ -16173,6 +16318,8 @@ impl<'a> Lower<'a> {
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                 let x = if ch == 3 && uav || !present[ch as usize] {
                     one
+                } else if let Some(depth) = volume_depth.filter(|_| ch == 2) {
+                    depth
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
@@ -16186,6 +16333,7 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let mut valid_z = None;
         let r = if sample {
             let ss = self
                 .descriptors
@@ -16560,6 +16708,9 @@ impl<'a> Lower<'a> {
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
+            if uav {
+                valid_z = self.volume_uav_z(kind, h, &mut cs[2]);
+            }
             let mip = if name == "image_load_mip" {
                 addr_val(self, coords)?
             } else if uav {
@@ -16617,6 +16768,10 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
+            let x = valid_z.map_or(x, |valid| {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(c, valid, x, zero)
+            });
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -21499,6 +21654,8 @@ impl<'a> Lower<'a> {
                 } else {
                     None
                 };
+                let known = self.x.st.other.get(&arg).copied();
+                let agrees = |m| uniform || !self.mask_differs_on_edge(b, &phi.args, n, m);
                 let x = match (mask, self.vals.get(&arg)) {
                     (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     // Console flow: every lane arrives by the wave's edge, so data on it is the
@@ -21546,8 +21703,8 @@ impl<'a> Lower<'a> {
                     // SCC, a join that resolved): each lane's bit of it, unless another edge's
                     // mask may differ from it in the lanes of this one (`mask_differs_on_edge`).
                     (None, _)
-                        if let Some(&m) = self.x.st.other.get(&arg)
-                            && (uniform || !self.mask_differs_on_edge(b, &phi.args, n, m))
+                        if let Some(m) = known
+                            && agrees(m)
                             && !self.x.st.bools.support(m).iter().any(|a| {
                                 matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Quad(_))
                             }) =>
@@ -21555,8 +21712,17 @@ impl<'a> Lower<'a> {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
                     }
                     // A mask spilled to VGPR lanes and read back, or a join of masks (VIctory-macOS
-                    // 6f8fe556).
-                    (None, _) if let Some(r) = restored => r.map_err(|w| unsupported(offset, w))?,
+                    // 6f8fe556). A compare merged into a different old mask can overwrite the
+                    // skipping lanes' bits even if the value on their edge can be recovered.
+                    (None, _)
+                        if let Some(r) = restored
+                            && (known.is_none_or(agrees)
+                                || !(0..preds.len()).any(|k| {
+                                    k != n && self.merge_keeps_edge(b, &phi.args, n, k) == Some(false)
+                                })) =>
+                    {
+                        r.map_err(|w| unsupported(offset, w))?
+                    }
                     // As `no_mask_lane_on_edge`, through joins of masks (a region's mask its
                     // inner join made, the saved EXEC of an inner region): every mask they join
                     // is clear in the lanes of this edge.
@@ -21596,6 +21762,11 @@ impl<'a> Lower<'a> {
                         if !self.console_lanes
                             && let Some(all) = self.all_or_none(word, high.map(|h| h.args[n])) =>
                     {
+                        if self.x.native.stage == HwStage::Cs
+                            && !agrees(if all { Bool::TRUE } else { Bool::FALSE })
+                        {
+                            return Err(unsupported(offset, HOST_LANES));
+                        }
                         self.s.m.bool(all)
                     }
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
@@ -22458,6 +22629,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -22528,6 +22700,7 @@ mod tests {
             narrow_waves: false,
             wave32_host,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -22903,6 +23076,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -23297,6 +23471,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -24232,7 +24407,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known gap: on the host's lanes a constant 0 or -1 is taken as every lane's bit unchecked"]
     fn a_skip_edge_constant_of_no_lane_is_not_the_bit_either() {
         let Err(crate::ShaderError::Unsupported { what, .. }) =
             lowers(&skip_edge_constant(0xBE86_0380, SAVED_EXEC, false), 1 << 7)
@@ -24830,6 +25004,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25179,6 +25354,7 @@ mod tests {
             narrow_waves,
             wave32_host,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25516,6 +25692,7 @@ mod tests {
                 narrow_waves: false,
                 wave32_host: true,
                 zero_copy_memory: false,
+                volume_uav_range: false,
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
@@ -25600,6 +25777,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: true,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
         })
@@ -25767,5 +25945,161 @@ mod tests {
         assert!(holds(0, &[0xD838_0201, 0x0000_0003], one_id));
         assert!(!holds(0, &[0xDA00_0101, 0x0000_0003], one_id));
         assert!(holds(0, &[0xD9F8_0004, 0x0600_0803], one_id));
+    }
+
+    /// `s_buffer_load_dword<x4|x8|x16>` (by `count`) at byte `offset` (the immediate) of a raw
+    /// SRV at table dword 0 (s0), each dword stored to the raw UAV at table dword 4 so all are
+    /// read, lowered with `BAREMETAL_SHADER_OPT` bit 64 = `wide`: the raw buffer loads, as their
+    /// offset and mask (after 64bitMango 759c4d6b's test).
+    fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(u32, u32)> {
+        let op = match count {
+            4 => 10,
+            8 => 11,
+            16 => 12,
+            _ => unreachable!(),
+        };
+        let mut words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF408_0302,
+            0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF400_0404 | (op << 18),
+            0xFA00_0000 | (offset as u32 & 0x1F_FFFF), // s_buffer_load_dword<x4|x8|x16> s[16:..], s[8:11], <offset>
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        for k in 0..count {
+            words.extend([
+                0x7E02_0210 + k,       // v_mov_b32 v1, s<16 + k>
+                0xE070_0000 | (4 * k), // buffer_store_dword v1, off, s[12:15], 0 offset:<4k>
+                0x8003_0100,
+            ]);
+        }
+        words.push(S_ENDPGM);
+        let view = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        super::shader_opt::BITS.set(Some(if wide { super::shader_opt::WIDE_LOADS } else { 0 }));
+        let l = lower_wave(
+            &words,
+            vec![root(RootType::Table, 0, 0)],
+            vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 4)],
+            false,
+        );
+        super::shader_opt::BITS.set(None);
+        l.unwrap()
+            .raw_loads
+            .iter()
+            .map(|(_, args)| (args[2].unwrap() as u32, args[4].unwrap() as u32))
+            .collect()
+    }
+
+    /// The offset of every dword `calls` (as [`scalar_load_raw_loads`] gives them) read, in order.
+    fn dword_offsets(calls: &[(u32, u32)]) -> Vec<u32> {
+        calls
+            .iter()
+            .flat_map(|&(at, mask)| (0..4).filter(move |k| mask >> k & 1 != 0).map(move |k| at.wrapping_add(4 * k)))
+            .collect()
+    }
+
+    /// With `BAREMETAL_SHADER_OPT=64` the dwords of one scalar load are read four a call;
+    /// without it, a call each, at the same offsets.
+    #[test]
+    fn the_dwords_of_one_scalar_load_are_read_four_a_call_when_wide() {
+        for count in [4, 8, 16] {
+            let wide = scalar_load_raw_loads(count, 0, true);
+            assert_eq!(wide.len(), count as usize / 4, "{count} dwords, wide: {wide:x?}");
+            assert!(wide.iter().all(|&(_, mask)| mask == 0xF), "{wide:x?}");
+            let narrow = scalar_load_raw_loads(count, 0, false);
+            assert_eq!(narrow.len(), count as usize, "{count} dwords, a call each");
+            assert!(narrow.iter().all(|&(_, mask)| mask == 1), "{narrow:x?}");
+            assert_eq!(dword_offsets(&wide), dword_offsets(&narrow), "{count} dwords: the same bytes");
+        }
+    }
+
+    /// A load whose dwords wrap past 32 bits (`0xffff_fffc` plus 4 is 0 for a call a dword)
+    /// reads its wrapping group a dword a call, at the offsets the lowering without the switch
+    /// reads; the groups after it, and a load whose last dword is at `0xffff_fffc`, four a call.
+    #[test]
+    fn a_scalar_load_wrapping_past_32_bits_is_read_a_dword_a_call() {
+        // (dwords, the calls the switch makes)
+        for (count, calls) in [(4, 4), (8, 5), (16, 7)] {
+            let narrow = scalar_load_raw_loads(count, -4, false);
+            let wide = scalar_load_raw_loads(count, -4, true);
+            let offsets: Vec<u32> = (0..count).map(|k| (4 * k).wrapping_sub(4)).collect();
+            assert_eq!(dword_offsets(&narrow), offsets, "{count} dwords, a call each");
+            assert_eq!(dword_offsets(&wide), offsets, "{count} dwords, wide");
+            assert_eq!(wide.len(), calls, "{count} dwords, wide: {wide:x?}");
+        }
+        // Its last dword at 0xffff_fffc, its bytes below 2^32: one call.
+        assert_eq!(scalar_load_raw_loads(4, -16, true), [(0xffff_fff0, 0xF)]);
+    }
+
+    /// `BAREMETAL_SHADER_OPT`'s bits, decimal or hex; none when unset or unreadable.
+    #[test]
+    fn the_shader_opt_bits_are_read_or_none() {
+        use super::shader_opt::bits;
+        assert_eq!(bits(None), 0);
+        assert_eq!(bits(Some("0")), 0);
+        assert_eq!(bits(Some(" 64 ")), 64);
+        assert_eq!(bits(Some("0x40")), 64);
+        assert_eq!(bits(Some("192")), 192);
+        assert_eq!(bits(Some("0xC0")), 192);
+        assert_eq!(bits(Some("on")), 0);
+        assert_eq!(bits(Some("")), 0);
+    }
+
+    /// The quad forms: the identity, the four broadcasts and the three swaps; any other pattern
+    /// (a pair broadcast, a rotation) has none.
+    #[test]
+    fn a_quad_permutation_has_a_quad_form_only_when_it_is_one_operation() {
+        use super::shader_opt::{QuadForm, quad_form};
+        let pattern = |p: [u8; 4]| p.iter().enumerate().fold(0u8, |acc, (n, &l)| acc | l << (2 * n));
+        assert_eq!(quad_form(pattern([0, 1, 2, 3])), Some(QuadForm::Own));
+        for k in 0..4 {
+            assert_eq!(quad_form(pattern([k; 4])), Some(QuadForm::Lane(k)), "broadcast {k}");
+        }
+        assert_eq!(quad_form(0xB1), Some(QuadForm::Swap(0)), "[1,0,3,2]: across X");
+        assert_eq!(quad_form(0x4E), Some(QuadForm::Swap(1)), "[2,3,0,1]: across Y");
+        assert_eq!(quad_form(0x1B), Some(QuadForm::Swap(2)), "[3,2,1,0]: across the diagonal");
+        for p in [[1, 1, 3, 3], [0, 0, 2, 2], [1, 2, 3, 0], [0, 1, 0, 1], [3, 2, 0, 1]] {
+            assert_eq!(quad_form(pattern(p)), None, "{p:?}");
+        }
+        // Every form reads, for each lane, the lane the pattern names.
+        for p in 0..=255u8 {
+            let Some(form) = quad_form(p) else { continue };
+            for n in 0..4u8 {
+                let read = match form {
+                    QuadForm::Own => n,
+                    QuadForm::Lane(k) => k,
+                    QuadForm::Swap(k) => n ^ (k + 1),
+                };
+                assert_eq!(read, p >> (2 * n) & 3, "pattern {p:#04x}, lane {n}");
+            }
+        }
+    }
+
+    /// `ds_swizzle_b32`'s quad mode gives its low byte; its bit-mask mode gives the pattern of
+    /// its masks where they stay in the quad, and none where they leave it.
+    #[test]
+    fn a_swizzle_offset_gives_its_quad_pattern() {
+        use super::shader_opt::swizzle_pattern;
+        assert_eq!(swizzle_pattern(0x80B1), Some(0xB1));
+        // and = 0x1F, or = 0, xor = 1: lane XOR 1, [1,0,3,2].
+        assert_eq!(swizzle_pattern(0x1F | 1 << 10), Some(0xB1));
+        // and = 0x1C, or = 0, xor = 0: every lane reads quad lane 0.
+        assert_eq!(swizzle_pattern(0x1C), Some(0x00));
+        // xor = 4 leaves the quad; and-mask bit 2 clear leaves it too.
+        assert_eq!(swizzle_pattern(0x1F | 4 << 10), None);
+        assert_eq!(swizzle_pattern(0x1B), None);
     }
 }

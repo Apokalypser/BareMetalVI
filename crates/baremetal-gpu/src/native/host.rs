@@ -214,8 +214,11 @@ mod table_clean;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
+    #[cfg(target_os = "macos")]
+    texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
     cache_mirrors: bool,
+    keep_placed_srv: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -708,6 +711,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         NativeHost {
             backend,
+            keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
@@ -778,6 +782,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             clearable: RefCell::default(),
             #[cfg(target_os = "macos")]
             held_memory: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            texture_gpu_writes: RefCell::default(),
         }
     }
 
@@ -818,25 +824,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let resources = self.resources.borrow();
         match decode(view, &resources)? {
             Decoded::Buffer { addr, size, .. } => Some((ClearTarget::Buffer(addr, size as usize), "buffer".into(), (size, 0))),
-            Decoded::Image { resource, mips, .. } => {
+            Decoded::Image { resource, mips, slices, .. } => {
                 let Some(Res::Texture(texture)) = resources.get(&resource) else { return None };
                 let texture = texture.clone();
-                let info = texture_info_of(resource);
-                let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
+                let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+                let info = texture_info_of(resource).or_else(|| {
+                    let (address, desc) = regions.then(|| super::uav_clear_regions::placed_texture(view)).flatten()?;
+                    crate::resource::placed_info(address, desc)
+                });
+                let (format, size) = info.as_ref().map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
                     return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
                 }
-                // shortcut: only a texture that is also a render target can be an attachment;
-                // one that is unordered access alone is not cleared (a blit from a filled
-                // buffer would do it). Upgrade when a title's clear of such a texture is seen
-                // (`glue::clear_unordered` warns once).
-                if !self.clearable.borrow().contains(&resource) {
+                let attachable = self.clearable.borrow().contains(&resource);
+                let mip = mips.map_or(0, |m| m.0 as usize);
+                if regions
+                    && let Some(desc) = info.and_then(|i| i.desc())
+                    && desc.dim != TexDim::D3
+                {
+                    let target = super::uav_clear_regions::target(&self.backend, texture, &desc, mip, slices, attachable)?;
+                    return Some((target, format!("texture of format {format} level {mip}"), size));
+                }
+                if !attachable {
                     return None;
                 }
-                let mip = mips.map_or(0, |m| m.0 as usize);
                 let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
@@ -907,7 +921,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
-            let desc = ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            let desc = twin::plane_view(format, mips, swizzle);
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
@@ -979,7 +993,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => return None,
         };
         let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || mip != 0 {
+        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -1471,6 +1485,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok((_, ptr)) => {
                     // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
                     unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    #[cfg(target_os = "macos")]
+                    super::note_texture_write(*dst as usize, *len);
                     paid += 1;
                 }
                 Err(e) => lost_fill(c, &e),
@@ -3071,8 +3087,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _ = (record, nothing, constant);
     }
 
+    /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
+    /// ordinary invalidation. Leave both the descriptor and its side tables intact for the retry.
+    fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> bool {
+        use crate::descriptor::View;
+        let Some(old) = heap.shown(index) else { return false };
+        let mirrored = heap.mirrored.borrow();
+        let Some(stamp) = mirrored.get(&index) else { return false };
+        if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
+            return false;
+        }
+        let views = crate::descriptor::view_records();
+        let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
+            (views.get(stamp.record), views.get(record))
+        else { return false };
+        // The placed key also ignores resource-description padding.
+        if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
+            return false;
+        }
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let replacement = super::textures::placed_key(address, res);
+        if !self.is_evicted(replacement) || self.is_covered(replacement) {
+            return false;
+        }
+        self.wanted.borrow_mut().push(replacement);
+        true
+    }
+
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
+        if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
+            return Ok(false);
+        }
         Self::forget_entry(heap, index);
         let miss = match self.cached_mirror(heap, index, record, memory, epoch) {
             Ok(()) => return Ok(true), Err(reason) => reason,
@@ -3270,8 +3316,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY })?;
-                        self.backend.write_texture(&heap.heap, index, &v, 0.0);
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
@@ -3288,6 +3334,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 swizzle,
                             },
                         )?;
+                        let min_lod = super::descriptors::host_min_lod(min_lod, first, dropped);
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
@@ -3849,6 +3896,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
                     continue;
                 }
+                if u.slot == baremetal_shader::emit::FRAME_SECONDS {
+                    args.set_dword(block, u.index as usize, super::exposure::step_bits());
+                    continue;
+                }
                 if u.slot == QUAD_SAMPLE_MASK {
                     args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
                     continue;
@@ -3951,19 +4002,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
-    /// `HEAP_VIEWS` its minimum LOD clamp ([`super::descriptors::min_lod_word`]).
+    /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let lod = view.map_or(0, |v| super::descriptors::min_lod_word(v, &self.resources.borrow()));
-        Self::write_stride_words(pages, index, self.stride_word(view), lod);
+        let image = view.map_or(0, |v| self.image_word(v));
+        Self::write_stride_words(pages, index, self.stride_word(view), image);
+    }
+
+    fn image_word(&self, view: &crate::descriptor::View) -> u32 {
+        super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
 
     /// [`Self::write_strides`] with the two dwords given.
-    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, lod: u32) {
-        // Shaders read no index past `HEAP_VIEWS`; the clamps follow there.
+    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, image: u32) {
+        // Shaders read no view index past `HEAP_VIEWS`; the image words follow there.
         let views = baremetal_shader::emit::HEAP_VIEWS as usize;
         if index < views {
             pages.write_at(index, &[stride]);
-            pages.write_at(views + index, &[lod]);
+            pages.write_at(views + index, &[image]);
         }
     }
 
@@ -3971,7 +4026,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// takes a buffer view from the resource heap itself looks up before it reads the entry).
     /// One dword for every index a shader can compute (`HEAP_VIEWS`): the buffer view's element
     /// size at the title's entries, 0 elsewhere (the shader then reads the null buffer view); then
-    /// as many for the texture views' minimum LOD clamps (0 elsewhere).
+    /// as many for the image view metadata (minimum LOD clamps and 3D UAV ranges).
     /// Made at first use from the heap as the title's memory has it now and kept current by
     /// [`Self::mirror`] (also for a bound table's record the title zeroed with stores,
     /// [`Self::remirror_tables`]). shortcut: an entry the title copied or zeroed as bytes outside
@@ -3981,7 +4036,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(made.clone());
         }
         self.write_null_buffers(heap)?;
-        // A stride, then a LOD clamp, for every index a shader can compute.
+        // A stride, then image metadata, for every index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         let step = Self::step(heap.kind);
         for index in 0..heap.count {
@@ -4827,7 +4882,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        let of_texture = |t: &Rc<B::Texture>| twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t)).cloned();
+        let of_texture = |t: &Rc<B::Texture>| {
+            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
+        };
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -5149,6 +5206,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn drain_texture_gpu_writes(&self) {
+        self.texture_gpu_writes.borrow_mut().drain(|mark| self.backend.work_done(mark));
     }
 
     /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
@@ -5720,6 +5782,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
+        #[cfg(target_os = "macos")]
+        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -5728,6 +5792,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        #[cfg(target_os = "macos")]
+        if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
+            self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
+        }
         if let Some(t0) = t0 {
             let total = t0.elapsed();
             let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
@@ -5798,8 +5866,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let front = held.pop_front().expect("front exists");
             for &(dst, len, value) in &front.fills {
                 match self.resolve_or_alias(dst, len as u64) {
-                    // SAFETY: the range lies inside title memory mapped now: it resolved.
-                    Ok((_buffer, ptr)) => unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) },
+                    Ok((_buffer, ptr)) => {
+                        // SAFETY: the range lies inside title memory mapped now: it resolved.
+                        unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
+                        #[cfg(target_os = "macos")]
+                        super::note_texture_write(dst as usize, len);
+                    }
                     Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
                 }
             }
@@ -5823,6 +5895,8 @@ pub(crate) enum ClearTarget<B: GraphicsBackend> {
     /// The attachment and the host format a clear writes it in (`None`: not known, a texture
     /// the title did not describe).
     Texture(Rc<B::Texture>, Option<Format>),
+    /// Clear through a scratch attachment and blit into this texture.
+    StagedTexture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }
@@ -5998,6 +6072,49 @@ fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
+    let mut host = NativeHost::new(baremetal_metal::metal::Metal::new().unwrap());
+    host.keep_placed_srv = true;
+    let mut slot = [0u32; 8];
+    let at = slot.as_mut_ptr() as u64;
+    let heap = host.heap(HeapKind::Resource, at, 1).unwrap();
+    let mut words = [0u32; 14];
+    (words[0], words[8]) = (3, 28);
+    let view = |address: u64, unordered| {
+        let mut words = words;
+        words[1] = address as u32;
+        let mut d = [0u32; 16];
+        (d[0], d[1], d[5], d[10], d[11]) = (28, 4, 1, address as u32, (address >> 32) as u32);
+        if unordered {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &words, &d, at);
+        } else {
+            crate::descriptor::create_placed_srv(std::ptr::null(), &words, &d, at);
+        }
+        super::textures::placed_key(address, &words)
+    };
+    let texture = Rc::new(host.backend.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap());
+    let old = view(0x40_0000, false);
+    host.register_texture(old, &texture);
+    assert!(host.mirror(at).unwrap());
+    let next = view(0x50_0000, false);
+    host.register_texture(next, &texture);
+    host.evict_texture(next);
+    assert!(!host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), Some(old));
+    assert_eq!(host.take_wanted(), [next]);
+
+    // An unordered view cannot keep a read-only view in the slot.
+    view(0x50_0000, true);
+    assert!(!host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), None);
+    view(0x50_0000, false);
+    host.register_texture(next, &texture);
+    assert!(host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), Some(next));
+}
+
 #[test]
 fn the_pass_trace_names_views_without_a_texture_by_kind() {
     assert_eq!(untextured_srv(0, false, Some([34, 4, 0, 0, 0, 0, 0, 0, 0, 0])), "null:f34:dim4");
@@ -6130,7 +6247,7 @@ mod tests {
         let root = vec![Some(Root::View(0x7000_0180)), Some(Root::Constants(vec![7, 8]))];
         let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
         let b = Binding {
-            dwords: 8,
+            dwords: 9,
             user_data: vec![
                 ud(0, 1, RootType::Constants, 1),
                 ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
@@ -6140,6 +6257,7 @@ mod tests {
                 ud(5, 0, RootType::Descriptor, 0),
                 ud(6, 0, RootType::Descriptor, 1),
                 ud(7, DISPATCH_THREADS, RootType::Constants, 1),
+                ud(8, baremetal_shader::emit::FRAME_SECONDS, RootType::Constants, 0),
             ],
             ..Binding::default()
         };
@@ -6161,7 +6279,7 @@ mod tests {
         h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p).unwrap();
         assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
         let view = addr::pair_index(8, 1);
-        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5]);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5, super::super::exposure::step_bits()]);
         assert_eq!(p.root.0, want.0);
     }
 
