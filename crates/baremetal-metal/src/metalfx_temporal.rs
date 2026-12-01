@@ -100,6 +100,12 @@ impl TemporalScaler {
             d.setOutputWidth(desc.output[0]);
             d.setOutputHeight(desc.output[1]);
             d.setAutoExposureEnabled(desc.auto_exposure);
+            // Compile the upscaler now rather than in the background. A world run aborted
+            // making a scaler on a title thread (MPSGraph: "device may not be nil") while
+            // MetalFX's background prewarm for an earlier scaler ran on a GCD thread: a race
+            // between the two is the lead (#745). Apple's header says the output is the same
+            // either way; the cost is a one-off wait here.
+            d.setRequiresSynchronousInitialization(true);
             d.newTemporalScalerWithDevice(dev)
         };
         let scaler =
