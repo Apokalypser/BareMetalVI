@@ -596,7 +596,7 @@ super::switches! {
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "0", Shader, Experimental, Value,
-        "Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15)";
+        "Bit 64 groups raw loads. Bit 128 folds exact quad swaps. Bit 512 runs one split LDS wave in lockstep first (#627, #745, review by 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

@@ -877,6 +877,14 @@ fn emit_kept(
             return Ok(shader);
         }
     }
+    // `BAREMETAL_SHADER_OPT` bit 512 (`lower::lockstep_first`): one split console wave with LDS
+    // in lockstep before the fast path; the chain below as before where lockstep refuses.
+    if lower::lockstep_first(native, p)
+        && lockstep::fits(native, st, &options)
+        && let Ok(shader) = lockstep::retry(c, native, p, io, res, options, false)
+    {
+        return Ok(shader);
+    }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of

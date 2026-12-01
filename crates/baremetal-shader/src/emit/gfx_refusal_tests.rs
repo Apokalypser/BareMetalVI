@@ -3963,6 +3963,25 @@ fn emit_cs_by(
     lds: bool,
     fast: bool,
 ) -> Result<super::HostShader, ShaderError> {
+    with_cs(words, wave64, threads, lds, |c, native, p, st, io, res, options| {
+        if fast {
+            return super::emit_fast(c, native, p, st, io, res, options, None, super::MeshFit::default());
+        }
+        super::emit_with(c, native, p, st, io, res, options)
+    })
+}
+
+/// `f` of [`emit_cs`]'s program of `threads` lanes, its parts and the options of a 32-lane host.
+#[allow(clippy::type_complexity)]
+fn with_cs<R>(
+    words: &[u32],
+    wave64: bool,
+    threads: u32,
+    lds: bool,
+    f: impl FnOnce(
+        &Container, &NativeProgram, &ir::Program, &structure::Structured, &io::Io, &resource::Resources, Options,
+    ) -> Result<R, ShaderError>,
+) -> Result<R, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -3983,10 +4002,50 @@ fn emit_cs_by(
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
     let options = Options { wave32_host: true, ..Options::default() };
-    if fast {
-        return super::emit_fast(&c, &native, &p, &st, &io, &res, options, None, super::MeshFit::default());
+    f(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// Each lane writes its id to LDS at `4 * id` and stores the word at `4 * id + 4`: in a group of
+/// one console wave on a 32-lane host, lane 31 reads what lane 32, in the other host wave, wrote.
+const NEIGHBOUR_LDS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xD8D8_0004,
+    0x0200_0001, // ds_read_b32 v2, v1 offset:4
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+/// `BAREMETAL_SHADER_OPT` bit 512 (#745, B3.3): a wave64 group of one console wave with LDS and
+/// no atomic is translated in lockstep before the fast path. Without the bit, and for a group of
+/// several waves, a program without LDS or one with an LDS atomic, the translation is as before.
+#[test]
+fn one_split_wave_with_lds_is_translated_in_lockstep_first_with_bit_512() {
+    let emit = |words: &[u32], threads: u32, lds: bool, bits: u32| {
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let shader = emit_wave64_cs(words, threads, lds);
+        super::lower::SHADER_OPT_BITS.set(None);
+        shader.unwrap_or_else(|e| panic!("{threads} lanes, bits {bits}: {e}")).dxil
+    };
+    let fast = emit_cs_by(NEIGHBOUR_LDS, true, 64, true, true).unwrap().dxil;
+    let lockstep = with_cs(NEIGHBOUR_LDS, true, 64, true, |c, native, p, _, io, res, options| {
+        super::lockstep::retry(c, native, p, io, res, options, false)
+    })
+    .unwrap()
+    .dxil;
+    assert_ne!(fast, lockstep, "the two translations differ");
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 0), fast, "without the bit: the fast path");
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 512), lockstep, "with the bit: lockstep");
+
+    // ds_add_u32 v1, v0 in place of the write: an LDS atomic keeps the fast path.
+    let atomic = [&NEIGHBOUR_LDS[..1], &[0xD800_0000, 0x0000_0001], &NEIGHBOUR_LDS[3..]].concat();
+    for (words, threads, lds) in [(NEIGHBOUR_LDS, 128, true), (LOCKSTEP_READLANE, 64, false), (&atomic[..], 64, true)] {
+        assert_eq!(emit(words, threads, lds, 512), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
     }
-    super::emit_with(&c, &native, &p, &st, &io, &res, options)
 }
 
 /// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the

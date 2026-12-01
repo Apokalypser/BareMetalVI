@@ -36,6 +36,7 @@ mod synchronized;
 mod paired;
 mod rect;
 mod shader_opt;
+pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
