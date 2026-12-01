@@ -4884,7 +4884,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_all_writes: false,
             heap_ranges: (range_start, range_start),
         };
-        self.forget_released();
+        { let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
         match cmd {
             Cmd::Dispatch {
                 root,
@@ -4897,9 +4897,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ..
             } => {
                 if let Some(a) = indirect {
-                    p.indirect = Some(self.resolve_or_alias(*a, 12)?);
+                    { let _t = Timer::new(Metric::PrepResolve); p.indirect = Some(self.resolve_or_alias(*a, 12)?); }
                 }
                 if let Some((a, index)) = count {
+                    let _t = Timer::new(Metric::PrepResolve);
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
@@ -4910,26 +4911,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         tracing::info!(?groups, threads = ?pso.threads, "dispatch");
                     }
                 }
-                self.trace_draw(root, pso.binding.as_ref(), true);
-                self.trace_root_span(root, pso.binding.as_ref(), groups);
-                self.remirror_tables(root, pso.binding.as_ref());
+                { let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
+                { let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
+                { let _t = Timer::new(Metric::PrepRemirror); self.remirror_tables(root, pso.binding.as_ref()); }
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
-                self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+                { let _t = Timer::new(Metric::PrepTyped); self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref()); }
                 match &pso.binding {
                 Some(b) => {
-                    self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
+                    { let _t = Timer::new(Metric::PrepTranslated); self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?; }
                     if b.memory {
-                        self.memory_args(heaps.0.as_ref(), &mut p)?;
+                        { let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                     } else if let Some(h) = p.heap.clone() {
-                        self.write_pairs(&h)?;
+                        { let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                     }
                     if b.view_addresses {
-                        self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                        { let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                     }
                     if b.atomic_locks {
-                        self.lock_word_args(&mut p)?;
+                        { let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                     }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                    let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
                         &b.heap_access,
                         false,
@@ -4942,7 +4944,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.heap_ranges = (range_start, ranges.len());
                 }
                 None => {
-                    self.root_args(root, &mut p)?;
+                    { let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                     p.heap_all_stages = STAGE_FIRST;
                     p.heap_all_writes = true;
                 }
@@ -4963,65 +4965,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
                 }
                 if let Some((a, index)) = count {
+                    let _t = Timer::new(Metric::PrepResolve);
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
                 if !vertex.is_empty() {
-                    self.trace_draw(root, binding.as_deref(), false);
+                    { let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
                 }
-                self.remirror_tables(root, binding.as_deref());
+                { let _t = Timer::new(Metric::PrepRemirror); self.remirror_tables(root, binding.as_deref()); }
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
-                self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
-                self.trace_root_span(root, binding.as_deref(), &[0; 3]);
-                self.trace_content(root, vertex, call, binding.as_deref(), targets);
+                { let _t = Timer::new(Metric::PrepTyped); self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref()); }
+                { let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, binding.as_deref(), &[0; 3]); }
+                { let _t = Timer::new(Metric::PrepTrace); self.trace_content(root, vertex, call, binding.as_deref(), targets); }
                 match binding {
                     Some(b) => {
-                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                        { let _t = Timer::new(Metric::PrepTranslated); self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?; }
                         if b.memory {
-                            self.memory_args(heaps.0.as_ref(), &mut p)?;
+                            { let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                         }
                         if b.view_addresses {
-                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                            { let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                         }
                         if b.atomic_locks {
-                            self.lock_word_args(&mut p)?;
+                            { let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
-                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                            { let _t = Timer::new(Metric::PrepTranslated); self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?; }
                             if ps.memory {
-                                self.memory_args(heaps.0.as_ref(), &mut p)?;
+                                { let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                             }
                             if ps.view_addresses {
-                                self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                                { let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                             }
                             if ps.atomic_locks {
-                                self.lock_word_args(&mut p)?;
+                                { let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
                         if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
                             && let Some(h) = p.heap.clone()
                         {
-                            self.write_pairs(&h)?;
+                            { let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                         }
                     }
-                    None => self.root_args(root, &mut p)?,
+                    None => { let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
                     for &(slot, address, size) in vertex {
+                        let _t = Timer::new(Metric::PrepResolve);
                         let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
                         p.vertex.push((slot, buffer, ptr));
                     }
                     if matches!(call, DrawCall::Indexed { .. })
                         && let Some((a, size, _)) = index
                     {
-                        p.index = Some(self.resolve_span(*a, u64::from(*size))?);
+                        { let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span(*a, u64::from(*size))?); }
                     }
                 }
                 match binding {
                     Some(b) => {
                         let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                        let _t = Timer::new(Metric::PrepRanges);
                         push_stage_heap_ranges(
                             &b.heap_access,
                             false,
@@ -5036,6 +5041,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .as_ref()
                             .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
                         {
+                            let _t = Timer::new(Metric::PrepRanges);
                             push_stage_heap_ranges(
                                 ps_access,
                                 true,
@@ -5212,7 +5218,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c, &mut heap_ranges);
+            let prepared = {
+                let _kind = Timer::counted(
+                    match c {
+                        Cmd::Dispatch { .. } => Metric::PrepDispatch,
+                        Cmd::Draw { .. } => Metric::PrepDraw,
+                        _ => Metric::PrepOtherCmd,
+                    },
+                    match c {
+                        Cmd::Dispatch { .. } => Metric::PrepDispatches,
+                        Cmd::Draw { .. } => Metric::PrepDraws,
+                        _ => Metric::PrepOthers,
+                    },
+                );
+                self.prep(c, &mut heap_ranges)
+            };
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -5224,13 +5244,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok(p) => {
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
+                        let _t = Timer::new(Metric::PrepNoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
-                    let more = self.more_records(c, &p);
+                    let more = {
+                        let _t = Timer::new(Metric::PrepMore);
+                        self.more_records(c, &p)
+                    };
                     cmds.push(c);
                     preps.push(p);
                     for q in more {
