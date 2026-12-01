@@ -537,6 +537,8 @@ super::switches! {
         "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    MSC_GPU_FAMILY: Enum = "off", Metal, Experimental, Value,
+        "1: shader converter targets this GPU's family and macOS. check compares each library (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
