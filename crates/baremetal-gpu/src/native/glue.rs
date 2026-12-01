@@ -2577,6 +2577,15 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
+/// A title barrier call (`what`) in the pass trace's window, at the command it comes before, so
+/// `PASS ... kind=title-barrier` lines sit between the dispatches around them.
+pub(crate) fn pass_note_barrier(this: This, what: &str) {
+    with_plain_list(this, |l| {
+        let at = l.list.cmds.len();
+        l.list.notes.push((at, format!("kind=title-barrier {what}")));
+    });
+}
+
 pub(crate) fn barrier(this: This) {
     with_plain_list(this, |l| {
         if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
@@ -5461,9 +5470,9 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 
 /// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
 /// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
-/// first entry, and for a root view its title address, whether a pool maps it and its first
-/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
-/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// first entry, and for a root view its title address, whether a pool maps what was read and its
+/// first 256 bytes (128, 64 or 32 near the end of a mapping: `root_words`) as title memory holds
+/// them when the dispatch is recorded (the GPU reads them later). A program handed title addresses in root views (the ray-tracing structure builder's)
 /// names no view the pass trace can list: this is where its buffers and counts show.
 fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
     static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5480,10 +5489,8 @@ fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
                 tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
             }
             Some(super::list::Root::View(address)) => {
-                let mut bytes = [0u8; 32];
-                let read = super::safe_read(*address as *const u8, &mut bytes);
-                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
-                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+                let (read, head) = super::root_words::view_words(*address);
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, head.len() as u64 * 4).is_some(), read, ?head, "compute root");
             }
             Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
             None => {}
