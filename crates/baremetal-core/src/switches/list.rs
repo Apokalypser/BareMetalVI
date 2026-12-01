@@ -125,6 +125,8 @@ super::switches! {
         "Logs DirectStorage staging bytes and per-lane queue counts every 3 s";
     DUMP_BCPACK: String = "unset", Hle, Diagnostic, Value,
         "Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded";
+    DSP_CONVOLVE: Bool = "off", Hle, Experimental, OnlyOne,
+        "Uses the title's response for mono DSP convolution on Rosetta (#528, review by 2026-12-15)";
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,

@@ -9,15 +9,12 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed from the title's own impulse
-//! response: the hardware takes it already in its own partitioned
-//! frequency-domain layout, which is not known, so `StreamDesc::ir` is not
-//! read. With `BAREMETAL_GUESS_DSP=1`, a convolution stream instead gets a
-//! short synthetic decaying-noise tail (see `synthetic_ir`), carried across
-//! blocks so it does not reset at every block boundary; this is a CPU
-//! fallback approximation of reverb coloration, not the title's actual
-//! effect, and without the variable set the output is silence as before.
-//! Other block transforms stay silent either way: their shape is unknown.
+//! On macOS x86_64, `BAREMETAL_DSP_CONVOLVE=1` uses the supplied impulse
+//! response for mono 1,024-frame convolution streams. The stream stores the
+//! response and carries the input spectra across blocks.
+//! `BAREMETAL_GUESS_DSP=1` still supplies a synthetic tail for other convolution
+//! streams. With both switches off, the output is silence. Other transform
+//! kinds remain silent.
 //!
 //! With `BAREMETAL_DUMP_DSP=<dir>` set at activation, each stream's own
 //! impulse response is captured to `<dir>/stream<n>_ir.f32` and every
@@ -27,10 +24,6 @@
 //! files are the title's own audio data: never commit, attach or post them,
 //! as for the shader dumps; each stream's block and output capture stops at
 //! 64 MiB.
-// shortcut: convolution streams get one fixed synthetic decay instead of the
-// title's impulse response, behind BAREMETAL_GUESS_DSP=1 since it is unverified
-// against a real run; other transform kinds stay silent regardless. Upgrade
-// once the hardware's partitioned IR layout is documented.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -42,6 +35,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod impulse_response;
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -94,6 +90,8 @@ pub struct Stream {
     /// Uniformly partitioned overlap-save FFT convolver for `CONVOLUTION`
     /// streams (preallocated at activation, zero allocations per block).
     convolver: Option<PartitionedConvolver>,
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    impulse_response: Option<impulse_response::Convolver>,
     /// Capture directory and stream number when `BAREMETAL_DUMP_DSP` is set.
     dump: Option<(PathBuf, u32, std::cell::Cell<u64>)>,
     status: Box<Status>,
@@ -204,8 +202,7 @@ fn dump_block(
 }
 
 /// Appends one command's output block to `<dir>/stream<n>_out.f32`, after
-/// the stream has filled it, so a capture shows either the silence or the
-/// `BAREMETAL_GUESS_DSP` result the title actually heard.
+/// the stream has filled it, so a capture shows the samples the title received.
 fn dump_output(dir: &std::path::Path, n: u32, written: &std::cell::Cell<u64>, output: &[f32]) {
     append_f32(dir, n, "out", written, output);
 }
@@ -638,7 +635,13 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let convolver = (kind == CONVOLUTION).then(|| {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let impulse_response = impulse_response::activate(desc);
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let has_impulse_response = impulse_response.is_some();
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    let has_impulse_response = false;
+    let convolver = (kind == CONVOLUTION && !has_impulse_response).then(|| {
         let ir = synthetic_ir(TAPS);
         PartitionedConvolver::new(frames as usize, channels as usize, &ir)
     });
@@ -648,6 +651,8 @@ pub extern "system" fn XDspActivate(
         channels: desc.channels,
         kind,
         convolver,
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        impulse_response,
         dump,
         status: Box::new(Status {
             submitted: 0,
@@ -676,9 +681,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: a convolution stream with an input gets
-/// the synthetic reverb tail (see module docs); everything else stays
-/// silence.
+/// Completes the command at once and publishes its ticket after writing the output.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -699,7 +702,26 @@ pub extern "system" fn XDspSubmitCommand(
         };
         dump_block(dir, *n, written, command.gains, input);
     }
-    if !command.output.is_null() {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let mut handled = false;
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    let handled = false;
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    if !command.input.is_null()
+        && !command.output.is_null()
+        && let Some(convolver) = stream.impulse_response.as_mut()
+    {
+        // SAFETY: The title supplies one input block. It may overlap the output.
+        let input = unsafe { std::slice::from_raw_parts(command.input, samples) };
+        let result = convolver.process(input, command.gains[0]);
+        // SAFETY: The input borrow ended above. The title supplies one writable output block.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+        for (sample, value) in output.iter_mut().zip(result) {
+            *sample = value.re;
+        }
+        handled = true;
+    }
+    if !handled && !command.output.is_null() {
         if guess_dsp()
             && stream.kind == CONVOLUTION
             && !command.input.is_null()
