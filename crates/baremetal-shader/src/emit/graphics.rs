@@ -218,6 +218,8 @@ fn sized_constants_fit(layout: &[RootParam]) -> Result<(), ShaderError> {
         } else {
             continue;
         };
+        // 0 is the records' raw root type of root constants (`RootType::from_raw`), as compute's
+        // same check reports it (`native::fspx_program`); 2 in those records is the kind (a CBV).
         return Err(ShaderError::FspxRoot { root: 0, what });
     }
     Ok(())

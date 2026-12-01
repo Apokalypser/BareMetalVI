@@ -2656,9 +2656,10 @@ pub(crate) fn infer_roots_placed(
                 // the low half (a heap index the program computes: `s_add_u32 lo, base, index;
                 // s_add_u32 hi, 0, src_scc`, as `Tracer::scc_carry` takes it for a declared heap).
                 // In a graphics program the carry is taken only at an SGPR the root signature's
-                // flags place a heap in (`heap_sgprs`, `Tracer::heap_carry`): the guessed layouts
-                // without a root signature declare too few root constants, and the G-buffer mesh
-                // programs that load records this way read the heap only where it places it (#11).
+                // flags place a heap in (`heap_sgprs`, `Tracer::heap_carry`). Without the root
+                // signature the guessed layouts size root constants wrongly, so an SGPR no record
+                // names may be a root constant's words, not a heap. Guess (#11): the heaps sit
+                // where the root signature's flags place them.
                 let carried = t.heap_carry(lo, hi, heap_sgprs, res, smp);
                 if t.high_half(hi, None)
                     || stage == HwStage::Cs && t.scc_carry_of_add(lo, hi)

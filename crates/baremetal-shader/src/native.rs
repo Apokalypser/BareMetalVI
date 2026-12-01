@@ -720,15 +720,15 @@ fn rts0(blob: &[u8]) -> Option<&[u8]> {
 
 /// `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`: the shaders index the CBV/SRV/UAV
 /// heap themselves (SM 6.6 `ResourceDescriptorHeap`).
-pub(crate) const ROOT_RESOURCE_HEAP_INDEXED: u32 = 0x400;
+const ROOT_RESOURCE_HEAP_INDEXED: u32 = 0x400;
 /// `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`: the same for the sampler heap
 /// (`SamplerDescriptorHeap`).
-pub(crate) const ROOT_SAMPLER_HEAP_INDEXED: u32 = 0x800;
+const ROOT_SAMPLER_HEAP_INDEXED: u32 = 0x800;
 
 /// The `D3D12_ROOT_SIGNATURE_FLAGS` of a root signature blob (bare `RTS0` or a DXBC container):
 /// the header's sixth dword (+20), at the same place in every version [`rts0`] reads; `None` for
 /// a blob too short, not a root signature, or of another version.
-pub(crate) fn root_signature_flags(blob: &[u8]) -> Option<u32> {
+fn root_signature_flags(blob: &[u8]) -> Option<u32> {
     u32_at(rts0(blob)?, 20).ok()
 }
 
@@ -736,22 +736,22 @@ pub(crate) fn root_signature_flags(blob: &[u8]) -> Option<u32> {
 /// container): a descriptor table 1 (its 32-bit heap address), root constants their
 /// `Num32BitValues`, a root CBV, SRV or UAV 2 (its address). `None` for a blob [`rts0`] does not
 /// read, a parameter it cannot read, or a parameter of another type.
-pub(crate) fn root_signature_dwords(blob: &[u8]) -> Option<u32> {
+fn root_signature_dwords(blob: &[u8]) -> Option<u32> {
     root_parameters(blob)?.iter().try_fold(0u32, |sum, p| sum.checked_add(p.dwords))
 }
 
 /// One parameter of a root signature blob, as [`root_parameters`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RootParameter {
+struct RootParameter {
     /// `D3D12_SHADER_VISIBILITY` (0 is ALL).
-    pub visibility: u32,
+    visibility: u32,
     /// The user-data dwords it takes, as [`root_signature_dwords`] counts them.
-    pub dwords: u32,
+    dwords: u32,
 }
 
 /// The parameters of a root signature blob, in order: the one reader behind
 /// [`root_signature_dwords`] and [`graphics_heaps`]. `None` as for [`root_signature_dwords`].
-pub(crate) fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
+fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
     let rts0 = rts0(blob)?;
     let word = |at: usize| u32_at(rts0, at).ok();
     let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
@@ -778,11 +778,9 @@ pub(crate) fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
 /// before the sampler heap. None at all unless they end the program's `user_sgprs` exactly and no
 /// root parameter of `layout` holds one of them: otherwise the guess does not fit the program.
 ///
-/// Guess (#11): the console compiler puts them there. The same count holds for the title's
-/// compute programs (2,680 FSPX containers of a corpus: 4 reserved dwords, the parameters' and
-/// one per flagged heap make their user SGPRs, and every heap inferred from its use sits where
-/// this places it), though they take their heaps from use alone (`infer_heaps`).
-pub(crate) fn flagged_heaps(
+/// Guess (#11): the console compiler puts them there; the evidence for graphics programs is at
+/// [`graphics_heaps`], its one caller.
+fn flagged_heaps(
     flags: u32,
     params_end: u32,
     layout: &[RootParam],
@@ -839,7 +837,7 @@ pub(crate) fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
 /// (#11), observed: every metadata record of the 18,697 guessed graphics containers with records
 /// in a corpus dumped with their root signatures sits at 8 plus the dwords of the parameters
 /// before its slot.
-pub(crate) const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
+const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
 
 /// The heaps a guessed graphics program's root signature `blob` lets its shaders index
 /// ([`flagged_heaps`]), as user-data dwords: right after the root parameters, which start at

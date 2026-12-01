@@ -2400,7 +2400,7 @@ off, and on a released heap).
 
 ## Mesh programs: a waterfall over descriptors at an address passed in root constants (open, #11)
 
-**Superseded (#11):** the pipelines' root signature, now carried into the graphics container, gives b500 one dword and places the resource heap at user data 14, so s22 is the resource heap and both programs translate; see #11.
+**Superseded in part (#11):** the pipelines' root signature (b500 one dword, flag 0x400), now carried into the graphics container, places the resource heap at user data 14 under the placement guess, the first reading below. Both programs now translate and their draws run; whether they draw pixels is open (#11).
 
 Two G-buffer mesh programs (`6727d4b9c8c84c2f` with pixel `c1e97a61dd4cb575`, 37 draws a frame, and `7ac1c2d16849a749` with `df4fb703db09ab4a`, 26 a frame, in the prison-cell start) are refused as "a descriptor outside the heaps". They load per-instance records (80 bytes) through a waterfall loop: the first lane's byte offset (`(v & 0xfffff) << 5`) is added to s22, with the address's high dword the carry (`s_add_u32 lo, s22, off`, `s_add_u32 hi, 0, src_scc`). The loop loads four dwords there and makes them a raw view (clears the stride, scales the record count by it). s22 is user data 14, which no metadata record names (b500's root constants are one SGPR at 13), so the tracer takes the load as one from title memory (`MEMORY`) and lowering refuses it (`Lower::heap_index`). Two readings were tried and both are wrong, so the programs stay refused:
 
