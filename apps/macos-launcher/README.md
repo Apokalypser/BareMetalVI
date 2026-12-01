@@ -13,13 +13,16 @@ open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 
 `swift build` in this folder builds the bare executable for development. The app needs macOS 14 or newer.
 
-If your game folder is in Downloads, Desktop or Documents, macOS asks once whether the launcher may read it. Allow it: the launcher and the game it starts read the folder; neither writes to it.
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder. The launcher keeps the game folder read-only during runs by default.
+
+Choose a build in **General**. If the list is empty, use **Settings → Builds** to build a branch, pull request, or local worktree. Runtime builds need the prerequisites in the [repository setup guide](../../README.md#get-it-running).
 
 ## The main screen
 
-- **Presets** (the chips above Play): Play, Best picture, Max FPS, Ray tracing, Debug / tester, and Custom. A preset sets the simple settings and any further switches. Hover a chip to see every switch it sets. A preset whose switches the selected build does not have is greyed out. The shipped presets are the JSON files in [`presets/`](presets/); add one there to ship it. Your own presets (Settings → Switches → Save as preset) are kept in the launcher's settings.
+- **Presets** use the selected build's switch registry. **Play** uses the build's defaults. **Best picture** applies the workarounds from step 3 at 720p and full render scale. **Max FPS** sets 720p output at full render scale and uses the build's texture probing defaults. **Ray tracing** enables the experimental structure builder. **Debug / tester** mutes audio and enables statistics, frame timing logs, and screenshots every 15 seconds.
+- Hover a preset to see its switches. The launcher hides presets that require switches missing from the selected build. Choose **Custom** to open the Switches page. Save your own preset in **Settings → Switches**. The built-in presets live in [`presets/`](presets/).
 - **Play / Stop.** Stop sends one SIGTERM to `run-native.sh`, which passes it to the game: the game wakes and drains its GPU work, frees the GPU memory it holds, and exits. The launcher never sends a second signal or SIGKILL.
-- **Quick settings** (the sliders button): console profile, runtime, graphics, ray tracing, shader warm-up, audio, statistics overlay, memory and window. Each line says what it does; its arrow shows the exact flags or switches the current choice sets. Changing one makes the run "Custom". An option whose switch the build lacks is disabled. There is no frame cap or VSync switch in the runtime, so neither is offered.
+- **Quick settings** (the sliders button) shows the controls supported by the selected build. Expand a row to see the flags or switches it sets. Changing a switch makes the run **Custom**.
 - **Details drawer** (bottom, while and after a run): live FPS from the log's 64-frame counters, the log tail, then `run-summary.sh`, the run's screenshots and **Copy tester report**, which runs `tools/macos/tester-report.sh`, copies the issue body and shows the scrubbed `.gz` in Finder.
 
 The background is drawn in code (three themes: Neon Sunset, Ocean Drive, Midnight Chrome). If your game folder's package config names a splash picture, the launcher shows it behind the scene, tinted with the theme, and shows the display name and logo from the same config. It reads them from your folder at run time; nothing of the game is in this repository or copied anywhere.

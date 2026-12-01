@@ -75,8 +75,28 @@ enum Shell {
         }
     }
 
-    static func git(_ arguments: [String], in directory: URL) async -> (status: Int32, output: String) {
-        await run("/usr/bin/git", ["-C", directory.path] + arguments)
+    static func git(_ arguments: [String], in directory: URL,
+                    environment: [String: String]? = nil) async -> (status: Int32, output: String) {
+        await run("/usr/bin/git", ["-C", directory.path] + arguments, environment: environment)
+    }
+
+    // Let Git retry a busy ref lock with backoff. Keep the timeout local to this fetch.
+    static func fetchArguments(_ arguments: [String]) -> [String] {
+        ["-c", "core.filesRefLockTimeout=5000", "fetch"] + arguments
+    }
+
+    static func fetchEnvironment() -> [String: String] {
+        var env = environment()
+        env["LC_ALL"] = "C"
+        return env
+    }
+
+    static let fetchLockMessage = "Git is busy updating this repository. Wait for the other Git operation to finish, then try again."
+
+    static func fetchHitRefLock(_ output: String) -> Bool {
+        output.split(separator: "\n").contains { line in
+            line.contains("cannot lock ref ") && line.contains(".lock") && line.contains("File exists")
+        }
     }
 
     /// The pinned toolchain's own `bin` (rust-toolchain.toml), first on PATH as AGENTS.md asks.

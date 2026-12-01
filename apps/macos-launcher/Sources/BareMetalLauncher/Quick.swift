@@ -41,7 +41,7 @@ struct QuickSettings: Codable, Equatable {
         var title: String { self == .windowed ? "Window" : "Full screen" }
     }
 
-    var quality = Quality.performance
+    var quality = Quality.buildDefault
     var rayTracing = false
     var warmup = Warmup.smooth
     var mute = false

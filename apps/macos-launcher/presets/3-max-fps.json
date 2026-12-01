@@ -3,7 +3,6 @@
   "order": 3,
   "name": "Max FPS",
   "symbol": "hare.fill",
-  "summary": "720p at full scale, texture probes share one time budget per frame.",
-  "quick": { "quality": "performance", "warmup": "smooth", "mute": false },
-  "switches": { "BAREMETAL_PROBE_PER_FRAME": "1" }
+  "summary": "Set 720p output at full render scale. Keep the build's texture probing defaults.",
+  "quick": { "quality": "performance" }
 }

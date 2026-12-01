@@ -91,7 +91,9 @@ struct HomeView: View {
                     Text(settings.data.runtime.shortTitle)
                     Text("·")
                     Text(settings.data.console.title)
-                    if settings.data.quick.mute { Image(systemName: "speaker.slash.fill").help("Muted") }
+                    if model.effectiveSwitches["BAREMETAL_MUTE"] == "1" {
+                        Image(systemName: "speaker.slash.fill").help("Muted")
+                    }
                 } else if model.builds.loading {
                     ProgressView().controlSize(.small)
                     Text("Looking for builds…")
@@ -179,37 +181,33 @@ struct HomeView: View {
     }
 }
 
-/// The quick presets: pick one and press Play. Presets whose switches the build lacks are greyed.
+/// Presets supported by the current build.
 struct PresetRow: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.theme) private var theme
 
     var body: some View {
         let settings = model.settings
         HStack(spacing: 8) {
-            ForEach(settings.presets) { preset in
-                let missing = model.missingSwitches(preset.allSwitches.keys)
+            ForEach(model.availablePresets) { preset in
                 PresetChip(symbol: preset.symbol, title: preset.name, selected: settings.data.presetID == preset.id,
-                           disabled: !missing.isEmpty,
-                           help: chipHelp(preset, missing: missing)) {
+                           help: chipHelp(preset)) {
                     settings.apply(preset)
                 }
             }
-            PresetChip(symbol: "slider.horizontal.below.square.and.square.filled", title: "Custom", selected: settings.isCustom,
-                       disabled: false, help: "Your own switches: opens the full switch list.") {
+            PresetChip(symbol: "slider.horizontal.below.square.and.square.filled", title: "Custom", selected: model.activePreset == nil,
+                       help: "Your own switches: opens the full switch list.") {
                 settings.markCustom()
                 model.settingsPage = .switches
             }
         }
     }
 
-    private func chipHelp(_ preset: LauncherPreset, missing: [String]) -> String {
+    private func chipHelp(_ preset: LauncherPreset) -> String {
         var lines = [preset.summary]
         let switches = preset.allSwitches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         lines.append(switches.isEmpty ? "Sets no switch." : "Sets: " + switches.joined(separator: " "))
         if let console = preset.console { lines.append("Console: --console \(console.rawValue)") }
         if let warning = preset.warning { lines.append("Note: " + warning) }
-        if !missing.isEmpty { lines.append("This build lacks: " + missing.joined(separator: ", ")) }
         return lines.joined(separator: "\n")
     }
 }
@@ -219,7 +217,6 @@ struct PresetChip: View {
     var symbol: String
     var title: String
     var selected: Bool
-    var disabled: Bool
     var help: String
     var action: () -> Void
     @State private var hover = false
@@ -238,8 +235,6 @@ struct PresetChip: View {
             .shadow(color: selected ? theme.glow.opacity(0.7) : .clear, radius: 10)
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.4 : 1)
         .onHover { hover = $0 }
         .help(help)
         .animation(.easeOut(duration: 0.15), value: selected)
@@ -293,7 +288,7 @@ struct QuickPanel: View {
             HStack {
                 Label("Quick settings", systemImage: "slider.horizontal.3").font(.headline)
                 Spacer()
-                Text(settings.activePreset?.name ?? "Custom")
+                Text(model.activePreset?.name ?? "Custom")
                     .font(.caption.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 3)
                     .background(theme.accent.opacity(0.25), in: Capsule())
             }
@@ -314,43 +309,37 @@ struct QuickPanel: View {
                             }
                         }
                     }
-                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(QuickHelp.quality, quick)),
-                              missing: model.missingSwitches(QuickHelp.quality.switchNames)) {
+                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(QuickHelp.quality, quick))) {
                         Picker("", selection: binding(\.quality)) {
                             ForEach(QuickSettings.Quality.allCases) { level in
                                 Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title).tag(level)
                             }
                         }
                     }
-                    QuickLine(row: QuickHelp.rayTracing, sets: pairs(onlyKeys(QuickHelp.rayTracing, quick)),
-                              missing: model.missingSwitches(QuickHelp.rayTracing.switchNames)) {
+                    QuickLine(row: QuickHelp.rayTracing, sets: pairs(onlyKeys(QuickHelp.rayTracing, quick))) {
                         Picker("", selection: binding(\.rayTracing)) {
                             Text("Off").tag(false)
                             Text("Experimental").tag(true)
                         }
                     }
-                    QuickLine(row: QuickHelp.warmup, sets: pairs(onlyKeys(QuickHelp.warmup, quick)),
-                              missing: model.missingSwitches(QuickHelp.warmup.switchNames)) {
+                    QuickLine(row: QuickHelp.warmup, sets: pairs(onlyKeys(QuickHelp.warmup, quick))) {
                         Picker("", selection: binding(\.warmup)) {
                             ForEach(QuickSettings.Warmup.allCases) { Text($0.title).tag($0) }
                         }
                     }
-                    QuickLine(row: QuickHelp.audio, sets: pairs(onlyKeys(QuickHelp.audio, quick)),
-                              missing: model.missingSwitches(QuickHelp.audio.switchNames)) {
+                    QuickLine(row: QuickHelp.audio, sets: pairs(onlyKeys(QuickHelp.audio, quick))) {
                         Picker("", selection: binding(\.mute)) {
                             Text("On").tag(false)
                             Text("Muted").tag(true)
                         }
                     }
-                    QuickLine(row: QuickHelp.hud, sets: pairs(onlyKeys(QuickHelp.hud, quick)),
-                              missing: model.missingSwitches(QuickHelp.hud.switchNames)) {
+                    QuickLine(row: QuickHelp.hud, sets: pairs(onlyKeys(QuickHelp.hud, quick))) {
                         Picker("", selection: binding(\.hud)) {
                             Text("Off").tag(false)
                             Text("On").tag(true)
                         }
                     }
-                    QuickLine(row: QuickHelp.memory, sets: pairs(onlyKeys(QuickHelp.memory, quick)),
-                              missing: model.missingSwitches(QuickHelp.memory.switchNames)) {
+                    QuickLine(row: QuickHelp.memory, sets: pairs(onlyKeys(QuickHelp.memory, quick))) {
                         Picker("", selection: binding(\.memory)) {
                             ForEach(QuickSettings.Memory.allCases) { Text($0.title).tag($0) }
                         }
@@ -360,8 +349,6 @@ struct QuickPanel: View {
                             ForEach(QuickSettings.WindowMode.allCases) { Text($0.title).tag($0) }
                         }
                     }
-                    Text("No frame cap or VSync switch exists in this build, so neither is offered.")
-                        .font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.vertical, 8)
                 }
                 .padding(.vertical, 4)
             }
@@ -386,24 +373,29 @@ struct QuickPanel: View {
 }
 
 struct QuickLine<Control: View>: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
     var row: QuickRow
     var sets: [String]
-    var missing: [String] = []
     @ViewBuilder var control: Control
     @State private var expanded = false
 
     var body: some View {
+        if model.missingSwitches(row.switchNames).isEmpty {
+            line
+        }
+    }
+
+    private var line: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: row.symbol).foregroundStyle(theme.neon).frame(width: 18)
                 Text(row.title).font(.callout.weight(.medium))
                 Spacer(minLength: 6)
-                control.labelsHidden().fixedSize().disabled(!missing.isEmpty)
+                control.labelsHidden().fixedSize()
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(missing.isEmpty ? row.explanation : "This build lacks \(missing.joined(separator: ", ")).")
-                    .font(.caption).foregroundStyle(missing.isEmpty ? Color.white.opacity(0.62) : Color.orange)
+                Text(row.explanation).font(.caption).foregroundStyle(.white.opacity(0.62))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 2)
                 Button {

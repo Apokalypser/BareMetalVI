@@ -55,9 +55,9 @@ struct SwitchesView: View {
                 }
                 .disabled(settings.data.switchValues.isEmpty)
             }
-            Text(settings.activePreset?.summary ?? "Custom: your own settings and switches.")
+            Text(model.activePreset?.summary ?? "Custom: your own settings and switches.")
                 .font(.caption).foregroundStyle(.secondary)
-            let all = settings.effectiveSwitches
+            let all = model.effectiveSwitches
             if !all.isEmpty {
                 Text(all.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "  "))
                     .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)

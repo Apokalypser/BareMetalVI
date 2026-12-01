@@ -39,7 +39,6 @@ final class AppModel {
     /// The open Settings page; nil when the sheet is closed.
     var settingsPage: SettingsPage?
     var switches: [SwitchInfo] = []
-    var switchesSource: URL?
     var art = GameArt.empty
 
     var selectedBuild: BuildInfo? {
@@ -56,9 +55,7 @@ final class AppModel {
     /// The switch list of the selected build's checkout, else of the repository.
     func loadSwitches() {
         let source = selectedBuild?.path ?? settings.repository
-        guard source != switchesSource || switches.isEmpty else { return }
         switches = SwitchCatalog.load(from: source)
-        switchesSource = source
     }
 
     var buildHasMute: Bool { missingSwitches(["BAREMETAL_MUTE"]).isEmpty }
@@ -68,6 +65,20 @@ final class AppModel {
         guard !switches.isEmpty else { return [] }
         let known = Set(switches.map(\.name))
         return names.filter { !known.contains($0) }.sorted()
+    }
+
+    var availablePresets: [LauncherPreset] {
+        settings.presets.filter { missingSwitches($0.allSwitches.keys).isEmpty }
+    }
+
+    var activePreset: LauncherPreset? {
+        availablePresets.first { $0.id == settings.data.presetID }
+    }
+
+    var effectiveSwitches: [String: String] {
+        let values = settings.effectiveSwitches
+        let missing = Set(missingSwitches(values.keys))
+        return values.filter { !missing.contains($0.key) }
     }
 
     var theme: Theme { Theme.named(LaunchOptions.value("--theme") ?? settings.data.theme) }
@@ -123,7 +134,7 @@ final class AppModel {
         try? data.quick.windowMode.rawValue.write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
         runner.launch(.init(
             build: build, runtime: data.runtime, gameFolder: folder, console: data.console,
-            switches: settings.effectiveSwitches, presetName: settings.activePreset?.name ?? "Custom",
+            switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
             dataDirectory: data.dataDirectory.map { URL(fileURLWithPath: $0) },

@@ -44,11 +44,11 @@ struct BuildsView: View {
                         }
                         .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 380)
                         Spacer()
-                        Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
+                        Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload(force: true) } }
                             .disabled(store.loading)
                     }
                     TextField("Search", text: $query).textFieldStyle(.roundedBorder)
-                    sourceList.scrollContentBackground(.hidden).frame(height: 220)
+                    sourceList.scrollContentBackground(.hidden).frame(height: 160)
                     HStack(spacing: 12) {
                         Picker("Build for", selection: $runtime) {
                             ForEach(Runtime.allCases) { Text($0.title).tag($0) }
@@ -82,9 +82,10 @@ struct BuildsView: View {
         .onChange(of: sourceKind) { selection = nil; Task { await reload() } }
     }
 
-    private func reload() async {
+    private func reload(force: Bool = false) async {
         switch sourceKind {
-        case .branch: if model.builds.branches.isEmpty { await model.builds.loadBranches(repository: model.settings.repository) }
+        case .branch:
+            if force || model.builds.branches.isEmpty { await model.builds.loadBranches(repository: model.settings.repository) }
         case .pullRequest: await model.builds.loadPullRequests(repository: model.settings.repository)
         case .worktree: await model.refreshBuilds()
         }

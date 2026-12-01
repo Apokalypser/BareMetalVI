@@ -50,7 +50,7 @@ struct GeneralView: View {
                             Text("Switches")
                             HStack {
                                 PresetPicker().frame(maxWidth: 220)
-                                let count = settings.effectiveSwitches.count
+                                let count = model.effectiveSwitches.count
                                 Text("\(count) switches set")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Button("Edit…") { model.settingsPage = .switches }
@@ -59,12 +59,10 @@ struct GeneralView: View {
                         GridRow {
                             Text("")
                             VStack(alignment: .leading, spacing: 6) {
-                                Toggle("Mute audio", isOn: Binding(get: { settings.data.quick.mute },
-                                                                   set: { value in settings.updateQuick { $0.mute = value } }))
-                                    .help("Sets BAREMETAL_MUTE=1: the title's sound is mixed and dropped.")
-                                if settings.data.quick.mute && !model.buildHasMute {
-                                    Text("This build has no BAREMETAL_MUTE switch; it will play sound.")
-                                        .font(.caption).foregroundStyle(.orange)
+                                if model.buildHasMute {
+                                    Toggle("Mute audio", isOn: Binding(get: { settings.data.quick.mute },
+                                                                       set: { value in settings.updateQuick { $0.mute = value } }))
+                                        .help("Sets BAREMETAL_MUTE=1: the title's sound is mixed and dropped.")
                                 }
                                 Toggle("Keep the game folder read-only during the run", isOn: $settings.data.protectGameFolder)
                                     .help("Runs the script under sandbox-exec with writes to the game folder denied.")
@@ -155,12 +153,13 @@ struct PresetPicker: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let settings = model.settings
         Picker("Preset", selection: Binding(
-            get: { settings.data.presetID },
-            set: { id in if let preset = settings.presets.first(where: { $0.id == id }) { settings.apply(preset) } })) {
-            ForEach(settings.presets) { Text($0.name).tag($0.id) }
-            if settings.isCustom { Text("Custom").tag(settings.data.presetID) }
+            get: { model.activePreset?.id ?? "custom" },
+            set: { id in
+                if let preset = model.availablePresets.first(where: { $0.id == id }) { model.settings.apply(preset) }
+            })) {
+            ForEach(model.availablePresets) { Text($0.name).tag($0.id) }
+            if model.activePreset == nil { Text("Custom").tag("custom") }
         }
         .labelsHidden()
     }

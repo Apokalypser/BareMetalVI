@@ -122,14 +122,16 @@ It summarises the newest log: frame rate over time, refused shaders, dropped wor
 
 ### The launcher app
 
-Testers who prefer an app to these commands can build the launcher:
+Build and open the launcher from the repository root with the Xcode command line tools:
 
 ```bash
 apps/macos-launcher/build-app.sh
 open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 ```
 
-It drives the same scripts. Choose the game folder once, pick a build (it can fetch and build a branch, a pull request or a local worktree), pick a preset or a few simple settings, and press Play. Stop ends the run cleanly, and **Copy tester report** prepares the issue body and the scrubbed log. Every `BAREMETAL_*` switch can be set from its Switches page. Details: [apps/macos-launcher/README.md](apps/macos-launcher/README.md).
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+
+Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
 
 ### Controls
 

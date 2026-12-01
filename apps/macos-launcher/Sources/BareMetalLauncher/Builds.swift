@@ -160,13 +160,16 @@ final class BuildStore {
     func loadBranches(repository: URL) async {
         loading = true
         defer { loading = false }
-        let fetch = await Shell.git(["fetch", "--prune", "origin"], in: repository)
-        if fetch.status != 0 {
+        let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
+                                    in: repository, environment: Shell.fetchEnvironment())
+        if fetch.status == 0 {
+            message = nil
+        } else if Shell.fetchHitRefLock(fetch.output) {
+            message = Shell.fetchLockMessage
+        } else {
             // Only the error lines: a prune lists every deleted branch before them.
             let errors = fetch.output.split(separator: "\n").filter { $0.hasPrefix("error") || $0.hasPrefix("fatal") }
             message = "git fetch: " + (errors.last.map(String.init) ?? "failed (exit \(fetch.status))")
-        } else {
-            message = nil
         }
         let refs = await Shell.git(["for-each-ref", "--sort=-committerdate",
                                     "--format=%(refname:short)%09%(committerdate:short)%09%(subject)", "refs/remotes/origin"],
@@ -241,10 +244,10 @@ final class BuildStore {
             let ref: String
             if case .pullRequest(let number) = source {
                 ref = "refs/launcher/pr-\(number)"
-                guard await step(["/usr/bin/git", "-C", repository.path, "fetch", "origin", "+pull/\(number)/head:\(ref)"]) else { return false }
+                guard await fetch(["origin", "+pull/\(number)/head:\(ref)"], in: repository) else { return false }
             } else if case .branch(let name) = source {
                 ref = "origin/\(name)"
-                guard await step(["/usr/bin/git", "-C", repository.path, "fetch", "origin", "+refs/heads/\(name):refs/remotes/origin/\(name)"]) else { return false }
+                guard await fetch(["origin", "+refs/heads/\(name):refs/remotes/origin/\(name)"], in: repository) else { return false }
             } else { return false }
             worktree = worktreeRoot.appendingPathComponent(source.slug, isDirectory: true)
             jobStep = "Preparing the worktree"
@@ -285,22 +288,33 @@ final class BuildStore {
                            "--target", "x86_64-apple-darwin", "-p", "baremetal"], in: worktree, env: env, counting: true)
     }
 
-    /// Runs one command of the job, streaming its output into the job log.
+    private func fetch(_ arguments: [String], in repository: URL) async -> Bool {
+        await step(["/usr/bin/git", "-C", repository.path] + Shell.fetchArguments(arguments),
+                   env: Shell.fetchEnvironment(), fetching: true)
+    }
+
+    /// Streams build output. Holds fetch output until it can replace ref-lock failures.
     private func step(_ command: [String], in directory: URL? = nil, env: [String: String] = Shell.environment(),
-                      counting: Bool = false) async -> Bool {
+                      counting: Bool = false, fetching: Bool = false) async -> Bool {
         if cancelled { return false }
         note("$ " + command.joined(separator: " "))
         let executable = command[0].hasPrefix("/") ? command[0] : "/usr/bin/env"
         let arguments = command[0].hasPrefix("/") ? Array(command.dropFirst()) : command
         let process = StreamingProcess(executable: executable, arguments: arguments, directory: directory, environment: env)
         self.process = process
+        var fetchOutput: [String] = []
         return await withCheckedContinuation { continuation in
             do {
                 try process.start(onLine: { [weak self] line in
                     guard let self else { return }
-                    self.note(line)
+                    if fetching { fetchOutput.append(line) } else { self.note(line) }
                     if counting, line.trimmingCharacters(in: .whitespaces).hasPrefix("Compiling ") { self.compiled += 1 }
                 }, onExit: { [weak self] status in
+                    if status != 0, Shell.fetchHitRefLock(fetchOutput.joined(separator: "\n")) {
+                        self?.note(Shell.fetchLockMessage)
+                    } else {
+                        for line in fetchOutput { self?.note(line) }
+                    }
                     self?.note(status == 0 ? "(done)" : "(exit code \(status))")
                     continuation.resume(returning: status == 0)
                 })

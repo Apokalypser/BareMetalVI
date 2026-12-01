@@ -138,15 +138,18 @@ final class SettingsStore {
 
     func loadPresets() {
         shippedPresets = LauncherPreset.shipped(repository: repository)
-        if data.presetID == "play", data.quick == QuickSettings(), data.switchValues.isEmpty,
-           let play = shippedPresets.first(where: { $0.id == "play" }) {
-            data.quick = play.quick
+        // A saved built-in selection follows the shipped definition after an update.
+        if let preset = activePreset, preset.builtIn,
+           data.quick != preset.quick || data.switchValues != preset.switches {
+            var updated = data
+            updated.quick = preset.quick
+            updated.switchValues = preset.switches
+            data = updated
         }
     }
 
     var presets: [LauncherPreset] { shippedPresets + data.userPresets }
     var activePreset: LauncherPreset? { presets.first { $0.id == data.presetID } }
-    var isCustom: Bool { activePreset == nil }
 
     /// What the run gets: the simple settings' switches, then the further ones on top.
     var effectiveSwitches: [String: String] {
