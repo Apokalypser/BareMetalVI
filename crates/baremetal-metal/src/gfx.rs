@@ -6483,7 +6483,7 @@ mod render_target_tests {
     #[test]
     fn folding_consecutive_render_clears_preserves_color_and_depth() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let mut metal = Metal::new().expect("Metal device");
+        let mut metal = Metal::new().expect("Metal device").with_pass_timing();
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
         let pipeline = green_pipeline(&metal, true, Some(MTLCompareFunction::Less));
@@ -6533,6 +6533,21 @@ mod render_target_tests {
                 waits: &[], passes: &passes, signals: &[(&fence, value)],
             }).unwrap();
             assert!(metal.wait(&fence, value, 2000));
+            if let Some(timing) = &metal.pass_timing {
+                // The timestamp handler can run after the GPU signals the fence.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let keys = loop {
+                    let (keys, buffers) = timing.snapshot();
+                    if buffers == value {
+                        break keys;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "missing timestamps for submission {value}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+                let clears = keys.iter().find(|(key, _, _)| key == "render 0 draws").unwrap().1;
+                assert_eq!(clears, if i == 0 { 4 } else { 5 }, "folded submission must add only its seed clear");
+                assert_eq!(keys.iter().map(|(_, count, _)| *count).sum::<u64>(), if i == 0 { 5 } else { 7 });
+            }
             metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
         }
         assert_eq!(images[0], images[1]);
