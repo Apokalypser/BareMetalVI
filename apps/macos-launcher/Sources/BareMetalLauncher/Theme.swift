@@ -1,80 +1,157 @@
+import AppKit
 import SwiftUI
 
-/// A look for the whole launcher. Every picture in it is drawn in code: no stock images, no
-/// fonts beyond the system's.
+/// Visual tokens for the launcher. Every surface is built in SwiftUI using system typography
+/// and calibrated tonal palettes; no external fonts or stock imagery are used.
 struct Theme: Identifiable, Equatable {
     var id: String
     var name: String
-    var skyTop: Color
-    var skyBottom: Color
-    var sunTop: Color
-    var sunBottom: Color
-    var grid: Color
-    var horizonGlow: Color
-    var palm: Color
-    /// The wordmark's fill, top to bottom.
-    var letters: [Color]
-    /// The thin outline and glow around the wordmark.
-    var outline: Color
-    var glow: Color
-    /// The accent for controls (replaces the system blue).
-    var accent: Color
-    /// The secondary neon, for selected chips and links.
-    var neon: Color
-    var play: [Color]
-    var stop: [Color]
-    /// Dark glass panels.
-    var panel: Color
-    /// The tint of the game's own picture when it sits behind the scene.
-    var artTint: Color
-    var showSun = true
-    var showPalms = true
+    var subtitle: String
 
-    static let neonSunset = Theme(
-        id: "neonSunset", name: "Neon Sunset",
-        skyTop: Color(red: 0.10, green: 0.03, blue: 0.22), skyBottom: Color(red: 0.55, green: 0.10, blue: 0.45),
-        sunTop: Color(red: 1.00, green: 0.82, blue: 0.30), sunBottom: Color(red: 1.00, green: 0.22, blue: 0.55),
-        grid: Color(red: 1.00, green: 0.35, blue: 0.80), horizonGlow: Color(red: 1.00, green: 0.45, blue: 0.55),
-        palm: Color(red: 0.06, green: 0.01, blue: 0.12),
-        letters: [Color(red: 1.00, green: 0.30, blue: 0.70), Color(red: 1.00, green: 0.55, blue: 0.25), Color(red: 1.00, green: 0.86, blue: 0.35)],
-        outline: Color(red: 0.35, green: 0.95, blue: 1.00), glow: Color(red: 1.00, green: 0.30, blue: 0.70),
-        accent: Color(red: 1.00, green: 0.33, blue: 0.62), neon: Color(red: 0.35, green: 0.95, blue: 1.00),
-        play: [Color(red: 1.00, green: 0.27, blue: 0.62), Color(red: 1.00, green: 0.55, blue: 0.22)],
-        stop: [Color(red: 0.62, green: 0.05, blue: 0.14), Color(red: 0.85, green: 0.14, blue: 0.20)],
-        panel: Color(red: 0.09, green: 0.04, blue: 0.16), artTint: Color(red: 1.0, green: 0.45, blue: 0.75))
+    // Main stage vertical top-to-bottom backdrop gradient
+    var canvasTop: Color
+    var canvasMid: Color
+    var canvasBottom: Color
+    var scrimTint: Color
+
+    // Stage surfaces & typography (always on dark canvas)
+    var inspectorSurface: Color
+    var controlSurface: Color
+    var inkPrimary: Color
+    var inkSecondary: Color
+
+    // Settings dark-mode harmonized surfaces
+    var sheetDark: Color
+    var sidebarDark: Color
+
+    // Interactive accents
+    var accent: Color
+    var accentSoft: Color
+    var playTop: Color
+    var playBottom: Color
+    var playInk: Color
+    var stopTop: Color
+    var stopBottom: Color
+
+    // Swatch preview stops for the Settings theme selector (top to bottom)
+    var swatchStops: [Color]
+
+    // Legacy compatibility aliases until the stage and Settings views migrate.
+    var skyTop: Color { canvasTop }
+    var skyBottom: Color { canvasMid }
+    var sunTop: Color { accentSoft }
+    var sunBottom: Color { accent }
+    var grid: Color { accentSoft }
+    var horizonGlow: Color { accentSoft }
+    var palm: Color { canvasBottom }
+    var letters: [Color] { [inkPrimary, inkPrimary.opacity(0.84)] }
+    var outline: Color { accentSoft }
+    var glow: Color { accent }
+    var neon: Color { accentSoft }
+    var play: [Color] { [playTop, playBottom] }
+    var stop: [Color] { [stopTop, stopBottom] }
+    var panel: Color { inspectorSurface }
+    var artTint: Color { accentSoft }
+    var showSun: Bool { false }
+    var showPalms: Bool { false }
+
+    static let dusk = Theme(
+        id: "neonSunset",
+        name: "Dusk",
+        subtitle: "Twilight plum and coastal rose",
+        canvasTop: Color(hex: 0x7A2B54),
+        canvasMid: Color(hex: 0x39193D),
+        canvasBottom: Color(hex: 0x120B1D),
+        scrimTint: Color(hex: 0x4C1D42),
+        inspectorSurface: Color(hex: 0x171322),
+        controlSurface: Color(hex: 0x251E34),
+        inkPrimary: Color(hex: 0xF7F4F1),
+        inkSecondary: Color(hex: 0xC2B8CC),
+        sheetDark: Color(hex: 0x181522),
+        sidebarDark: Color(hex: 0x13101B),
+        accent: Color(hex: 0xD1496E),
+        accentSoft: Color(hex: 0xF08DA1),
+        playTop: Color(hex: 0xD6486E),
+        playBottom: Color(hex: 0xB33255),
+        playInk: Color(hex: 0xFFF9FA),
+        stopTop: Color(hex: 0xC43E43),
+        stopBottom: Color(hex: 0x9F2D32),
+        swatchStops: [Color(hex: 0x8F3363), Color(hex: 0x411B45), Color(hex: 0x120B1D)]
+    )
 
     static let oceanDrive = Theme(
-        id: "oceanDrive", name: "Ocean Drive",
-        skyTop: Color(red: 0.02, green: 0.10, blue: 0.20), skyBottom: Color(red: 0.03, green: 0.42, blue: 0.50),
-        sunTop: Color(red: 1.00, green: 0.70, blue: 0.85), sunBottom: Color(red: 1.00, green: 0.30, blue: 0.62),
-        grid: Color(red: 0.30, green: 1.00, blue: 0.90), horizonGlow: Color(red: 0.30, green: 0.95, blue: 0.90),
-        palm: Color(red: 0.01, green: 0.06, blue: 0.10),
-        letters: [Color(red: 0.40, green: 1.00, blue: 0.92), Color(red: 0.35, green: 0.80, blue: 1.00), Color(red: 1.00, green: 0.45, blue: 0.78)],
-        outline: Color(red: 1.00, green: 0.40, blue: 0.75), glow: Color(red: 0.25, green: 0.95, blue: 0.90),
-        accent: Color(red: 0.20, green: 0.85, blue: 0.80), neon: Color(red: 1.00, green: 0.42, blue: 0.75),
-        play: [Color(red: 0.10, green: 0.80, blue: 0.78), Color(red: 1.00, green: 0.38, blue: 0.70)],
-        stop: [Color(red: 0.55, green: 0.04, blue: 0.16), Color(red: 0.82, green: 0.12, blue: 0.25)],
-        panel: Color(red: 0.02, green: 0.09, blue: 0.13), artTint: Color(red: 0.35, green: 0.95, blue: 0.95))
+        id: "oceanDrive",
+        name: "Ocean Drive",
+        subtitle: "Deep Atlantic slate and sea-glass",
+        canvasTop: Color(hex: 0x1A737C),
+        canvasMid: Color(hex: 0x0F3E4E),
+        canvasBottom: Color(hex: 0x07131B),
+        scrimTint: Color(hex: 0x0D4B59),
+        inspectorSurface: Color(hex: 0x101E26),
+        controlSurface: Color(hex: 0x182C38),
+        inkPrimary: Color(hex: 0xF1F7F8),
+        inkSecondary: Color(hex: 0xA8C0CA),
+        sheetDark: Color(hex: 0x121C23),
+        sidebarDark: Color(hex: 0x0E161C),
+        accent: Color(hex: 0x228A86),
+        accentSoft: Color(hex: 0x6FD0C9),
+        playTop: Color(hex: 0x289B96),
+        playBottom: Color(hex: 0x1C7B78),
+        playInk: Color(hex: 0xF4FCFB),
+        stopTop: Color(hex: 0xC43E43),
+        stopBottom: Color(hex: 0x9F2D32),
+        swatchStops: [Color(hex: 0x1F8A94), Color(hex: 0x11495A), Color(hex: 0x07131B)]
+    )
 
-    static let midnightChrome = Theme(
-        id: "midnightChrome", name: "Midnight Chrome",
-        skyTop: Color(red: 0.01, green: 0.01, blue: 0.02), skyBottom: Color(red: 0.10, green: 0.06, blue: 0.14),
-        sunTop: Color(red: 0.85, green: 0.85, blue: 0.90), sunBottom: Color(red: 0.75, green: 0.20, blue: 0.70),
-        grid: Color(red: 0.95, green: 0.25, blue: 0.85), horizonGlow: Color(red: 0.85, green: 0.20, blue: 0.80),
-        palm: Color(red: 0.0, green: 0.0, blue: 0.0),
-        letters: [Color(white: 0.98), Color(white: 0.62), Color(white: 0.92), Color(white: 0.50)],
-        outline: Color(red: 1.00, green: 0.25, blue: 0.85), glow: Color(red: 0.95, green: 0.20, blue: 0.80),
-        accent: Color(red: 0.93, green: 0.25, blue: 0.82), neon: Color(red: 0.93, green: 0.25, blue: 0.82),
-        play: [Color(white: 0.30), Color(white: 0.12)],
-        stop: [Color(red: 0.50, green: 0.03, blue: 0.10), Color(red: 0.75, green: 0.10, blue: 0.18)],
-        panel: Color(red: 0.05, green: 0.04, blue: 0.07), artTint: Color(red: 0.85, green: 0.55, blue: 0.95),
-        showSun: true, showPalms: false)
+    static let titanium = Theme(
+        id: "midnightChrome",
+        name: "Titanium",
+        subtitle: "Anodized graphite and satin aluminum",
+        canvasTop: Color(hex: 0x414C60),
+        canvasMid: Color(hex: 0x222836),
+        canvasBottom: Color(hex: 0x0E1016),
+        scrimTint: Color(hex: 0x2A3242),
+        inspectorSurface: Color(hex: 0x171A20),
+        controlSurface: Color(hex: 0x232730),
+        inkPrimary: Color(hex: 0xF4F5F7),
+        inkSecondary: Color(hex: 0xACB3C0),
+        sheetDark: Color(hex: 0x181B21),
+        sidebarDark: Color(hex: 0x13151A),
+        accent: Color(hex: 0x527DA8),
+        accentSoft: Color(hex: 0x97BCE0),
+        playTop: Color(hex: 0xECEEF2),
+        playBottom: Color(hex: 0xD6DAE2),
+        playInk: Color(hex: 0x131518),
+        stopTop: Color(hex: 0xC43E43),
+        stopBottom: Color(hex: 0x9F2D32),
+        swatchStops: [Color(hex: 0x505D75), Color(hex: 0x272E3E), Color(hex: 0x0E1016)]
+    )
 
-    static let all = [neonSunset, oceanDrive, midnightChrome]
-    static func named(_ id: String) -> Theme { all.first { $0.id == id } ?? neonSunset }
+    static let all = [dusk, oceanDrive, titanium]
+
+    static func named(_ id: String) -> Theme {
+        switch id.lowercased() {
+        case "dusk", "neonsunset": return dusk
+        case "oceandrive", "ocean": return oceanDrive
+        case "titanium", "midnightchrome", "graphite": return titanium
+        default: return all.first { $0.id == id } ?? dusk
+        }
+    }
 }
 
-private struct ThemeKey: EnvironmentKey { static let defaultValue = Theme.neonSunset }
+extension Color {
+    init(hex: UInt32, opacity: Double = 1.0) {
+        self.init(
+            .sRGB,
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0,
+            opacity: opacity
+        )
+    }
+}
+
+private struct ThemeKey: EnvironmentKey { static let defaultValue = Theme.dusk }
 extension EnvironmentValues {
     var theme: Theme {
         get { self[ThemeKey.self] }

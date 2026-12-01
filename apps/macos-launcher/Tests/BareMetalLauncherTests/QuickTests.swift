@@ -68,3 +68,15 @@ final class ConsoleModelTests: XCTestCase {
             supportsMemoryPolicy: false, seriesXUnavailable: false), "series-x")
     }
 }
+
+final class ThemeTests: XCTestCase {
+    func testThemeLookupPreservesSavedAndHookIdentifiers() {
+        XCTAssertEqual(Theme.named("neonSunset").id, "neonSunset")
+        XCTAssertEqual(Theme.named("dusk").id, "neonSunset")
+        XCTAssertEqual(Theme.named("oceanDrive").id, "oceanDrive")
+        XCTAssertEqual(Theme.named("midnightChrome").id, "midnightChrome")
+        XCTAssertEqual(Theme.named("titanium").id, "midnightChrome")
+        XCTAssertEqual(Theme.named("unknown").id, Theme.dusk.id)
+        XCTAssertEqual(Theme.all.map(\.id), ["neonSunset", "oceanDrive", "midnightChrome"])
+    }
+}
