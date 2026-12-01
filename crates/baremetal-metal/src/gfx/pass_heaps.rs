@@ -202,7 +202,7 @@ pub(super) fn validate_generations(
 mod tests {
     use super::*;
     use crate::backend::{ComputeBackend, Dispatch, HeapAccess, HeapRange, RootArgs, STAGE_FIRST};
-    use crate::gfx::{FLIGHTS_IN_TESTS, Raster, RenderPipeline};
+    use crate::gfx::{FLIGHTS_IN_TESTS, OwnedPassPacket, Raster, RenderPipeline};
     use crate::metal::Pipeline;
     use crate::resources::{
         ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend, PassSubmission,
@@ -213,7 +213,12 @@ mod tests {
         MTLCullMode, MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor,
     };
 
-    fn replay(metal: &Metal, ordered: Option<&Heap>, generation: Option<SealedHeap>) -> [u8; 16] {
+    fn replay(
+        metal: &Metal,
+        ordered: Option<&Heap>,
+        generation: Option<SealedHeap>,
+        sets: bool,
+    ) -> [u8; 16] {
         let library = metal
             .dev
             .newLibraryWithSource_options_error(
@@ -354,26 +359,36 @@ mod tests {
             waits: &[],
             signals: &[(&fence, 1)],
         };
-        let before = metal.command_buffers();
-        if let Some(generation) = generation {
+        let pieces = if let Some(generation) = generation {
             let bound = SealedHeaps::new(Some(generation), None).unwrap();
-            let malformed = metal
-                .submit_sealed_passes(&queue, &work, &[&[], &[bound.clone()]])
-                .unwrap_err();
-            assert!(!malformed.committed);
-            assert_eq!(metal.command_buffers(), before);
-            metal
-                .submit_sealed_passes(
-                    &queue,
-                    &work,
-                    &[&[SealedHeaps::default(), bound.clone()], &[bound]],
-                )
-                .unwrap();
+            assert!(OwnedPassPacket::capture(&work, vec![vec![], vec![bound.clone()]]).is_err());
+            let packet = OwnedPassPacket::capture(
+                &work,
+                vec![vec![SealedHeaps::default(), bound.clone()], vec![bound]],
+            )
+            .unwrap();
+            drop(passes);
+            drop(dispatches);
+            drop(compute);
+            drop(render);
+            std::thread::spawn(move || {
+                let worker = Metal::new()
+                    .unwrap()
+                    .with_residency_sets(sets)
+                    .with_passes_per_buffer(1);
+                let queue = worker.create_queue().unwrap();
+                packet.submit(&worker, &queue).unwrap();
+                worker.command_buffers()
+            })
+            .join()
+            .unwrap()
         } else {
+            let before = metal.command_buffers();
             metal.submit_passes(&queue, &work).unwrap();
-        }
+            metal.command_buffers() - before
+        };
         assert!(metal.wait(&fence, 1, 2_000));
-        assert_eq!(metal.command_buffers() - before, 2);
+        assert_eq!(pieces, 2);
         let mut picture = [0; 16];
         metal.read_texture(&target, 0, 0, &mut picture, 8, 0);
         picture
@@ -393,17 +408,9 @@ mod tests {
                 owner.write_buffer(&heap, 0, &buffer, address, 4);
                 heap
             };
-            let ordered = replay(&owner, Some(&make_heap()), None);
+            let ordered = replay(&owner, Some(&make_heap()), None, sets);
             let generation = owner.seal_heap(make_heap()).ok().unwrap();
-            let sealed = std::thread::spawn(move || {
-                let worker = Metal::new()
-                    .unwrap()
-                    .with_residency_sets(sets)
-                    .with_passes_per_buffer(1);
-                replay(&worker, None, Some(generation))
-            })
-            .join()
-            .unwrap();
+            let sealed = replay(&owner, None, Some(generation), sets);
             assert_eq!(ordered.as_slice(), [64, 0, 0, 255].repeat(4).as_slice());
             assert_eq!(ordered, sealed);
         }

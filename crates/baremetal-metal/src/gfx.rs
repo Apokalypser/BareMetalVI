@@ -15,9 +15,11 @@ use crate::resources::*;
 pub(crate) mod ambient;
 mod buffer_batch;
 mod pass_heaps;
+mod owned_packet;
 mod sealed_heap;
 use pass_heaps::{EncoderHeap, EncoderHeaps};
 pub use pass_heaps::SealedHeaps;
+pub use owned_packet::OwnedPassPacket;
 pub use sealed_heap::SealedHeap;
 use objc2::Message;
 use objc2::rc::Retained;
@@ -653,6 +655,7 @@ impl Texture {
 
 pub struct Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>);
 
+#[derive(Clone)]
 pub struct RenderPipeline {
     pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
@@ -679,6 +682,7 @@ pub struct RenderPipeline {
 /// parameters. Nothing wrote that address before: the shader read a sampler through whatever
 /// bytes followed the parameters, which sampled zeros on M1 and M2 (Apple7, Apple8) GPUs and
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
+#[derive(Clone)]
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
     offset: usize,
@@ -703,6 +707,7 @@ impl StaticSamplers {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MeshDispatch {
     threads: MTLSize,
     object_threads: MTLSize,
@@ -2545,7 +2550,10 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        self.submit_passes_inner::<false>(queue, work, &[])
+        if let Some(packet) = owned_packet::ready_packet(work) {
+            return packet.submit(self, queue);
+        }
+        self.submit_passes_inner::<false>(queue, work, &[], None)
     }
 }
 
@@ -2560,7 +2568,7 @@ impl Metal {
         generations: &[&[SealedHeaps]],
     ) -> Result<(), SubmitFailure> {
         pass_heaps::validate_generations(work.passes, generations)?;
-        self.submit_passes_inner::<true>(queue, work, generations)
+        self.submit_passes_inner::<true>(queue, work, generations, None)
     }
 
     fn submit_passes_inner<const SEALED: bool>(
@@ -2568,6 +2576,7 @@ impl Metal {
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         generations: &[&[SealedHeaps]],
+        lease: Option<&std::sync::Arc<owned_packet::GpuLease>>,
     ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
@@ -2770,6 +2779,9 @@ impl Metal {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
+                if let Some(lease) = lease {
+                    lease.keep(&cb);
+                }
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
@@ -2982,6 +2994,9 @@ impl Metal {
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        if let Some(lease) = lease {
+            lease.keep(&cb);
+        }
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));

@@ -248,11 +248,12 @@ pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
+#[derive(Clone)]
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
     #[allow(dead_code)]
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    std::sync::Mutex<FenceState>,
+    std::sync::Arc<std::sync::Mutex<FenceState>>,
 );
 
 struct FenceEpoch {
@@ -331,10 +332,10 @@ impl Fence {
         });
         Fence(
             event,
-            std::sync::Mutex::new(FenceState {
+            std::sync::Arc::new(std::sync::Mutex::new(FenceState {
                 epochs,
                 carry_waiters: Vec::new(),
-            }),
+            })),
         )
     }
 
@@ -410,6 +411,7 @@ impl Fence {
         Some((ep.event.clone(), raw))
     }
 }
+#[derive(Clone)]
 pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
@@ -423,6 +425,8 @@ pub struct Buffer {
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
+    /// The Metal retain owns the mapping or its deallocator lease.
+    pub(crate) packet_owned: bool,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
     pub(crate) gpu: std::cell::Cell<u64>,
@@ -972,6 +976,7 @@ impl ComputeBackend for Metal {
             buf,
             base: ptr,
             pool: true,
+            packet_owned: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1009,6 +1014,7 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            packet_owned: true,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1045,6 +1051,7 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
+                packet_owned: true,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
@@ -1072,6 +1079,7 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            packet_owned: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1088,6 +1096,7 @@ impl ComputeBackend for Metal {
             buf,
             base,
             pool: false,
+            packet_owned: true,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
