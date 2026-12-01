@@ -4759,8 +4759,9 @@ mod tests {
         assert_eq!(s_and.bools.support(when), vec![Atom::Constant(1)]);
     }
 
+    /// `cargo test --release -p baremetal-shader --lib bench_bools -- --ignored --nocapture`
     #[test]
-    #[ignore = "benchmark: cargo test --release -p baremetal-shader bench_bools -- --ignored --nocapture"]
+    #[ignore = "manual timing comparison of lane-mask traversals (#566)"]
     fn bench_bools() {
         // Microseconds per call, over at least 3 calls and 50 ms.
         let time = |f: &mut dyn FnMut()| {
