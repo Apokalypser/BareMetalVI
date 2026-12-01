@@ -786,23 +786,35 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
         scratch: &mut Vec<u8>,
     ) -> bool {
+        use baremetal_metal::frame_time::{self as ft, Metric};
         let memory = self.host.memory();
-        for (heap, at, end, hash) in &deps.records {
-            let records: Vec<[u8; 12]> = (*at..*end).map(|e| self.host.entry_record(heap, e)).collect();
-            if hash_records(records.iter()) != *hash {
-                return false;
+        {
+            let _t = ft::Timer::new(Metric::HeldRevalRecords);
+            for (heap, at, end, hash) in &deps.records {
+                let records: Vec<[u8; 12]> = (*at..*end).map(|e| self.host.entry_record(heap, e)).collect();
+                ft::count(Metric::HeldRevalRecordCount, records.len() as u64);
+                if hash_records(records.iter()) != *hash {
+                    return false;
+                }
             }
         }
-        for &(addr, was) in &deps.words {
-            let mut word = [0; 4];
-            if read_title_bytes(&memory, addr, &mut word).then_some(word) != was {
-                return false;
+        {
+            let _t = ft::Timer::new(Metric::HeldRevalWords);
+            for &(addr, was) in &deps.words {
+                let mut word = [0; 4];
+                if read_title_bytes(&memory, addr, &mut word).then_some(word) != was {
+                    return false;
+                }
             }
         }
+        let _t = ft::Timer::new(Metric::HeldRevalBufs);
         bufs.iter().all(|b| {
             *hashed
                 .entry((b.addr, b.len, b.fallback))
-                .or_insert_with(|| read_buffer(&memory, scratch, b.addr, b.len, b.fallback, true).1)
+                .or_insert_with(|| {
+                    ft::count(Metric::HeldRevalBytes, b.len as u64);
+                    read_buffer(&memory, scratch, b.addr, b.len, b.fallback, true).1
+                })
                 == b.hash
         })
     }
