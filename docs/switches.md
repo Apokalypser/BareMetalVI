@@ -306,7 +306,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DEBUG_MESH_DEPTH_ONLY` | bool | off | set | diagnostic | Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw |
 | `BAREMETAL_DUMP_MESH_PAIRS` | string | unset | value | diagnostic | Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome |
 | `BAREMETAL_FENCE_ON_BARRIER` | bool | off | only 1 | experimental | Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap |
-| `BAREMETAL_METAL_FOLD_RENDER_CLEARS` | bool | off | only 1 | experimental | Folds an adjacent full render clear into the next draw pass when the attachment and ordering match (#23, review by 2026-12-15) |
+| `BAREMETAL_METAL_FOLD_RENDER_CLEARS` | bool | off | only 1 | experimental | Folds a full clear into the next draw pass when the attachments and order match (#23, review by 2026-12-15) |
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
 | `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues |
 | `BAREMETAL_MSC_DYLIB` | string | /usr/local/lib/libmetalirconverter.dylib | value | stable | Path to the Metal Shader Converter library; unset or empty uses the installed default |
