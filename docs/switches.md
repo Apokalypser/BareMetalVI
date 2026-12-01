@@ -122,7 +122,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_WINDOW_MAX` | string | unset | value | experimental | WIDTHxHEIGHT limit for the title's top-level window inside the work area; render targets unchanged |
 | `BAREMETAL_XMA_DUMP` | string | unset | value | diagnostic | Directory where the context words and input buffer of the first 32 enabled XMA voices are saved |
 
-## GPU host (`baremetal-gpu`) (169)
+## GPU host (`baremetal-gpu`) (170)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
