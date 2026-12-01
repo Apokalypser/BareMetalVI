@@ -623,7 +623,7 @@ pub mod arm64 {
         }
         // SAFETY: the caller's word, an `AtomicPtr` by contract. The GPU crate's `Object` and
         // `xgameruntime::Object` keep it so; GameInput's objects, XG's computer and the ACP do not
-        // yet (a `&'static` table: follow-up to #505).
+        // yet (a `&'static` table: #657).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {
