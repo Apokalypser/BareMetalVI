@@ -466,6 +466,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn finish_heap_draw_scan(&mut self, scan: HeapDrawScan<B>) {
         let Some(since) = scan.since else { return };
+        #[cfg(target_os = "macos")]
+        let _ensure = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncNamedEnsure);
         for (_, (heap, mut indices, pipeline, draws)) in scan.by_heap {
             indices.sort_unstable();
             self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws);
@@ -488,11 +490,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for list in lists {
             scan.visit_native_list(self, list);
         }
+        self.scan_held(&mut scan);
+        self.finish_heap_draw_scan(scan);
+    }
+
+    /// Scans every held segment into `scan`.
+    pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        #[cfg(target_os = "macos")]
+        let _t = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncNamedScanHeld);
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
         for list in &held {
             scan.visit_native_list(self, list);
         }
-        self.finish_heap_draw_scan(scan);
     }
 
     /// Ensures each texture named by `indices` in `heap` is on the host, mirrored at its current
