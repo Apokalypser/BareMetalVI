@@ -561,7 +561,7 @@ impl Metal {
                 .unwrap_or(PASSES_PER_BUFFER),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
-            ambient: Default::default(),
+            ambient: std::cell::RefCell::new(crate::gfx::ambient::Ambient::new()),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),

@@ -513,6 +513,8 @@ super::switches! {
         "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
+    AMBIENT_SKY_ONCE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Computes constant ambient sky lighting once per pass (#627, expires 2026-12-15)";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
