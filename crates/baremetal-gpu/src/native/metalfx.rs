@@ -63,8 +63,36 @@ thread_local! {
     static INPUTS: RefCell<Option<(usize, Vec<Option<Root<Metal>>>)>> = const { RefCell::new(None) };
 }
 
+/// What a dispatch of the program `hash`, recorded in list `key`, does to the check when the
+/// main pass kept its root in list `kept`.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// The main pass: keep its root.
+    Keep,
+    /// The output pass after the main pass in the same list: record MetalFX beside it.
+    Record,
+    Nothing,
+}
+
+fn step(hash: &str, kept: Option<usize>, key: usize) -> Step {
+    match hash {
+        MAIN => Step::Keep,
+        OUTPUT if kept == Some(key) => Step::Record,
+        _ => Step::Nothing,
+    }
+}
+
+/// The upscaler constants root CBV 3 of `root` points at, as title memory holds them now.
+fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> {
+    let Some(Some(Root::View(address))) = root.get(CONSTANTS) else {
+        return None;
+    };
+    let mut bytes = [0u8; 0x4c];
+    super::safe_read(*address as *const u8, &mut bytes).then(|| decode(&bytes))
+}
+
 /// After a dispatch was recorded in `l`: keeps the main pass's root, and after the output pass
-/// records MetalFX beside it.
+/// records MetalFX beside it, with the constants as they are when the pass is recorded.
 pub(super) fn after(l: &mut MetalList) {
     if !on() {
         return;
@@ -73,18 +101,14 @@ pub(super) fn after(l: &mut MetalList) {
         return;
     };
     let key = std::ptr::from_ref(l) as usize;
-    match shader.hash.as_str() {
-        MAIN => INPUTS.set(Some((key, l.list.compute_args().to_vec()))),
-        OUTPUT => {
-            let Some((at, inputs)) = INPUTS.take() else {
+    let kept = INPUTS.with_borrow(|kept| kept.as_ref().map(|k| k.0));
+    match step(&shader.hash, kept, key) {
+        Step::Keep => INPUTS.set(Some((key, l.list.compute_args().to_vec()))),
+        Step::Record => {
+            let (Some((_, inputs)), root) = (INPUTS.take(), l.list.compute_args().to_vec()) else {
                 return;
             };
-            let Some(Some(Root::View(address))) = l.list.compute_args().get(CONSTANTS) else {
-                return;
-            };
-            let mut bytes = [0u8; 0x4c];
-            if at == key && super::safe_read(*address as *const u8, &mut bytes) {
-                let (constants, root) = (decode(&bytes), l.list.compute_args().to_vec());
+            if let Some(constants) = constants(&root) {
                 l.list.cmds.push(Cmd::Upscale {
                     constants,
                     inputs,
@@ -92,7 +116,26 @@ pub(super) fn after(l: &mut MetalList) {
                 });
             }
         }
-        _ => {}
+        Step::Nothing => {}
+    }
+}
+
+/// Whether the constants read again at submission are the ones read at recording: PR 3 must
+/// know which to use (#745). Counts both, said every 64 submissions and at the first change.
+fn compare_at_submission(recorded: Constants, now: Option<Constants>) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let differ = now.is_some_and(|now| now != recorded);
+    let n = COUNTS[usize::from(differ)].fetch_add(1, Relaxed) + 1;
+    let [same, changed] = [&COUNTS[0], &COUNTS[1]].map(|c| c.load(Relaxed));
+    if (differ && n == 1) || (same + changed).is_multiple_of(64) {
+        tracing::info!(
+            same,
+            changed,
+            ?recorded,
+            ?now,
+            "metalfx check: constants at submission"
+        );
     }
 }
 
@@ -114,6 +157,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
         SAID.call_once(|| tracing::warn!(?bound, "{said}"));
         return None;
     };
+    compare_at_submission(constants, self::constants(root));
     let (jitter, reset) = (constants.jitter, constants.reset);
     Some(UpscalePass {
         color,
@@ -166,6 +210,22 @@ mod tests {
                 reset: false
             }
         );
+    }
+
+    /// The output pass records MetalFX only after the main pass in the same list.
+    #[test]
+    fn the_output_pass_pairs_with_the_main_pass_of_its_list() {
+        let (main, output) = ("a5c970cce63a623f", "39ef10815cb825a0");
+        assert_eq!(step(main, None, 1), Step::Keep);
+        assert_eq!(step(main, Some(2), 1), Step::Keep);
+        assert_eq!(step(output, Some(1), 1), Step::Record);
+        assert_eq!(
+            step(output, Some(2), 1),
+            Step::Nothing,
+            "another list's main pass"
+        );
+        assert_eq!(step(output, None, 1), Step::Nothing, "no main pass");
+        assert_eq!(step("0123456789abcdef", Some(1), 1), Step::Nothing);
     }
 
     #[test]

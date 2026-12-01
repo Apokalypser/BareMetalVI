@@ -5574,7 +5574,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
         }).collect();
         #[cfg(target_os = "macos")]
-        let upscale: Vec<_> = groups.iter().map(|group| {
+        let upscale: Vec<_> = groups.iter().filter(|_| super::metalfx::on()).map(|group| {
             let Group::Upscale(k) = group else { return None };
             let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
             super::metalfx::pass(*constants, inputs, root, |root, at, write| self.ambient_image(root, at, write))
@@ -5597,7 +5597,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 #[cfg(target_os = "macos")]
                 Group::Upscale(_) => {
-                    let Some(pass) = upscale[n].as_ref() else { continue };
+                    let Some(Some(pass)) = upscale.get(n) else { continue };
                     Pass::Upscale(pass)
                 }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
