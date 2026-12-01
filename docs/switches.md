@@ -156,7 +156,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DEBUG_NO_DEPTH_ATTACH` | bool | off | set | diagnostic | Binds render targets without their depth attachment |
 | `BAREMETAL_DEBUG_ONLY_INDEXED` | bool | off | set | diagnostic | Drops every non-indexed draw, so targets hold only the indexed (content) draws |
 | `BAREMETAL_DENSE_ENTRIES` | bool | on | unless 0 | kill switch | 0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab |
-| `BAREMETAL_DESCRIPTOR_BATCH_SYNC` | enum | off | value | experimental | 1 batches bound table sync once per submission, parallelizing raw Metal entry writes. check compares against per-draw sync (#537, expires 2026-12-15) |
+| `BAREMETAL_DESCRIPTOR_BATCH_SYNC` | enum | off | value | experimental | 1 batches raw writes within each ordered table. check audits descriptor sync (#537, expires 2026-12-15) |
 | `BAREMETAL_DEPTH_TWIN_VIEWS` | bool | on | unless 0 | kill switch | 0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge) |
 | `BAREMETAL_DEPTH_TWINS` | bool | on | unless 0 | kill switch | 0 disables colour twins of depth planes for unordered views and later colour reads |
 | `BAREMETAL_DSV_SUBRESOURCES` | bool | on | unless 0 | kill switch | 0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge) |
@@ -402,13 +402,14 @@ Start with the file absent. When the scene is ready, atomically rename a file
 containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
-Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`, and
-`BAREMETAL_TEXTURE_HELPERS`. Started helpers wait idle while off.
+Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
+`BAREMETAL_TEXTURE_HELPERS`, and `BAREMETAL_DESCRIPTOR_BATCH_SYNC`.
+Started helpers wait idle while off. Descriptor check mode stays active for
+the whole run when selected at launch.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
-`DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are
-launch-only on their candidate branches. They affect heap creation, command
-recording, and timer handoffs, respectively.
+`AMBIENT_LIST_LOCAL` and `TIMER_COALESCE_PUMP` are launch-only on their
+candidate branches. They affect command recording and timer handoffs.
 
 Run `tools/macos/run-summary.sh <log>` for wall time, median frame time, p5 FPS,
 and median CPU terms by phase. The report excludes the first five seconds of
