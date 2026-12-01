@@ -48,7 +48,7 @@ final class GameRunner {
         var build: BuildInfo
         var runtime: Runtime
         var gameFolder: URL
-        var console: ConsoleModel
+        var console: String?
         var switches: [String: String]
         var presetName: String
         var protectGameFolder: Bool
@@ -71,7 +71,8 @@ final class GameRunner {
         environment = env
         checkout = launch.build.path
 
-        var arguments = ["tools/macos/run-native.sh", "--console", launch.console.resolved().rawValue]
+        var arguments = ["tools/macos/run-native.sh"]
+        if let console = launch.console { arguments += ["--console", console] }
         if launch.runtime == .arm64 { arguments += ["--lifted", launch.build.liftDirectory.path] }
         arguments.append(launch.gameFolder.path)
         var executable = "/bin/bash"

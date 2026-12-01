@@ -23,6 +23,8 @@ super::switches! {
         "Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers";
 
     // App
+    ALLOW_SERIES_X_LOW_MEMORY: Bool = "off", App, Stable, OnlyOne,
+        "Allows an explicit Series X request on Macs with less than 24 GB of physical memory when set to 1 (#8)";
     CRASH_SAVE: List = "unset", App, Deprecated, Value,
         "On a crash, saves title ranges <rva>:<len>,... (hex) to crash-<rva>.bin in the cache dir (Windows host only)";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
@@ -53,8 +55,6 @@ super::switches! {
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
-    WATCH: List = "unset", App, Deprecated, Value,
-        "<rva>,... (hex): logs the u32 at each title address whenever it changes, polled every 5 ms (Windows host only)";
 
     // Loader
     CRASH_BREAKPOINTS: Bool = "off", Loader, Deprecated, Number,
@@ -213,8 +213,6 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COPIES_IN_VIDEO_MEMORY: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Puts host copies of title memory in CPU-mapped video memory to measure bus reads (Windows host only)";
-    COPY_FULL: Bool = "on", Gpu, KillSwitch, Number,
-        "A GPU copy to or from a level the host texture lacks remakes the texture with all levels; 0 turns off";
     COPY_MODE: Enum = "guarded", Gpu, Deprecated, Value,
         "How copies of title memory run: plain, none (skipped); any other value or unset is guarded (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -223,8 +221,6 @@ super::switches! {
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Turns on device-removed breadcrumbs and page-fault data and names objects for it (Windows host only)";
-    D3D12_GBV: Bool = "off", Gpu, Deprecated, SetNotZero,
-        "Turns on GPU-based validation in the D3D12 debug layer (Windows host only)", requires D3D12_DEBUG;
     D3D12_WARP: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Creates the device on the WARP software adapter, so a wild shader access crashes here (Windows host only)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
@@ -239,6 +235,8 @@ super::switches! {
         "Drops every non-indexed draw, so targets hold only the indexed (content) draws";
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
+    DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
+        "1 batches raw descriptor writes per submission. check compares ordered sync (#537, expires 2026-12-15)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -393,6 +391,8 @@ super::switches! {
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
+    TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge)";
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -470,7 +470,7 @@ super::switches! {
     TRACE_RECTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first 3 rect-list draws per pipeline with vertices, and the first 16 dropped indexed rect lists";
     TRACE_ROOT_MEMORY: List = "unset", Gpu, Diagnostic, Value,
-        "Comma list of 16-hex shader hashes: logs root view memory and arguments of the first 400 matching draws";
+        "16-hex shader hashes: logs root memory and arguments of the first 400 matching draws and direct dispatches (#745)";
     TRACE_ROOT_SIGNATURES: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs each distinct root signature the title creates, once, with every parameter and table range";
     TRACE_ROOT_SPAN: Int = "unset", Gpu, Diagnostic, Value,
@@ -513,6 +513,8 @@ super::switches! {
         "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
+    AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
+        "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
@@ -533,6 +535,8 @@ super::switches! {
         "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    MSC_TARGET: Enum = "off", Metal, Experimental, Value,
+        "1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
@@ -543,12 +547,14 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
+        "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
-        "Accounts native host wall time per scope and logs a frame time breakdown";
+        "Accounts native host wall time per scope and logs a frame time breakdown; 2 also splits GPU idle time by cause";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,
@@ -581,8 +587,6 @@ super::switches! {
         "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
-    NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,
-        "Turns off the lockstep fallback, so programs it would run are refused as before";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
     PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
