@@ -1,6 +1,6 @@
 //! A descriptor generation owned by the packet and each command buffer that uses it (#745).
 
-use super::{Heap, RESIDENCY, Res, TextureObject};
+use super::{Heap, RESIDENCY, RawRes, Res, TextureObject};
 use crate::metal::Metal;
 use crate::resources::HeapKind;
 use objc2::rc::Retained;
@@ -25,7 +25,7 @@ pub struct SealedHeap(Arc<Generation>);
 
 struct Slot {
     index: usize,
-    allocation: usize,
+    allocation: RawRes,
     read_only: bool,
 }
 
@@ -35,6 +35,8 @@ struct Generation {
     kind: HeapKind,
     count: usize,
     slots: Box<[Slot]>,
+    read_only_resources: Box<[RawRes]>,
+    writable_resources: Box<[RawRes]>,
     set: Option<Set>,
     requested: bool,
     _allocations: Box<[Res]>,
@@ -73,10 +75,15 @@ impl Metal {
 
         let mut allocations = Vec::with_capacity(heap.named_allocations());
         heap.each_allocation(|_, allocation| allocations.push(allocation.clone()));
+        let (read_only_resources, writable_resources) = if heap.set.is_none() {
+            heap.with_slices(|ro, rw| (Box::from(ro), Box::from(rw)))
+        } else {
+            (Box::default(), Box::default())
+        };
         let mut views = Vec::new();
         let mut seen_views = HashSet::new();
         let read_only = heap.read_only.get_mut();
-        let mut slot = |index, allocation, view: Option<&TextureObject>| {
+        let mut slot = |index, allocation: &Res, view: Option<&TextureObject>| {
             if let Some(view) = view
                 && seen_views.insert(Retained::as_ptr(view))
             {
@@ -84,7 +91,7 @@ impl Metal {
             }
             Slot {
                 index,
-                allocation,
+                allocation: NonNull::from(&**allocation),
                 read_only: read_only.contains(&index),
             }
         };
@@ -92,16 +99,14 @@ impl Metal {
             dense
                 .get_mut()
                 .iter()
-                .map(|(index, allocation, _, view)| slot(index, allocation, view))
+                .map(|(index, _, allocation, view)| slot(index, allocation, view))
                 .collect()
         } else {
             let mut slots: Vec<_> = heap
                 .refs
                 .get_mut()
                 .iter()
-                .map(|(&index, entry)| {
-                    slot(index, Retained::as_ptr(&entry.0) as usize, entry.1.as_ref())
-                })
+                .map(|(&index, entry)| slot(index, &entry.0, entry.1.as_ref()))
                 .collect();
             slots.sort_unstable_by_key(|slot| slot.index);
             slots
@@ -122,6 +127,8 @@ impl Metal {
             kind: heap.kind,
             count: heap.count,
             slots: slots.into_boxed_slice(),
+            read_only_resources,
+            writable_resources,
             set: heap.set.take(),
             requested: heap.requested,
             _allocations: allocations.into_boxed_slice(),
@@ -154,6 +161,11 @@ impl SealedHeap {
 
     /// Identity and read-only access of the allocation a pass can reach through this slot.
     pub fn slot_allocation(&self, index: usize) -> Option<(usize, bool)> {
+        self.entry_resource(index)
+            .map(|(allocation, read_only)| (allocation.as_ptr() as usize, read_only))
+    }
+
+    pub(super) fn entry_resource(&self, index: usize) -> Option<(RawRes, bool)> {
         let slot = self
             .0
             .slots
@@ -161,6 +173,26 @@ impl SealedHeap {
             .ok()?;
         let slot = &self.0.slots[slot];
         Some((slot.allocation, slot.read_only))
+    }
+
+    pub(super) fn buffer(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
+        &self.0.buffer
+    }
+
+    pub(super) fn buffer_slots(&self) -> usize {
+        self.0.count
+    }
+
+    pub(super) fn named_resources(&self) -> (usize, usize) {
+        (self.0.slots.len(), self.0._allocations.len())
+    }
+
+    pub(super) fn has_residency_set(&self) -> bool {
+        self.0.set.is_some()
+    }
+
+    pub(super) fn resource_slices(&self) -> (&[RawRes], &[RawRes]) {
+        (&self.0.read_only_resources, &self.0.writable_resources)
     }
 
     /// Pin this heap to one uncommitted command buffer. Repeat for each piece and queue that
