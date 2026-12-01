@@ -15559,7 +15559,7 @@ impl<'a> Lower<'a> {
                 // `n` have gone on. An arm inside a loop's body is no back edge.
                 k != n
                     && !self.dominates(b, preds[k])
-                    && !self.merge_keeps_edge(b, args, n, k)
+                    && self.merge_keeps_edge(b, args, n, k) != Some(true)
                     && st.masks.get(arg).is_some_and(|&m| {
                         [true, false].into_iter().any(|set| {
                             let mut lanes = on_n.clone();
@@ -15585,12 +15585,11 @@ impl<'a> Lower<'a> {
             })
     }
 
-    /// Whether edge `k` into the join `b` brings the console compiler's merge of a boolean
-    /// into a lane mask, `s_andn2 t, old, exec` then `s_or d, t, vcc` with `vcc` a compare
-    /// under that EXEC, whose `old` is what edge `n` brings, as the wave runs from edge `n`'s
-    /// block to the merge. The lanes of edge `n` are outside that EXEC (they skip the merge's
-    /// block), where a compare writes 0, so `d` holds their bit of `old`: what edge `n` brings.
-    fn merge_keeps_edge(&self, b: usize, args: &[Value], n: usize, k: usize) -> bool {
+    /// For a compare merged into a mask between edge `n`'s block and join `b`, check whether
+    /// the merge's old mask is what edge `n` brings. Edge `k` must bring `s_or d, t, vcc`,
+    /// where `t` is `s_andn2 t, old, exec` and the compare uses the same EXEC. Outside that
+    /// EXEC the compare writes zero, so the skipping lanes read their bit of `old`.
+    fn merge_keeps_edge(&self, b: usize, args: &[Value], n: usize, k: usize) -> Option<bool> {
         let p = self.x.p;
         let w = if self.x.native.wave64 { "_b64" } else { "_b32" };
         let dwords = if self.x.native.wave64 { 2 } else { 1 };
@@ -15636,25 +15635,25 @@ impl<'a> Lower<'a> {
             }
             v
         };
-        let Some(or) = def(args[k]).filter(|i| i.name() == format!("s_or{w}")) else { return false };
+        let or = def(args[k]).filter(|i| i.name() == format!("s_or{w}"))?;
         if !self.def_block.get(&args[k]).is_some_and(|&d| after[d]) || after[start] {
-            return false;
+            return None;
         }
-        (0..2).any(|s| {
-            let (Some(t), Some(c)) = (scalar(or, s), scalar(or, 1 - s)) else { return false };
-            let (Some(t), Some(cmp)) = (pair_def(or, t), pair_def(or, c)) else { return false };
-            let Some(old) = scalar(t, 0) else { return false };
-            t.name() == format!("s_andn2{w}")
+        (0..2).find_map(|s| {
+            let t = pair_def(or, scalar(or, s)?)?;
+            let cmp = pair_def(or, scalar(or, 1 - s)?)?;
+            let old = scalar(t, 0)?;
+            (t.name() == format!("s_andn2{w}")
                 && scalar(t, 1) == Some(EXEC)
                 && cmp.name().starts_with("v_cmp_")
                 && matches!(cmp.fields, Fields::Valu(_))
-                && exec(cmp) == exec(t)
-                && (0..dwords).all(|h| {
+                && exec(cmp) == exec(t))
+                .then(|| (0..dwords).all(|h| {
                     let want = if h == 0 { Some(args[n]) } else { self.pair_high(args[n]) };
                     // A value made again on the way to the merge is another value there.
                     want.is_some_and(|x| !self.def_block.get(&x).is_some_and(|&d| after[d]))
                         && t.read(Reg::S(old + h)).map(resolve) == want
-                })
+                }))
         })
     }
 
@@ -21554,8 +21553,15 @@ impl<'a> Lower<'a> {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
                     }
                     // A mask spilled to VGPR lanes and read back, or a join of masks (VIctory-macOS
-                    // 6f8fe556).
-                    (None, _) if let Some(r) = restored && known.is_none_or(agrees) => {
+                    // 6f8fe556). A compare merged into a different old mask can overwrite the
+                    // skipping lanes' bits even if the value on their edge can be recovered.
+                    (None, _)
+                        if let Some(r) = restored
+                            && (known.is_none_or(agrees)
+                                || !(0..preds.len()).any(|k| {
+                                    k != n && self.merge_keeps_edge(b, &phi.args, n, k) == Some(false)
+                                })) =>
+                    {
                         r.map_err(|w| unsupported(offset, w))?
                     }
                     // As `no_mask_lane_on_edge`, through joins of masks (a region's mask its
