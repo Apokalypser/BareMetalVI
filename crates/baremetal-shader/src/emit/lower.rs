@@ -520,6 +520,74 @@ thread_local! {
     pub(crate) static STALE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `BAREMETAL_STALE_SAMPLER_PROBE=1` (a diagnostic, off by default; a translation switch): a join
+/// where one edge brings a sampler's word read as data ([`SAMPLER_WORDS`]) takes 0 along that edge,
+/// as [`stale_joins`] does for every descriptor dword, and counts the lanes that run the join and
+/// those that came along that edge (module notes, "Stale sampler probe"). The program runs with a
+/// guessed word (a guess, #11): never for play, only to measure how often the guess is used.
+pub fn stale_sampler_probe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = STALE_SAMPLER_PROBE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_STALE_SAMPLER_PROBE"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`stale_sampler_probe`] for the test running on this thread.
+    pub(crate) static STALE_SAMPLER_PROBE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A word of a sampler loaded from the sampler heap, read as data: the heap holds the host's record
+/// of the sampler (`[tag, index, generation]`), not the console's sampler words, so the host has no
+/// value for it. A case of "a descriptor read only as data" ([`no_host_value`]).
+pub(super) const SAMPLER_WORDS: Why = "a descriptor read only as data (a sampler's words)";
+
+/// Whether a join edge that brings a value missing for `why` is given a guess: every descriptor
+/// dword with no host value under [`stale_joins`], a sampler's word under [`stale_sampler_probe`].
+fn guess_stale(why: Why) -> bool {
+    (stale_joins() && no_host_value(why)) || (stale_sampler_probe() && why == SAMPLER_WORDS)
+}
+
+/// Whether some join may be given a guess ([`guess_stale`]): the spill joins then gather the
+/// edges' refusals and decide per edge.
+fn guessing() -> bool {
+    stale_joins() || stale_sampler_probe()
+}
+
+/// The tag of the stale sampler probe's slots for a program of `code` (FNV-1a).
+pub(crate) fn stale_probe_tag(code: &[u8]) -> u32 {
+    code.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+/// A join the stale sampler probe counts: the form of the join, for its site word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeForm {
+    Data = 0,
+    Number = 1,
+    Mask = 2,
+    Spill = 3,
+}
+
+/// The site word of a counted join: its block's offset (20 bits), the sampler dword the guessed
+/// edge brings (3 bits, 7 if not found), the form (2 bits) and the register (7 bits: an SGPR's
+/// code, a spill's lane).
+fn stale_probe_site(offset: usize, dword: Option<u8>, form: ProbeForm, reg: u32) -> u32 {
+    (offset as u32 & 0xF_FFFF) << 12
+        | u32::from(dword.unwrap_or(7).min(7)) << 9
+        | (form as u32) << 7
+        | (reg & 0x7F)
+}
+
+/// The slot of a counted join: a hash of the program's tag and the site, so a run of many programs
+/// spreads them; two joins may share a slot, and the last to run names it.
+fn stale_probe_slot(tag: u32, site: u32) -> u32 {
+    let h = (u64::from(tag) << 32 | u64::from(site)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 40) as u32 % super::STALE_PROBE_SLOTS
+}
+
 fn prove_descriptor_relays() -> bool {
     #[cfg(test)]
     if let Some(on) = PROVE_DESCRIPTOR_RELAYS.get() {
@@ -3451,7 +3519,7 @@ impl<'a> Lower<'a> {
                 let mut xs = Vec::new();
                 for &a in &p.blocks[b].phis[i].args {
                     let x = self.spill_slot(a, lane, seen, false);
-                    xs.push(if stale_joins() { x } else { Ok(x?) });
+                    xs.push(if guessing() { x } else { Ok(x?) });
                 }
                 self.stale_spills(xs, v, lane)?;
                 return Ok(self.s.m.i32(0));
@@ -3460,7 +3528,7 @@ impl<'a> Lower<'a> {
                 let mut xs = Vec::new();
                 for &a in &p.blocks[b].phis[i].args {
                     let x = self.spill_slot(a, lane, seen, true);
-                    xs.push(if stale_joins() { x } else { Ok(x?) });
+                    xs.push(if guessing() { x } else { Ok(x?) });
                 }
                 let xs = self.stale_spills(xs, v, lane)?;
                 let incoming: Vec<_> = xs.into_iter().zip(p.blocks[b].preds.iter().copied()).collect();
@@ -3507,7 +3575,7 @@ impl<'a> Lower<'a> {
                     _ if mask => Ok(self.s.m.i32(0)),
                     // [`stale_joins`]: a descriptor dword with no host value spilled to the lane;
                     // the join above decides (`Self::stale_spills`).
-                    Some(&Val::Missing(why)) if stale_joins() && no_host_value(why) => Err(why),
+                    Some(&Val::Missing(why)) if guess_stale(why) => Err(why),
                     None if !make => Ok(self.s.m.i32(0)),
                     _ => Err(NOT),
                 };
@@ -3540,11 +3608,11 @@ impl<'a> Lower<'a> {
     /// a value ([`Self::spill_brings`]), which is what makes it two variables sharing the lane.
     /// Edges that all bring such dwords, around a loop or not, stay refused.
     fn stale_spills(&mut self, xs: Vec<Result<V, Why>>, v: Value, lane: u32) -> Result<Vec<V>, Why> {
-        let stale = xs.iter().any(|x| matches!(x, Err(why) if no_host_value(why)));
+        let stale = xs.iter().any(|x| matches!(x, Err(why) if guess_stale(why)));
         let real = stale && self.spill_brings(v, lane);
         xs.into_iter()
             .map(|x| match x {
-                Err(why) if real && no_host_value(why) => Ok(self.s.m.i32(0)),
+                Err(why) if real && guess_stale(why) => Ok(self.s.m.i32(0)),
                 x => x,
             })
             .collect()
@@ -10183,11 +10251,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&site)
             .ok_or("a descriptor read only as data")?;
-        if !matches!(
-            self.x.native.layout.get(a.param).map(|p| p.root),
-            Some(RootType::Table | RootType::ResourceHeap)
-        ) {
-            return Err("a descriptor read only as data");
+        match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(RootType::Table | RootType::ResourceHeap) => {}
+            Some(RootType::SamplerHeap) => return Err(SAMPLER_WORDS),
+            _ => return Err("a descriptor read only as data"),
         }
         // A size query loads the half of the descriptor it needs (dwords 0-3), which is the
         // shape a buffer also has: the readers tell the two apart.
@@ -21099,6 +21166,76 @@ impl<'a> Lower<'a> {
 
     /// Fills the phis [`Self::mask_join_number`] made for phi `i` of block `b`: what each edge
     /// brings as a number, a mask's or data.
+    /// [`stale_sampler_probe`]: counts the lanes that run the block of join `phi` (GCN block `b`)
+    /// and those that came along an edge `guessed` marks (DXIL block, guessed), in the join's slot
+    /// of the probe buffer (module notes, "Stale sampler probe"). Nothing when no edge is guessed.
+    /// `args` are the GCN join's arguments, to find which sampler dword the guessed edge brings.
+    fn probe_join(&mut self, phi: V, guessed: &[(usize, bool)], b: usize, form: ProbeForm, reg: u32, args: &[Value]) {
+        if !stale_sampler_probe() || !guessed.iter().any(|g| g.1) {
+            return;
+        }
+        let Some(at) = self.s.m.phi_block(phi) else { return };
+        let preds = &self.x.p.blocks[b].preds;
+        // The guessed edge's argument, by the order the edges were pushed in (those with a tail).
+        let edges: Vec<usize> = (0..preds.len()).filter(|&n| self.tail[preds[n]].is_some()).collect();
+        let stale = guessed.iter().zip(&edges).find(|(g, _)| g.1).and_then(|(_, &n)| args.get(n).copied());
+        let dword = stale.and_then(|v| self.sampler_dword(v));
+        let tag = stale_probe_tag(&self.x.native.code);
+        let site = stale_probe_site(self.x.p.blocks[b].offset, dword, form, reg);
+        let slot = stale_probe_slot(tag, site);
+        let i32t = self.s.t.i32;
+        let came = self.s.m.phi(at, i32t);
+        let incoming = guessed.iter().map(|&(qb, g)| (self.s.m.i32(u32::from(g)), qb)).collect();
+        self.s.m.set_phi(came, incoming);
+        let h = self.s.view_writes_handle();
+        let iu = self.s.m.undef(i32t);
+        let (tag, site, one) = (self.s.m.i32(tag), self.s.m.i32(site), self.s.m.i32(1));
+        // Operation 8 is exchange, 0 is add.
+        for (k, op, value) in [(0, 8, tag), (1, 8, site), (2, 0, one), (3, 0, came)] {
+            let (op, offset) = (self.s.m.i32(op), self.s.m.i32(super::STALE_PROBE_AT + 16 * slot + 4 * k));
+            self.s.op(at, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, op, offset, iu, iu, value]);
+        }
+    }
+
+    /// [`stale_sampler_probe`]: which dword of a sampler (0-3) the value `v` is, found back through
+    /// joins, copies and spill lanes to a scalar load whose words have no host value.
+    fn sampler_dword(&self, v: Value) -> Option<u8> {
+        let p = self.x.p;
+        let (mut seen, mut todo) = (Set::default(), vec![v]);
+        while let Some(a) = todo.pop() {
+            if seen.len() > 256 || !seen.insert(a) {
+                continue;
+            }
+            if let Some(&(b, i)) = self.phi_at.get(&a) {
+                todo.extend(p.blocks[b].phis[i].args.iter().copied());
+                continue;
+            }
+            let Some(inst) = self.def_inst(a) else { continue };
+            if inst.name().starts_with("s_load_dword")
+                && matches!(self.vals.get(&a), Some(&Val::Missing(why)) if why == SAMPLER_WORDS)
+            {
+                let k = inst.writes.iter().position(|w| w.1 == a)?;
+                return Some((k % 4) as u8);
+            }
+            if let Some(n) = self.copy_of(a) {
+                todo.push(n);
+            } else if inst.name() == "v_writelane_b32"
+                && let Fields::Valu(w) = &inst.fields
+                && let Some(&Operand::Scalar { code, .. }) = w.src.first()
+                && let Some(x) = inst.read(Reg::S(code))
+            {
+                todo.push(x);
+                // The other lanes keep the register's old value.
+                if let Some(Operand::Vector { reg, .. }) = w.dst
+                    && let Some(old) = inst.read(Reg::V(reg))
+                {
+                    todo.push(old);
+                }
+            }
+        }
+        None
+    }
+
     fn fill_number(&mut self, ((x, y), b, i): ((V, V), usize, usize)) -> Result<(), Stop> {
         let p = self.x.p;
         let phi = &p.blocks[b].phis[i];
@@ -21110,6 +21247,7 @@ impl<'a> Lower<'a> {
             _ => return Err(unsupported(offset, "a lane-mask join whose high dword joins elsewhere")),
         };
         let (mut los, mut his) = (Vec::new(), Vec::new());
+        let mut guessed = Vec::new();
         // [`stale_joins`]: an edge that brings a descriptor dword with no host value brings 0, as
         // long as some path into the join brings a number (not only the joins' own cycle).
         let mut stale_why = None;
@@ -21120,9 +21258,10 @@ impl<'a> Lower<'a> {
             let lo = self.i32_of(phi.args[n]);
             let hi = high.map(|h| self.i32_of(h.args[n]));
             self.mask_ok = was;
+            let mut edge_why = None;
             let mut stale = |r: Result<V, Why>, this: &mut Self| match r {
-                Err(why) if stale_joins() && no_host_value(why) => {
-                    stale_why = Some(why);
+                Err(why) if guess_stale(why) => {
+                    edge_why = Some(why);
                     Ok(this.s.m.i32(0))
                 }
                 // A descriptor dword with no host value no lane reads a bit of past the join.
@@ -21131,6 +21270,8 @@ impl<'a> Lower<'a> {
             };
             let lo = stale(lo, self);
             let hi = hi.map(|h| stale(h, self));
+            guessed.push((qb, edge_why.is_some()));
+            stale_why = edge_why.or(stale_why);
             los.push((lo.map_err(|w| unsupported(offset, w))?, qb));
             if let Some(hi) = hi {
                 his.push((hi.map_err(|w| unsupported(offset, w))?, qb));
@@ -21145,6 +21286,8 @@ impl<'a> Lower<'a> {
         if high.is_some() {
             self.s.m.set_phi(y, his);
         }
+        let reg = match phi.reg { Reg::S(c) => u32::from(c), _ => 0x7F };
+        self.probe_join(x, &guessed, b, ProbeForm::Number, reg, &phi.args);
         Ok(())
     }
 
@@ -21225,6 +21368,7 @@ impl<'a> Lower<'a> {
             let bit = phi.reg == Reg::Scc;
             let mut half_only: Option<Option<bool>> = None;
             let mut incoming = Vec::new();
+            let mut guessed = Vec::new();
             // Values the lanes coming along each edge read (below).
             let mut read_vals = Vec::new();
             // In a wave32 compute program a console wave is a host wave: a scalar written on
@@ -21247,6 +21391,7 @@ impl<'a> Lower<'a> {
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
                 let mut unread = false;
+                let mut guess = false;
                 // A root parameter is loaded on its first use, in the entry block (`user_at`). A
                 // join can be that first use (#272): an input that one arm copies away and back
                 // reaches the join unread on the other, so it is loaded here.
@@ -21343,14 +21488,14 @@ impl<'a> Lower<'a> {
                     // another brings data, so a read of the join is a read of the data.
                     (Some(Val::Missing(why)), false)
                         if read
-                            && stale_joins()
-                            && no_host_value(why)
+                            && guess_stale(why)
                             && self.join_brings(
                                 phi.value,
                                 |a| self.passed_on(a),
                                 |a| matches!(self.vals.get(&a), Some(Val::I32(_))),
                             ) =>
                     {
+                        guess = true;
                         self.s.m.i32(0)
                     }
                     // A descriptor dword with no host value that no lane of the edge reads a
@@ -21376,6 +21521,7 @@ impl<'a> Lower<'a> {
                     read_vals.push(x);
                 }
                 incoming.push((x, qb));
+                guessed.push((qb, guess));
             }
             if read_vals.iter().any(|&x| x != read_vals[0])
                 && !self.uniform_join(b, |_| true)
@@ -21386,6 +21532,8 @@ impl<'a> Lower<'a> {
                 continue 'phi;
             }
             self.s.m.set_phi(v, incoming);
+            let reg = match phi.reg { Reg::S(c) => u32::from(c), Reg::V(c) => u32::from(c), _ => 0x7F };
+            self.probe_join(v, &guessed, b, ProbeForm::Data, reg, &phi.args);
         }
         if !retry.is_empty() {
             return Err(Stop::Retry(retry));
@@ -21416,12 +21564,19 @@ impl<'a> Lower<'a> {
                     {
                         y = Ok(self.s.m.i32(0));
                     }
-                    ys.push(if stale_joins() { y } else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) });
+                    ys.push(if guessing() { y } else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) });
                     qbs.push(qb);
                 }
                 let v = p.blocks[b].phis[i].value;
+                let guessed: Vec<(usize, bool)> = ys
+                    .iter()
+                    .zip(&qbs)
+                    .map(|(y, &qb)| (qb, matches!(y, Err(why) if guess_stale(why))))
+                    .collect();
                 let ys = self.stale_spills(ys, v, lane).map_err(|w| unsupported(p.blocks[b].offset, w))?;
                 self.s.m.set_phi(x, ys.into_iter().zip(qbs).collect());
+                let args = p.blocks[b].phis[i].args.clone();
+                self.probe_join(x, &guessed, b, ProbeForm::Spill, lane, &args);
             }
             let Some((v, b, i)) = self.pending_masks.pop() else {
                 if self.pending_numbers.is_empty()
@@ -21459,10 +21614,12 @@ impl<'a> Lower<'a> {
             };
             let number = self.console_lanes && uniform || mesh_number;
             let mut incoming = Vec::new();
+            let mut guessed = Vec::new();
             for (n, &q) in preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
+                let mut guess = false;
                 // Each way out names what the mask is joined with, so a refusal log says which
                 // is missing.
                 const HOST_LANES: Why =
@@ -21620,10 +21777,10 @@ impl<'a> Lower<'a> {
                         // [`stale_joins`]: the register is not a mask along this edge, where some
                         // path into the join brings a mask or data (not only the joins' own cycle).
                         if let Err(why) = word
-                            && stale_joins()
-                            && no_host_value(why)
+                            && guess_stale(why)
                             && self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
                         {
+                            guess = true;
                             self.s.m.bool(false)
                         } else {
                             let word = word.map_err(|w| unsupported(offset, w))?;
@@ -21636,8 +21793,12 @@ impl<'a> Lower<'a> {
                     (None, None) => return Err(unsupported(offset, NONE)),
                 };
                 incoming.push((x, qb));
+                guessed.push((qb, guess));
             }
             self.s.m.set_phi(v, incoming);
+            let reg = match phi.reg { Reg::S(c) => u32::from(c), _ => 0x7F };
+            let args = phi.args.clone();
+            self.probe_join(v, &guessed, b, ProbeForm::Mask, reg, &args);
         }
         Ok(())
     }
@@ -22372,6 +22533,23 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
 
 #[cfg(test)]
 mod tests {
+    /// The stale sampler probe's site word keeps each field apart, and slots stay in range.
+    #[test]
+    fn stale_probe_site_words_and_slots() {
+        use super::{ProbeForm, Set, stale_probe_site, stale_probe_slot, stale_probe_tag};
+        let site = stale_probe_site(0x74c4, Some(3), ProbeForm::Mask, 91);
+        assert_eq!(site >> 12, 0x74c4);
+        assert_eq!(site >> 9 & 7, 3);
+        assert_eq!(site >> 7 & 3, ProbeForm::Mask as u32);
+        assert_eq!(site & 0x7F, 91);
+        assert_eq!(stale_probe_site(0x1_2345_6789, None, ProbeForm::Spill, 300) >> 9 & 7, 7, "dword not found");
+        assert_eq!(stale_probe_tag(b""), 0x811C_9DC5);
+        assert_eq!(stale_probe_tag(b"a"), 0xE40C_292C);
+        let slots: Set<u32> = (0..4096).map(|k| stale_probe_slot(0xDEAD_BEEF, k << 12)).collect();
+        assert!(slots.iter().all(|&s| s < crate::emit::STALE_PROBE_SLOTS));
+        assert!(slots.len() > 900, "{} slots of 1024", slots.len());
+    }
+
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, packed_half};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,

@@ -1950,6 +1950,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
+        super::stale_probe::present(t, frame);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)

@@ -498,6 +498,11 @@ impl Module {
         self.extract(block, r, 0)
     }
 
+    /// The block whose phis hold `phi`, if it is one.
+    pub fn phi_block(&self, phi: V) -> Option<usize> {
+        let V::Inst(i) = phi else { return None };
+        self.blocks.iter().position(|b| b.phis.contains(&i))
+    }
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);

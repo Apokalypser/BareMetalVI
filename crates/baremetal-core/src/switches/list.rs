@@ -529,6 +529,8 @@ super::switches! {
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
+    STALE_SAMPLER_PROBE: Bool = "off", Shader, Diagnostic, Number,
+        "Measurement only: runs joins of a sampler's words read as data with a guessed 0 and counts their lanes (stale-sampler-probe.tsv)";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,
         "Prints one stderr line per program lowered with console flow and why, plus flow details";
     WARP: Bool = "off", Shader, Deprecated, Number,

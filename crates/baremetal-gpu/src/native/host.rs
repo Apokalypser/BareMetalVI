@@ -3942,6 +3942,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(c.locks.clone().expect("made above"))
     }
 
+    /// The lock words' buffer, if a shader made it ([`Self::lock_words`]): the stale sampler
+    /// probe reads its counters there (`stale_probe`).
+    pub(super) fn lock_words_made(&self) -> Option<Rc<Pages<B>>> {
+        self.contract.borrow().locks.clone()
+    }
+
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>) -> Result<(), String> {
         let locks = self.lock_words()?;

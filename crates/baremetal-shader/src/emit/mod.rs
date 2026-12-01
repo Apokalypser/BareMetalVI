@@ -196,6 +196,24 @@
 //!   [`VIEW_READS`] + the view's heap index in the same bitmap, after the
 //!   written pages, where still clear: the host makes views it left null
 //!   until a shader reads them (textures the title placed itself).
+//! * **Stale sampler probe** (`BAREMETAL_STALE_SAMPLER_PROBE=1`, a
+//!   diagnostic; added 2026-12-01): a join where one edge brings a dword of
+//!   a sampler loaded from the sampler heap and read as data ("a descriptor
+//!   read only as data (a sampler's words)": the heap holds the host's
+//!   record, not the console's words) takes 0 along that edge, as
+//!   `BAREMETAL_STALE_JOINS` does, so the program runs with a **guessed**
+//!   word. Each such join also counts, per lane that runs the join's block,
+//!   in one of the [`STALE_PROBE_SLOTS`] slots of the root UAV
+//!   `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] from byte [`STALE_PROBE_AT`]:
+//!   dword 0 the program's tag ([`stale_probe_tags`]), dword 1 the join's
+//!   site (block offset << 12 | sampler dword << 9 | form << 7 | register),
+//!   dword 2 the lanes that ran the join, dword 3 those that came along the
+//!   guessed edge. Such a shader sets [`HostShader::view_marks`], so the host
+//!   binds that buffer, and reads the slots back (`baremetal-gpu`,
+//!   `native::stale_probe`). A lane counts where the join's block runs it;
+//!   in predicated forms that includes lanes outside the console's EXEC, so
+//!   the counts are upper bounds. Joins in predicated spill selects are not
+//!   counted.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -295,10 +313,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
-    VIEW_WRITES_BYTES,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, STALE_PROBE_AT, STALE_PROBE_SLOTS, USER_DATA_SPACE, VIEW_INTEGER,
+    VIEW_MARK_NONE, VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
+    VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
 };
+pub use lower::stale_sampler_probe;
 
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -341,6 +360,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_NO_ORDERED_ATOMICS",
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
+    "BAREMETAL_STALE_SAMPLER_PROBE",
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
 ];
@@ -714,6 +734,16 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
         *reads.entry((String::from_utf8_lossy(name).to_ascii_uppercase(), index)).or_insert(0) |= mask;
     }
     Ok(reads)
+}
+
+/// The tags the stale sampler probe gives the slots of the programs in `container` (module notes,
+/// "Stale sampler probe"): FNV-1a of each program's code, so the host can name the slots it reads.
+pub fn stale_probe_tags(container: &[u8]) -> Vec<u32> {
+    let Ok(c) = Container::parse(container) else { return Vec::new() };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else { return Vec::new() };
+    crate::native_programs(part.data)
+        .map(|ps| ps.iter().map(|p| lower::stale_probe_tag(&p.code)).collect())
+        .unwrap_or_default()
 }
 
 fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptOutputs>, stage: Option<HwStage>, fit: MeshFit) -> Result<HostShader, ShaderError> {

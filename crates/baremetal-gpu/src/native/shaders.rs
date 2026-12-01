@@ -198,6 +198,7 @@ fn translate_cached_on_miss(
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
+    super::stale_probe::note(container);
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -285,8 +286,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
-    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
-    if shader.view_marks && !options().atomic_locks {
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on, or the stale sampler
+    // probe's counters in the same buffer (`stale_probe`).
+    if shader.view_marks && !options().atomic_locks && !baremetal_shader::emit::stale_sampler_probe() {
         return Some("needs write marks");
     }
     None

@@ -64,9 +64,17 @@ pub const ATOMIC_LOCKS: u32 = 1 << 16;
 /// Where the lock words start in the buffer bound at `u`[`VIEW_WRITES`], in
 /// bytes: after the written pages and the read marks.
 pub const ATOMIC_LOCKS_AT: u32 = (VIEW_READS + HEAP_VIEWS) / 8;
+/// Where the counters of `BAREMETAL_STALE_SAMPLER_PROBE` start in the buffer
+/// bound at `u`[`VIEW_WRITES`], in bytes: after the lock words (`emit`,
+/// "Stale sampler probe").
+pub const STALE_PROBE_AT: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
+/// Slots of the stale sampler probe, each four dwords: the program's tag,
+/// the join's site word, the lanes that ran the join, and the lanes that
+/// came along the edge given the guess.
+pub const STALE_PROBE_SLOTS: u32 = 1024;
 /// The bytes of the buffer bound at `u`[`VIEW_WRITES`]: the written pages,
-/// the read marks, then the lock words.
-pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
+/// the read marks, the lock words, then the stale sampler probe's slots.
+pub const VIEW_WRITES_BYTES: u32 = STALE_PROBE_AT + 16 * STALE_PROBE_SLOTS;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -318,6 +318,10 @@ fn link_fitted(
     options: baremetal_shader::emit::Options,
 ) -> Result<baremetal_shader::emit::FittedMesh, String> {
     use baremetal_shader::emit;
+    crate::native::stale_probe::note(mesh);
+    if let Some(pixel) = pixel {
+        crate::native::stale_probe::note(pixel);
+    }
     let made = if fit {
         emit::translate_fitted(mesh, pixel, options)
     } else {

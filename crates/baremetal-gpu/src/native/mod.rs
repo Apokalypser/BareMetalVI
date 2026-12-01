@@ -61,6 +61,7 @@ pub mod offline;
 #[cfg(target_os = "macos")]
 mod pipeline_trace;
 pub mod shaders;
+pub(crate) mod stale_probe;
 pub mod silent;
 pub mod state;
 pub mod textures;

@@ -1058,6 +1058,70 @@ fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
     assert!(made.is_ok(), "{:?}", made.err());
 }
 
+/// `BAREMETAL_STALE_SAMPLER_PROBE`: a register that holds a word of a sampler loaded from the
+/// sampler heap on one path and data on another, read after the join under the condition that
+/// guarded the write. The heap holds the host's record of the sampler, not the console's words, so
+/// it is refused by default, naming a sampler's words. The probe takes 0 along that edge and counts
+/// the join in the probe buffer (`u1` of the memory space: the shader sets `view_marks`), which
+/// `BAREMETAL_STALE_JOINS` alone does not.
+#[test]
+fn a_join_of_data_with_a_stale_sampler_word_translates_and_counts_with_the_probe() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE81_0380, // s_mov_b32 s1, 0 (s[0:1]: the resource heap)
+        0xBE83_0380, // s_mov_b32 s3, 0 (s[2:3]: the sampler heap)
+        0xBE85_0380, // s_mov_b32 s5, 0 (s[4:5]: the table)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xF408_0602,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[4:5], 0 (the UAV)
+        0xF408_0702,
+        0xFA00_0020, // s_load_dwordx4 s[28:31], s[4:5], 0x20 (the buffer)
+        0xF40C_0200,
+        0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0 (an image)
+        0xF408_0401,
+        0xFA00_0020, // s_load_dwordx4 s[16:19], s[2:3], 0x20 (a sampler)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0082_0402, // image_sample_lz v[4:7], v[2:3], s[8:15], s[16:19] dmask:0xf dim:2D
+        0xBF06_801C, // s_cmp_eq_u32 s28, 0
+        0xBF85_0001, // s_cbranch_scc1 past the write
+        0xBE93_0387, // s_mov_b32 s19, 7 (the register of the sampler's dword 3, reused)
+        0xBF06_801C, // s_cmp_eq_u32 s28, 0
+        0xBF85_0001, // s_cbranch_scc1 past the read
+        0x7E04_0213, // v_mov_b32 v2, s19
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A02_0504, // v_add_nc_u32 v1, v4, v2
+        0xE070_0000,
+        0x8006_0100, // buffer_store_dword v1, off, s[24:27], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // A raw UAV at table dword 0, the buffer read at dword 8; the heaps are inferred.
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    let run = |joins: bool, probe: bool| {
+        lower::STALE_JOINS.set(Some(joins));
+        lower::STALE_SAMPLER_PROBE.set(Some(probe));
+        let made = translate_with(&container, Options::default());
+        lower::STALE_JOINS.set(None);
+        lower::STALE_SAMPLER_PROBE.set(None);
+        made
+    };
+    let err = run(false, false).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.contains("(a sampler's words)")),
+        "{err:?}"
+    );
+    let probed = run(false, true).expect("translated with the probe");
+    assert!(probed.view_marks, "the probe binds its counters");
+    let joined = run(true, false).expect("translated with stale joins");
+    assert!(!joined.view_marks, "stale joins alone count nothing");
+    assert_ne!(probed.dxil, joined.dxil);
+    // The program's tag is the one the host names its slots by.
+    assert_eq!(crate::emit::stale_probe_tags(&container), [lower::stale_probe_tag(&bytes_of(&code))]);
+}
+
 /// `BAREMETAL_STALE_JOINS` at a spill join: a lane one path fills with a descriptor dword that has
 /// no host value (dword 7 of an eight-dword load of buffer A) and the other with a constant
 /// translates with the switch (two variables sharing the lane). Where the other path fills it
