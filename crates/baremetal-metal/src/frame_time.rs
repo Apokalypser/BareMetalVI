@@ -175,6 +175,11 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    ZeroCopyTextures => ("zero_copy_textures", Count),
+    ZeroCopyBytes => ("zero_copy_bytes", Count),
+    ZeroCopyChecked => ("zero_copy_checked", Count),
+    ZeroCopyDifferences => ("zero_copy_differences", Count),
+    ZeroCopyCheckSkipped => ("zero_copy_check_skipped", Count),
 }
 
 impl Metric {
