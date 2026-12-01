@@ -1233,6 +1233,28 @@ mod tests {
         assert_eq!(rows(other).1, plain);
     }
 
+    /// A pixel program exporting only blue and alpha (`exp ... compr`, `en = 0xc`) or only alpha
+    /// (`en = 0x8`): the translated `SV_Target0` starts at red and marks only the exported
+    /// channels written. Metal Shader Converter maps a target's output from red onward, so an
+    /// element starting at blue put blue in red and alpha in green
+    /// (`state_tests::a_partial_pixel_export_writes_the_alpha_channel` draws it).
+    #[test]
+    fn a_partial_colour_export_keeps_its_channels() {
+        for (export, sources, written) in [
+            (0xF800_1C0C, 0x0000_0080, 0xC), // exp mrt0, off, off, v0, v0 done compr vm
+            (0xF800_1808, 0x0000_0000, 0x8), // exp mrt0, off, off, off, v0 done vm
+        ] {
+            let code = words(&[0x7E00_02F2, export, sources, ENDPGM]); // v_mov_b32 v0, 1.0
+            let c = container(HwStage::Ps, &code, &[0; 0x10]).unwrap();
+            let dxil = super::super::translate_with(&c, Default::default()).unwrap().dxil;
+            let part = crate::Container::parse(&dxil).unwrap().part(FourCC::OSG1).unwrap().data.to_vec();
+            // One 32-byte element: the mask at 24, the never-written mask at 25.
+            assert_eq!(crate::dxbc::u32_at(&part, 0).unwrap(), 1);
+            let at = crate::dxbc::u32_at(&part, 4).unwrap() as usize;
+            assert_eq!((part[at + 24], part[at + 25]), (0xF, !written & 0xF), "export {export:#x}");
+        }
+    }
+
     /// `v_interp_p1_f32 v2, v0, attr0.x`, `v_interp_p2_f32 v2, v1, attr0.x`, then `exp mrt0` of
     /// v2 in x and `s_endpgm`: a pixel shader of one attribute and one colour.
     fn pixel_code() -> Vec<u8> {
