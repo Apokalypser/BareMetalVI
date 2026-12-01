@@ -500,9 +500,10 @@ pub(crate) enum View {
 /// generation, so descriptors (and host slots made from them) naming the
 /// old one go stale instead of naming whatever is made at the same address
 /// next.
-/// shortcut: views without a resource object (constant buffers, memory
-/// views, samplers) are kept for the run; they are bounded by the title's
-/// memory and sampler states.
+/// Views without a resource object (constant buffers, memory views, samplers) have nothing to
+/// free them with: in the world the title makes about 50k new ones a second (#668). Once there
+/// are more than [`KEEP`] entries, those not recorded or looked up for [`IDLE`] frames are freed
+/// as a released resource's are, so their records read stale (null), never another view.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -510,6 +511,10 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Each entry's last frame recorded or looked up ([`FREED`]: freed by [`Views::sweep`]).
+    used: Vec<std::cell::Cell<u64>>,
+    /// The frame of the last [`Views::sweep`].
+    swept: u64,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -517,7 +522,50 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    used: Vec::new(),
+    swept: 0,
 });
+
+/// Entries kept before idle views without a resource are freed: a title with fewer never loses one.
+const KEEP: usize = 1 << 16;
+/// Frames a view without a resource may go unrecorded and unread before it is freed; more than
+/// the frames in flight and the deferred mirror queue's lag (#668).
+const IDLE: u64 = 8;
+const FREED: u64 = u64::MAX;
+
+impl Views {
+    /// Entry `i` was recorded or looked up in this frame.
+    fn touch(&self, i: u32) {
+        if let Some(used) = self.used.get(i as usize) {
+            used.set(crate::frame::current());
+        }
+    }
+
+    /// Frees the entries of views without a resource object idle for [`IDLE`] frames, once a
+    /// frame, when the table holds more than [`KEEP`].
+    fn sweep(&mut self, now: u64) {
+        if now == self.swept || self.list.len() - self.free.len() <= KEEP {
+            return;
+        }
+        self.swept = now;
+        let before = self.free.len();
+        for (i, (view, generation)) in self.list.iter_mut().enumerate() {
+            let used = self.used[i].get();
+            if used == FREED || now.saturating_sub(used) < IDLE || view.resources() != [0, 0] {
+                continue;
+            }
+            self.index.remove(view);
+            *generation = generation.wrapping_add(1).max(1);
+            self.used[i].set(FREED);
+            self.free.push(i as u32);
+        }
+        if now % 64 == 0 {
+            let (entries, live) = (self.list.len(), self.list.len() - self.free.len());
+            let freed = self.free.len() - before;
+            tracing::info!(target: "baremetal_gpu::views", entries, live, freed, "view table swept");
+        }
+    }
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 impl View {
@@ -563,6 +611,7 @@ pub(crate) fn record(handle: u64, view: View) {
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.sweep(crate::frame::current());
     let i = match views.index.get(&view) {
         Some(&i) => i,
         None => {
@@ -583,6 +632,9 @@ pub(crate) fn record(handle: u64, view: View) {
             i
         }
     };
+    let len = views.list.len();
+    views.used.resize_with(len, Default::default);
+    views.touch(i);
     let generation = views.list[i as usize].1;
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
@@ -634,7 +686,10 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
+    (*current == generation).then(|| {
+        views.touch(i);
+        view.clone()
+    })
 }
 
 /// For each record (tag, index, generation): whether it names a view that
@@ -644,7 +699,10 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     records
         .iter()
         .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+            let current = tag == VIEW_TAG
+                && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation);
+            current.then(|| views.touch(i));
+            current
         })
         .collect()
 }
@@ -657,7 +715,10 @@ pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
         .iter()
         .map(|&[tag, i, generation]| {
             let (view, current) = views.list.get(i as usize)?;
-            (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+            (tag == VIEW_TAG && *current == generation).then(|| {
+                views.touch(i);
+                view.clone()
+            })
         })
         .collect()
 }
@@ -724,6 +785,7 @@ impl ViewRecords {
         if *current != generation {
             return Err(RecordError::Stale);
         }
+        self.0.touch(i);
         Ok(view)
     }
 }
@@ -1172,6 +1234,72 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::{IDLE, VIEWS, View};
+
+    /// A slot's record, as a title copying it as plain bytes would keep it.
+    fn record_of(slot: &[u64; 4]) -> [u8; 12] {
+        // SAFETY: the slot is 32 bytes.
+        unsafe { (slot.as_ptr() as *const [u8; 12]).read_unaligned() }
+    }
+
+    /// `frames` frames of 10k new constant-buffer views each, at addresses no other test uses;
+    /// `each` runs at the start of every frame.
+    fn churn(frames: u64, mut each: impl FnMut()) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7a00_0000_0000);
+        let mut slot = [0u64; 4];
+        for _ in 0..frames {
+            crate::frame::advance_for_test();
+            each();
+            for _ in 0..10_000 {
+                let address = NEXT.fetch_add(256, std::sync::atomic::Ordering::Relaxed);
+                super::record(slot.as_mut_ptr() as u64, View::Constant(address, 256));
+            }
+        }
+    }
+
+    #[test]
+    fn views_without_a_resource_stay_bounded_under_churn() {
+        churn(30, || ());
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        // 300k distinct views were made; only the last IDLE frames' and the kept ones stay.
+        assert!(views.list.len() - views.free.len() < 150_000, "{} live entries", views.list.len() - views.free.len());
+        assert!(views.list.len() < 200_000, "{} entries", views.list.len());
+    }
+
+    #[test]
+    fn a_copied_record_of_a_freed_and_reused_entry_reads_null() {
+        let mut slot = [0u64; 4];
+        let view = View::Constant(0x7900_0000_0000, 64);
+        super::record(slot.as_mut_ptr() as u64, view.clone());
+        let copied = record_of(&slot);
+        let i = u32::from_le_bytes(copied[4..8].try_into().unwrap());
+        assert_eq!(super::view_record(copied), Some(view.clone()));
+        churn(IDLE + 2, || ());
+        // Make new views until the freed entry holds one of them.
+        let mut other = [0u64; 4];
+        let mut address = 0x7800_0000_0000;
+        loop {
+            address += 256;
+            super::record(other.as_mut_ptr() as u64, View::Constant(address, 256));
+            if !VIEWS.lock().unwrap_or_else(|e| e.into_inner()).free.contains(&i) {
+                break;
+            }
+        }
+        assert_ne!(VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list[i as usize].0, view, "entry reused");
+        assert_eq!(super::view_record(copied), None, "a stale record names no view");
+        assert_eq!(super::view(other.as_ptr() as u64), Some(View::Constant(address, 256)));
+    }
+
+    #[test]
+    fn a_view_looked_up_every_frame_is_never_freed() {
+        let mut slot = [0u64; 4];
+        let view = View::Constant(0x7700_0000_0000, 128);
+        super::record(slot.as_mut_ptr() as u64, view.clone());
+        let handle = slot.as_ptr() as u64;
+        churn(4 * IDLE, || assert_eq!(super::view(handle), Some(view.clone())));
+        assert_eq!(super::view(handle), Some(view));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {
