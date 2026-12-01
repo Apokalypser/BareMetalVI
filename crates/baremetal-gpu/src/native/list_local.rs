@@ -649,6 +649,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 scalars,
                 tables,
                 heaps: (Some(h_slot), _),
+                indirect,
                 ..
             } = fcmd
             else {
@@ -677,6 +678,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 b,
                 heap,
                 slots.iter().copied().zip(root_scratch.iter()),
+                *indirect,
             );
         }
     }
@@ -903,6 +905,11 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
+        if super::ambient::alpha_on()
+            && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
+        {
+            return false;
+        }
         let Some(hit) = lookup_compute(l.pipeline, false) else {
             return false;
         };
@@ -951,6 +958,11 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
+        }
+        if super::ambient::alpha_on()
+            && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
+        {
+            return false;
         }
         let Some(hit) = lookup_compute(l.pipeline, true) else {
             return false;
@@ -1316,6 +1328,11 @@ pub(super) fn try_indirect_dispatch(
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
+        }
+        if super::ambient::alpha_on()
+            && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
+        {
+            return false;
         }
         let Some(hit) = lookup_compute(l.pipeline, false) else {
             return false;

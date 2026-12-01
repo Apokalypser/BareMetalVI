@@ -39,12 +39,20 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
 }
 
+pub(super) fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
         wave32_host: true,
+        volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
+        shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
+        particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
         no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
@@ -54,6 +62,8 @@ pub fn options() -> Options {
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
+        lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        quad_sample_mask: sample_mask_on(),
         ..Options::default()
     }
 }
@@ -110,10 +120,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// A translation and whether it came from a valid cache entry. A repaired entry is a miss.
+pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let translated = AtomicBool::new(false);
+    let result = translate_cached_on_miss(container, options(), || {
+        translated.store(true, Ordering::Relaxed);
+    });
+    (result, !translated.load(Ordering::Relaxed))
+}
+
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, options())));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -175,12 +196,23 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+    translate_cached_on_miss(container, o, || {})
+}
+
+fn translate_cached_on_miss(
+    container: &[u8],
+    o: Options,
+    on_miss: impl Fn() + Send + Sync,
+) -> Result<HostShader, String> {
+    let o = super::exposure::configure(container, o);
+    let translate = |c: &[u8]| {
+        on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
-    });
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
     #[cfg(not(any(windows, target_os = "macos")))]
-    return baremetal_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
+    return translate(container);
 }
 
 /// A compute shader's container translated for dispatches of thread counts
@@ -205,7 +237,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -222,7 +254,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);
@@ -650,7 +682,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+        let wait = self.compile_wait;
+        #[cfg(target_os = "macos")]
+        let wait = {
+            // Console states can leave topology unspecified until the draw. Keep a screen-like
+            // vertex pass on the ordinary budget in either case.
+            const UNDEFINED: u32 = 0;
+            const TRIANGLE: u32 = 3;
+            let screen = !mesh && !rect_strip && g.inputs().is_empty() && attributes.is_empty()
+                && desc.depth_test.is_none() && desc.stencil.is_none()
+                && matches!(g.topology_type, UNDEFINED | TRIANGLE);
+            crate::prewarm::graphics_compile_wait(screen, wait)
+        };
+        match self.host.backend.create_render_pipeline_within(&desc, wait) {
             #[cfg(target_os = "macos")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),

@@ -65,8 +65,8 @@ pub trait Observer: Send + Sync {
     /// A pool was allocated (`XMemAllocatePhysicalPages`), before any page of
     /// it is handed out.
     fn pool_created(&self, _pool: &PoolInfo) {}
-    /// Every page of the pool is freed and unmapped: drop what wraps
-    /// [`PoolInfo::base`], which is unmapped when this returns.
+    /// Every page of the pool is freed and unmapped. The pool's own mapping stays live through
+    /// this call unless a holding observer releases it with [`let_go_of_pool`].
     fn pool_released(&self, _pool: &PoolInfo) {}
     /// `[at, at + len)` of title memory now shows `[offset, offset + len)` of
     /// the pool (what it showed before is gone, see `unmapped`), before the
@@ -189,17 +189,16 @@ impl Drop for Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.info.id);
-        let mut held = false;
-        if let Some(observer) = observer() {
-            observer.pool_released(&self.info);
-            held = observer.holds_released_pools();
-        }
-        // SAFETY: `pool` is not used after this.
+        // SAFETY: this drop takes the only owner and never accesses the field again.
         let pool = unsafe { std::mem::ManuallyDrop::take(&mut self.pool) };
-        if held {
-            HELD.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(self.info.id, pool);
+        if let Some(observer) = observer() {
+            if observer.holds_released_pools() {
+                // The consumer can acknowledge the release as soon as the callback publishes it.
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, pool);
+            }
+            observer.pool_released(&self.info);
         }
     }
 }
@@ -365,8 +364,10 @@ fn report_written(shown: &[usize]) {
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
         #[cfg(windows)]
         drop(baremetal_gpu::kernel_will_write(page, PAGE));
-        #[cfg(not(windows))]
-        let _ = page; // the GPU reads title memory itself
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_write(page, PAGE);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = page;
     }
 }
 
@@ -389,7 +390,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 
 /// Whether owners are kept and conflicts logged: the switch, and always in this crate's tests.
 pub(crate) fn tracing_owners() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BAREMETAL_TRACE_OWNERS").is_some());
+    static ON: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::TRACE_OWNERS.on());
     cfg!(test) || *ON
 }
 
@@ -539,7 +540,7 @@ pub(crate) fn pool_of(page: usize) -> usize {
 pub(crate) fn conflict(case: &'static str, first: &Held, second: &Held) {
     #[cfg(test)]
     TRIPS.with(|t| t.borrow_mut().push((case, first.pool, second.pool)));
-    tracing::warn!(case, %first, %second, "BAREMETAL_TRACE_OWNERS");
+    tracing::warn!(case, %first, %second, "BAREMETAL_TRACE_OWNERS: two owners share pages");
 }
 
 /// The first view overlapping `[base, base + len)`.
@@ -1978,6 +1979,8 @@ mod tests {
 
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Acknowledge the next release immediately, as a GPU consumer with no outstanding work.
+        static ACK_ON_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether [`Log`] holds released pools on this thread.
         static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -1996,6 +1999,9 @@ mod tests {
         }
         fn pool_released(&self, pool: &PoolInfo) {
             EVENTS.with(|e| e.borrow_mut().push(format!("released {}", pool.len)));
+            if ACK_ON_RELEASE.with(|ack| ack.replace(false)) {
+                let_go_of_pool(pool.id);
+            }
         }
         fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
             EVENTS.with(|e| {
@@ -2009,6 +2015,19 @@ mod tests {
         fn holds_released_pools(&self) -> bool {
             HOLD.with(std::cell::Cell::get)
         }
+    }
+
+    #[test]
+    fn an_immediate_release_acknowledgement_leaves_no_held_pool() {
+        log_observer();
+        let pool = Pool::new(PAGE).unwrap();
+        let id = pool.info.id;
+        HOLD.with(|hold| hold.set(true));
+        ACK_ON_RELEASE.with(|ack| ack.set(true));
+        drop(pool);
+        HOLD.with(|hold| hold.set(false));
+        assert!(!ACK_ON_RELEASE.with(std::cell::Cell::get), "observer saw the release");
+        assert!(!HELD.lock().unwrap().contains_key(&id), "acknowledged pool still held");
     }
 
     /// An observer that holds released pools keeps a pool's own mapping, and its bytes, after the

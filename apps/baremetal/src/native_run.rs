@@ -19,6 +19,7 @@ use baremetal_hle::modules::xmem_physical::{Observer, PoolInfo};
 use baremetal_hle::{HleResolver, HostPolicy};
 use baremetal_loader::native::dll::{self, TitleDll, WithTitleDlls};
 use baremetal_loader::native::{self, NativeImage, teb};
+use baremetal_loader::resolution;
 use baremetal_loader::{BindReport, ImportResolver, Provenance, Resolution, UnimplementedPolicy};
 use baremetal_pe::ImportSymbol;
 
@@ -236,6 +237,11 @@ pub fn run(
     title_args: &[String],
     headless: bool,
 ) -> Result<u32> {
+    let rosetta_series_s = cfg!(target_arch = "x86_64") && matches!(console, Console::SeriesS);
+    let resolution = execute
+        .then(|| resolution::Requested::from_switches(rosetta_series_s))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     baremetal_gpu::clock::initialize();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
@@ -256,9 +262,9 @@ pub fn run(
         image.info().image_base
     );
     // NativeImage is writable until bind() finalizes it. Nothing has run yet.
-    if execute {
+    if let Some(resolution) = resolution {
         use baremetal_loader::resolution::{Patched, Site};
-        if std::env::var_os("BAREMETAL_NO_HANG_WATCHDOG").is_none_or(|v| v != "0") {
+        if baremetal_core::switches::NO_HANG_WATCHDOG.on() {
             match known.map(|b| b.hang_watchdog).filter(|p| !p.is_empty()) {
                 Some(patches) => {
                     for p in patches {
@@ -288,8 +294,19 @@ pub fn run(
         // The lookup exit and spin sites patch and watch x86 code, so the arm64 host skips them.
         #[cfg(target_arch = "x86_64")]
         {
+            if let Ok(value) = baremetal_core::switches::TIME_STEP_MAX.var() {
+                if known.is_some() {
+                    match image.patch_frame_step(&value) {
+                        Ok(Some(seconds)) => tracing::info!(seconds, "simulation time step raised"),
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(%error, "simulation time step unchanged"),
+                    }
+                } else {
+                    tracing::warn!("simulation time step unchanged on an unknown build");
+                }
+            }
             let exit = known.and_then(|b| b.lookup_exit);
-            let asked = std::env::var("BAREMETAL_LOOKUP_EXIT").ok();
+            let asked = baremetal_core::switches::LOOKUP_EXIT.var().ok();
             match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {
                 Some(e) => {
                     let site = Site { at: e.miss.rva as usize, what: "object lookup's miss path", bytes: e.miss.original };
@@ -339,10 +356,12 @@ pub fn run(
         println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
-            baremetal_loader::resolution::apply_asked(
+            resolution::apply_requested(
                 image.base(),
                 image.info().size_of_image as usize,
-            );
+                resolution,
+            )
+            .map_err(anyhow::Error::msg)?;
         }
     }
 
@@ -461,7 +480,7 @@ pub fn run(
     let layer = layer.as_ptr();
     // Debugging aid: BAREMETAL_FRAME_DUMP=<seconds>,<file.ppm> saves the last frame presented and
     // logs the frame count and the shader work refused so far, once.
-    if let Some((secs, path)) = std::env::var("BAREMETAL_FRAME_DUMP")
+    if let Some((secs, path)) = baremetal_core::switches::FRAME_DUMP.var()
         .ok()
         .and_then(|v| {
             v.split_once(',')
@@ -484,6 +503,9 @@ pub fn run(
             }
         });
     }
+    let engagement_menu = known
+        .and_then(|build| build.engagement_menu)
+        .map(|menu| (image.base(), menu));
     let launch = Launch(image, dlls);
     let go = move || {
         let launch = launch;
@@ -498,7 +520,7 @@ pub fn run(
         go()?
     } else {
         // AppKit owns this (the main) thread; the title runs on its own.
-        crate::window::run(layer, go)?.unwrap_or(0)
+        crate::window::run(layer, engagement_menu, go)?.unwrap_or(0)
     };
     println!("title exited with {code}");
     Ok(code)

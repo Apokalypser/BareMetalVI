@@ -7,7 +7,7 @@ use anyhow::Result;
 use crate::{Console, Unimplemented};
 
 #[cfg(any(windows, test))]
-const SKIP_CPU_CHECK_ENV: &str = "BAREMETAL_SKIP_CPU_CHECK";
+const SKIP_CPU_CHECK_ENV: &str = baremetal_core::switches::SKIP_CPU_CHECK.name;
 
 #[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
@@ -83,7 +83,7 @@ pub fn run(
     );
     // The file's bytes (the exe's size, 114 MB) are kept only to patch the
     // masked stores after the mapping.
-    let patching = std::env::var("BAREMETAL_PATCH_MASKED").ok();
+    let patching = baremetal_core::switches::PATCH_MASKED.var().ok();
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
@@ -262,18 +262,16 @@ fn nested_package(path: &Path) -> Option<std::path::PathBuf> {
     nested.is_file().then_some(nested)
 }
 
-/// The debugging aids (README): scheduled stack dumps, watched values and
-/// memory saved on a crash.
+/// The debugging aids (README): scheduled stack dumps and memory saved on a
+/// crash.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &baremetal_loader::LoadedImage, cfg: &baremetal_core::Config) {
     baremetal_loader::dump_stacks_on_schedule();
     baremetal_hle::modules::audio::capture::start();
-    watch(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `BAREMETAL_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
-    let ranges = std::env::var("BAREMETAL_CRASH_SAVE").unwrap_or_default();
+    let ranges = baremetal_core::switches::CRASH_SAVE.var().unwrap_or_default();
     let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
     baremetal_loader::save_on_crash(
         ranges
@@ -287,62 +285,6 @@ fn diagnostics(image: &baremetal_loader::LoadedImage, cfg: &baremetal_core::Conf
             })
             .collect(),
     );
-}
-
-/// Debugging aid: `BAREMETAL_WATCH=<rva>,...` (hex) logs the u32 at each
-/// title+rva whenever it changes, polled every 5 ms (an engine's state, say).
-#[cfg(all(windows, feature = "diagnostics"))]
-fn watch(base: usize, size: usize) {
-    let Ok(list) = std::env::var("BAREMETAL_WATCH") else {
-        return;
-    };
-    let rvas: Vec<usize> = list
-        .split(',')
-        .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
-        .filter(|&rva| rva + 4 <= size)
-        .collect();
-    std::thread::spawn(move || {
-        let mut seen = vec![None; rvas.len()];
-        loop {
-            for (&rva, seen) in rvas.iter().zip(&mut seen) {
-                // SAFETY: four bytes inside the mapped image, checked above.
-                let value = unsafe { ((base + rva) as *const u32).read_volatile() };
-                if *seen != Some(value) {
-                    eprintln!("baremetal: title+{rva:#x} = {value:#x}");
-                    *seen = Some(value);
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    });
-}
-
-/// Debugging aid: `BAREMETAL_POKE=<rva>:<byte>,...` (hex) writes the byte at
-/// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (the title: 30 s) runs on
-/// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn poke(base: usize, size: usize) {
-    let Ok(list) = std::env::var("BAREMETAL_POKE") else {
-        return;
-    };
-    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    let pokes: Vec<(usize, u8)> = list
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
-        .filter(|&(rva, _)| rva < size)
-        .collect();
-    std::thread::spawn(move || {
-        loop {
-            for &(rva, byte) in &pokes {
-                // SAFETY: a byte inside the mapped image, checked above.
-                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    });
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

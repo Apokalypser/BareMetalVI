@@ -4,22 +4,36 @@ Use a stand-in for indirect light when the ray-tracing structure builder is off.
 
 ## Default
 
-Unset. The host does not insert ambient passes.
+On (`1`, with the pass selectors below) while the ray-tracing structure builder is off.
+Without the builder rooms render near black, the exposure rises to its clamp, and window
+light washes the picture out. With `BAREMETAL_BVH_BUILDER=1` the default is off.
+Set `BAREMETAL_AMBIENT=0` to turn it off.
 
 ## Values
 
-`1` replaces the probe resolve output with warm ambient light. It can follow the sky and uses depth to shade creases. It also bounds reflections. `estimate` derives light from the radiance cache and bounds atmospheric scattering. Set the mode before launch. Unset or `0` disables it.
+`1` (the default) replaces the probe resolve output with warm ambient light. It can follow the sky and uses depth to shade creases. It also bounds reflections. `estimate` derives light from the radiance cache and bounds atmospheric scattering. Set the mode before launch. Unset or `0` disables it.
 
 The host recognizes named shader containers. Supply the matching switches below for containers with stripped names. Check the log for `native ambient pass encoded` and the expected stages. The stand-in needs no shader-cache rebuild.
 
-For the default console pipeline profile, start with these pass selectors. Check the first-bind
-and ambient stage log entries after changing the profile or build.
+For the default console pipeline profile, these pass selectors are the defaults of mode `1`.
+Each explicit switch replaces its default. Check the first-bind and ambient stage log entries
+after changing the profile or build.
 
 ```sh
 export BAREMETAL_AMBIENT=1
 export BAREMETAL_AMBIENT_PASS=546300fd7f197dfe:5.22
 export BAREMETAL_AMBIENT_REFLECT_PASS=2843d1ad7bad2a96:5.5
 export BAREMETAL_AMBIENT_SKY_PASS=816c71f1835ba589
+```
+
+With `BAREMETAL_CONSOLE_PIPELINES=0` the title uses its stream pipelines, and mode `1` defaults to
+their passes instead (measured on 1 December: with the console-profile selectors no ambient pass
+was encoded in a run of the opening cutscene; with these, all three stages were):
+
+```sh
+export BAREMETAL_AMBIENT_PASS=34fb51b8a0312e82:5.22
+export BAREMETAL_AMBIENT_REFLECT_PASS=6fad2980c2774c90:5.5
+export BAREMETAL_AMBIENT_SKY_PASS=a7cfe758751c20aa
 ```
 
 In estimate mode, the same profile can select the radiance and scattering passes explicitly.

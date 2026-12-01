@@ -173,6 +173,59 @@ const PS_HEAP: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// Follow the image handle back through the translated raw load to the exact draw constant.
+#[test]
+fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
+    use crate::native::list::{Binding, StageTextureIndex};
+
+    let mut code = vec![
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0303, 0xFA00_0AC0, // s_load_dwordx4 s[12:15], s[6:7], 2752
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x870A_C404, // s_and_b32 s10, s4, -4
+        0xF420_0406, 0x1400_0018, // s_buffer_load_dword s16, s[12:15], s10 offset:24
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8F10_8510, // s_lshl_b32 s16, s16, 5
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0101, 0x2000_0000, // s_load_dwordx8 s[4:11], s[2:3], s16
+    ];
+    code.extend_from_slice(&PS_HEAP[3..]);
+    use baremetal_shader::native::{NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    let param = |root, user_data, slot| RootParam {
+        root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
+    };
+    let program = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            param(RootType::ResourceHeap, 2, 252),
+            param(RootType::Constants, 4, 0),
+            param(RootType::Table, 6, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 688,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 6, slot: 1,
+        }],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    use baremetal_shader::{Container, emit, io, ir, resource, structure};
+    let mut metadata = [0; 0x10];
+    metadata[12] = 0x40;
+    let data = emit::graphics::container(HwStage::Ps, &program.code, &metadata).unwrap();
+    let container = Container::parse(&data).unwrap();
+    let ir = ir::build(&program.code, program.wave64, program.vgprs).unwrap();
+    let structured = structure::structure(&ir).unwrap();
+    let resources = resource::track(&ir, &program.layout, program.stage, Some(&structured)).unwrap();
+    let raised = io::raise(&ir, &program).unwrap();
+    let ps = emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap();
+    assert_eq!(
+        Binding::of(&ps).texture_indices,
+        [StageTextureIndex { table: 1, entry: 86, constants: 0, dword: 0, mask: !3, byte_offset: 24 }],
+    );
+}
+
 /// A pixel shader indexing the heap itself is not refused, and reads the entry it names.
 #[test]
 fn a_pixel_shader_loads_a_texture_by_heap_index() {
@@ -2125,7 +2178,7 @@ fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
 /// elements), with a 4-byte decoy at entry 1, verifies that the element size comes from the host's
 /// `VIEW_STRIDES` table at `table_base + descriptor_offset` and reads `0` past `NumElements`.
 #[test]
-fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() {
+fn batch_sync_preserves_indexed_structured_buffer_stride_and_bounds_on_the_gpu() {
     const CS_INDEXED_TABLE_SRV: &[u32] = &[
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -2160,10 +2213,11 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     uav_rec[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
 
     let c = crate::pipeline::test_compute_container(CS_INDEXED_TABLE_SRV, &[srv_rec, uav_rec], 2);
-    let cs = shaders::translate(&c).expect("translates");
+    let mut cs = shaders::translate(&c).expect("translates");
     assert_eq!(cs.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
 
     let Some(mut t) = title() else { return };
+    t.host.enable_descriptor_batch_for_test();
     let f = super::addr_tests::Fixture::new(&t);
 
     // Decoy at VA_A + 0x800 (pool 0x2_0800), 8-byte elements at VA_A + 0x1000 (pool 0x2_1000),
@@ -2175,9 +2229,11 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     f.put(0x2_1000, &elem8);
     f.put(0x2_2000, &elem12);
 
-    let records = vec![0u32; 8 * 6];
-    let start = records.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, start, 6).unwrap();
+    // The wide bound span below makes the submission cross the parallel batch threshold.
+    const ENTRIES: usize = 4098;
+    let mut records = vec![0u32; 8 * ENTRIES];
+    let start = records.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, ENTRIES).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1;
 
@@ -2201,9 +2257,20 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     ] {
         let at = start + 32 * entry;
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, at);
-        assert!(t.host.mirror(at).unwrap());
+
     }
 
+    for index in 4..ENTRIES {
+        // SAFETY: these are disjoint 32-byte records within the fixture's live storage.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (start + 2 * 32) as *const u8,
+                (start + 32 * index as u64) as *mut u8,
+                32,
+            );
+        }
+    }
+    cs.table_entries.push((0, ENTRIES as u32));
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "indexed table srv without stride") else {
         panic!("{:?}", t.shaders)
     };
@@ -2220,6 +2287,9 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
         l.set_compute_root_table(1, &heap, 0);
         l.dispatch(1, 1, 1).unwrap();
         super::run(&t.host, &[&l]);
+        let copied = heap.heap.argument_words(2);
+        assert_ne!(copied[0], 0);
+        assert_eq!(heap.heap.argument_words(ENTRIES - 1), copied);
         let want: Vec<u32> = (0..32)
             .map(|lane| if lane < count { src[lane * words_per_elem + 1] } else { 0 })
             .collect();
@@ -2815,10 +2885,7 @@ fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
 
 #[test]
 fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
     let mut t = Title::new(
@@ -3072,10 +3139,7 @@ fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
 #[test]
 #[ignore = "benchmark: cargo test -p baremetal-gpu per_encoder_residency_10k_textures_benchmark -- --ignored --nocapture"]
 fn per_encoder_residency_10k_textures_benchmark() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
     let mut t = Title::new(
@@ -3791,7 +3855,7 @@ fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap(
     assert!(t.host.mirror(start).unwrap());
 
     let queue = t.host.backend.create_queue().unwrap();
-    let gate = t.host.backend.create_fence(0).unwrap();
+    let gate = Rc::new(t.host.backend.create_fence(0).unwrap());
     let done = t.host.backend.create_fence(0).unwrap();
 
     let mut list = NativeList::default();
