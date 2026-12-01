@@ -2,7 +2,7 @@
 //! The audit still uses the ordered descriptor reader for every accessed slot.
 
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
 const STRIDE: usize = 32;
@@ -110,7 +110,10 @@ impl Mapping {
 
 pub(super) fn coverage_enabled() -> bool {
     use baremetal_core::switches::{DESCRIPTOR_BATCH_SYNC, TRACE_DESCRIPTOR_WRITE_MARKS};
-    DESCRIPTOR_BATCH_SYNC.var().as_deref() == Ok("check") && TRACE_DESCRIPTOR_WRITE_MARKS.on()
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    *CHECK.get_or_init(|| {
+        DESCRIPTOR_BATCH_SYNC.var().as_deref() == Ok("check") && TRACE_DESCRIPTOR_WRITE_MARKS.on()
+    })
 }
 
 pub fn profile_enabled() -> bool {

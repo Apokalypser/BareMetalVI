@@ -117,6 +117,9 @@ impl Drop for Scope {
 }
 
 pub(super) fn active(heap: u64) -> bool {
+    if !cfg!(test) && mode() == Mode::Off {
+        return false;
+    }
     SEGMENT.with_borrow(|segment| {
         segment.as_ref().is_some_and(|s| s.heap == heap && !s.marked.is_empty())
     })
@@ -127,6 +130,9 @@ pub(super) fn audit_reads() -> bool {
 }
 
 pub(super) fn full_scan(heap: u64) -> bool {
+    if !cfg!(test) && mode() == Mode::Off {
+        return false;
+    }
     SEGMENT.with_borrow(|segment| {
         segment
             .as_ref()
