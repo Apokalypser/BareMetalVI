@@ -683,6 +683,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut cache = std::mem::take(&mut self.held_scanned);
         // A buffer's hash once per submission, whichever segments list it.
         let mut hashed: HashMap<(u64, usize, bool), u64, FxBuild> = HashMap::default();
+        // Table record ranges, hashed once per submission like the buffers: many held segments
+        // bind the same ranges.
+        let mut records_hashed: HashMap<(u64, usize, usize), u64, FxBuild> = HashMap::default();
         let mut scratch = Vec::new();
         let (mut revalidated, mut changed) = (0u64, 0u64);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
@@ -705,7 +708,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // Kept only while its table records and buffer bytes still hash as they did.
             let hit = match cache.get(&key).filter(|e| serial.saturating_sub(e.1) <= age) {
                 Some(e) if !probe => {
-                    if self.held_unchanged(&e.4, &e.6, &mut hashed, &mut scratch) {
+                    if self.held_unchanged(&e.4, &e.6, &mut hashed, &mut records_hashed, &mut scratch) {
                         revalidated += 1;
                         Some(&e.2)
                     } else {
@@ -784,6 +787,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         bufs: &[BufRec],
         deps: &HeldDeps<B>,
         hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
+        records_hashed: &mut HashMap<(u64, usize, usize), u64, FxBuild>,
         scratch: &mut Vec<u8>,
     ) -> bool {
         use baremetal_metal::frame_time::{self as ft, Metric};
@@ -791,9 +795,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             let _t = ft::Timer::new(Metric::HeldRevalRecords);
             for (heap, at, end, hash) in &deps.records {
-                let records: Vec<[u8; 12]> = (*at..*end).map(|e| self.host.entry_record(heap, e)).collect();
-                ft::count(Metric::HeldRevalRecordCount, records.len() as u64);
-                if hash_records(records.iter()) != *hash {
+                let now = *records_hashed.entry((heap.start, *at, *end)).or_insert_with(|| {
+                    let records: Vec<[u8; 12]> = (*at..*end).map(|e| self.host.entry_record(heap, e)).collect();
+                    ft::count(Metric::HeldRevalRecordCount, records.len() as u64);
+                    hash_records(records.iter())
+                });
+                if now != *hash {
                     return false;
                 }
             }
