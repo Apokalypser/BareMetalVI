@@ -627,8 +627,10 @@ A mesh program's halves are limited by room (16 elements for 128 vertices), so t
 
 `BAREMETAL_TRACE_FORMATS=1` logs each DXGI format the title uses that the native host's format
 table (`native::descriptors::format`) does not map, with its count (at 1, 10, 100 ...). A shader
-view in such a format falls back to its texture's own format, which is how a stencil view once
-read depth, so this list should be empty or explained.
+view in such a format is refused (`descriptors::texture_view`), so nothing is bound in its place;
+before that it fell back to the texture's own format, which is how a stencil view once read depth.
+A view that names no format at all still takes its texture's, which is what D3D12 means by it.
+This list should be empty or explained.
 
 Off by default, environment variables of the host process. The native host's switches that draws and submissions check are read once, at their first check (`env_set!`, and `BAREMETAL_TRACE_CONTENT`'s options), so setting one after the process started has no effect:
 
