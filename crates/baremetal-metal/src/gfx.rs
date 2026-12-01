@@ -585,9 +585,10 @@ impl Drop for Heap {
 }
 
 pub struct Texture {
-    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) upload_birth: Option<u64>,
+    pub(crate) tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
-    format: Format,
+    pub(crate) format: Format,
     /// Number of addressed layers when this texture is used as a render attachment.
     target_layers: usize,
     /// Present reuses the display-value view instead of allocating an sRGB view each frame.
@@ -600,7 +601,7 @@ pub struct Texture {
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
 /// reason the pitches or the `len` bytes cannot hold it. Metal asserts (and may write past the buffer)
 /// when the row pitch is short, so a refused transfer is skipped.
-fn transfer_need(format: Format, [w, h, d]: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> Result<usize, (usize, usize)> {
+pub(crate) fn transfer_need(format: Format, [w, h, d]: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> Result<usize, (usize, usize)> {
     let row = format.row_bytes(w);
     let rows = h.div_ceil(format.block().0);
     let image = (rows - 1) * row_pitch + row;
@@ -796,7 +797,7 @@ fn tex_type(d: TexDim) -> MTLTextureType {
     }
 }
 
-fn mtl_texture_slices(t: &ProtocolObject<dyn MTLTexture>) -> usize {
+pub(crate) fn mtl_texture_slices(t: &ProtocolObject<dyn MTLTexture>) -> usize {
     match t.textureType() {
         MTLTextureType::Type1DArray
         | MTLTextureType::Type2DArray
@@ -2132,7 +2133,8 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        let upload_birth = self.upload_birth(!d.render_target && !d.unordered_access && !d.format.is_depth());
+        Ok(Texture { tex, upload_birth, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2295,7 +2297,7 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, upload_birth: None, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
@@ -2338,7 +2340,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, upload_birth: None, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2360,6 +2362,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
+        self.wait_texture_uploads(Some(t));
         if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
             return;
         }
@@ -2391,6 +2394,7 @@ impl ResourceBackend for Metal {
         &self, t: &Texture, (mip, slice): (usize, usize),
         rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
     ) {
+        self.wait_texture_uploads(Some(t));
         let width = (t.tex.width() >> mip).max(1);
         let height = (t.tex.height() >> mip).max(1);
         let block = t.format.block().0;
@@ -2427,6 +2431,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
+        self.wait_texture_uploads(Some(t));
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
             return;
         }
@@ -2544,6 +2549,10 @@ impl GraphicsBackend for Metal {
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        if !work.passes.is_empty() {
+            self.wait_texture_uploads(None);
+            self.note_texture_use();
+        }
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -3812,7 +3821,7 @@ pub fn set_completion_wake(wake: fn()) {
     let _ = COMPLETION_WAKE.set(wake);
 }
 
-fn notify_completion() {
+pub(crate) fn notify_completion() {
     if let Some(wake) = COMPLETION_WAKE.get() {
         wake();
     }
@@ -5281,6 +5290,7 @@ impl Metal {
             td.setHeight(max_height);
         }
         let scratch = Texture {
+            upload_birth: None,
             tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
             format: target.format,
             target_layers: 1,
