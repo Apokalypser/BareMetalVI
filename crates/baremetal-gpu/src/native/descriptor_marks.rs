@@ -304,7 +304,7 @@ impl ReadySegment {
         let mut state = audit();
         let marked = state.apply_store_marks();
         let sync = marked.filter(|_| allow_reuse).and_then(|(heap, marked)| {
-            super::ready_sync::Scope::begin(heap, marked, crate::frame::current())
+            super::ready_sync::Scope::begin(heap, marked, super::glue::presents())
         });
         let segment = (super::descriptor_stores::coverage_enabled()
             || super::ready_sync::audit_reads()).then(|| Segment::capture(&state));

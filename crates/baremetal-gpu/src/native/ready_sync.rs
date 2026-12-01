@@ -136,6 +136,7 @@ pub(super) fn disable() {
     RUN.lock()
         .unwrap_or_else(|error| error.into_inner())
         .disabled = true;
+    super::descriptor_stores::disarm();
     SEGMENT.with_borrow_mut(|segment| {
         if let Some(segment) = segment {
             segment.marked.clear();

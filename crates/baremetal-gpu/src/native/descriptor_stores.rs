@@ -127,6 +127,13 @@ pub fn installed() {
     INSTALLED.store(true, Ordering::Release);
 }
 
+pub(super) fn disarm() {
+    let _maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    INSTALLED.store(false, Ordering::Release);
+    // Keep the active generation alive for a guest thread that already loaded it.
+    HEADER.store(ptr::null_mut(), Ordering::Release);
+}
+
 pub(crate) fn adopt(heap: usize, start: usize, count: usize) {
     if !INSTALLED.load(Ordering::Acquire)
         || !start.is_multiple_of(STRIDE)
@@ -137,7 +144,10 @@ pub(crate) fn adopt(heap: usize, start: usize, count: usize) {
         return;
     }
     let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if maps.active.is_some() || maps.retired.len() == MAX_GENERATIONS {
+    if !INSTALLED.load(Ordering::Acquire)
+        || maps.active.is_some()
+        || maps.retired.len() == MAX_GENERATIONS
+    {
         return;
     }
     let mapping = Mapping::new(heap, start, count);
