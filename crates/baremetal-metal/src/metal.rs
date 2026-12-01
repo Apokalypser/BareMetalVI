@@ -85,6 +85,9 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
+    /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
+    pub(crate) default_depth: crate::gfx::DepthState,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -226,6 +229,8 @@ pub struct Queue(
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// Without sets it counts only submissions that held their signals behind fills Metal would
+    /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
@@ -488,7 +493,8 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
 
 impl Queue {
     /// The value the queue's order event has reached and the number of command buffers encoded
-    /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
+    /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
+    /// unless a submission held its signals, see `Queue`'s order event).
     pub fn order_state(&self) -> (u64, u64) {
         (self.2.signaledValue(), self.3.get())
     }
@@ -532,6 +538,8 @@ impl Metal {
                 unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
                 (b, std::cell::Cell::new(0.0))
             });
+        let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
+            .ok_or("Metal made no default depth-stencil state")?;
         Ok(Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
@@ -568,6 +576,7 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            default_depth,
         })
     }
 

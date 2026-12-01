@@ -5,6 +5,8 @@
 #import <sys/resource.h>
 #import <sys/sysctl.h>
 
+static NSString *const HUDCompactPreference = @"StatsHUDCompact";
+
 void bm_prewarm_colors(NSAppearance *appearance, CALayer *track, CALayer *fill, CATextLayer *text) {
     [appearance performAsCurrentDrawingAppearance:^{
         CGColorRef foreground = NSColor.labelColor.CGColor;
@@ -121,6 +123,7 @@ typedef enum {
 }
 - (instancetype)initWithFrame:(NSRect)rect {
     if (!(self = [super initWithFrame:rect])) return nil;
+    _compact = [NSUserDefaults.standardUserDefaults boolForKey:HUDCompactPreference];
     NSProcessInfo *process = NSProcessInfo.processInfo;
     NSOperatingSystemVersion os = process.operatingSystemVersion;
     NSString *machine = [NSString stringWithFormat:@"%@ · %@ · macOS %ld.%ld.%ld",
@@ -150,6 +153,7 @@ typedef enum {
 }
 - (void)toggle:(id)sender {
     _compact = !_compact;
+    [NSUserDefaults.standardUserDefaults setBool:_compact forKey:HUDCompactPreference];
     [self refresh];
 }
 - (void)setMinimal:(BOOL)minimal {
