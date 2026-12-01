@@ -207,18 +207,18 @@ pub struct Msc {
     h: *mut c_void,
     /// Which converter this is (its path, size and modification time): part of the library cache's keys.
     id: String,
-    /// Whether conversions target this Mac's GPU family and macOS (`BAREMETAL_MSC_GPU_FAMILY`).
+    /// Whether conversions target this Mac's GPU family and macOS (`BAREMETAL_MSC_TARGET`).
     target: TargetMode,
 }
 
-/// What `BAREMETAL_MSC_GPU_FAMILY` asks of the converter (#745).
+/// What `BAREMETAL_MSC_TARGET` asks of the converter (#745).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TargetMode {
     /// The converter's own minimum GPU family and deployment target, as before.
     Off,
     /// Every conversion targets [`Target`], cached under keys of its own.
     On(Target),
-    /// Conversions are made as with `Off`; each library is also converted with [`Target`] and
+    /// Conversions are made as with `Off`; each one is also made with [`Target`] and
     /// compared, and the counts are logged ([`check_target`]).
     Check(Target),
 }
@@ -280,37 +280,43 @@ fn major_version(version: &str) -> Option<u32> {
     version.trim_end_matches('\0').split('.').next()?.parse().ok().filter(|&m| m > 0)
 }
 
-/// [`TargetMode`] for a `BAREMETAL_MSC_GPU_FAMILY` value (`None`: unset), `target` giving the
-/// device's. Unset, empty and `0` are off; `1` is on; `check` checks; another value warns and is off.
-fn target_mode(value: Option<&str>, target: impl FnOnce() -> Option<Target>) -> TargetMode {
+/// [`TargetMode`] for a `BAREMETAL_MSC_TARGET` value (`None`: unset), `target` giving the
+/// device's or why there is none. Unset, empty and `0` are off; `1` is on; `check` checks; another
+/// value warns and is off.
+fn target_mode(value: Option<&str>, target: impl FnOnce() -> Result<Target, &'static str>) -> TargetMode {
     let mode: fn(Target) -> TargetMode = match value.map(str::trim) {
         None | Some("" | "0") => return TargetMode::Off,
         Some("1") => TargetMode::On,
         Some("check") => TargetMode::Check,
         Some(v) => {
-            tracing::warn!("metal: BAREMETAL_MSC_GPU_FAMILY={v} is not 0, 1 or check: off");
+            tracing::warn!("metal: BAREMETAL_MSC_TARGET={v} is not 0, 1 or check: off");
             return TargetMode::Off;
         }
     };
-    let Some(t) = target() else {
-        tracing::warn!("metal: BAREMETAL_MSC_GPU_FAMILY: no Apple or Metal 3 GPU family, or no macOS version: off");
-        return TargetMode::Off;
+    let t = match target() {
+        Ok(t) => t,
+        Err(why) => {
+            tracing::warn!("metal: BAREMETAL_MSC_TARGET: {why}: off");
+            return TargetMode::Off;
+        }
     };
     tracing::info!("metal: shader converter target: GPU family {}, macOS {:?} (#745)", t.family, t.macos);
     mode(t)
 }
 
-/// Check mode's counts (#745): libraries compared, identical, changed, refused by the converter
-/// with the target only, changed and not loaded by Metal; the changed ones' bytes without and
-/// with; identical with the family alone.
-static CHECKED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Check mode's counts (#745), per conversion asked for (a library asked for again, from the disk
+/// cache or by another pipeline, counts again): compared, identical, changed, refused by the
+/// converter with the target only, changed and not loaded by Metal; the changed ones' bytes
+/// without and with; identical with the family alone.
+type CheckCounts = [std::sync::atomic::AtomicU64; 8];
+static CHECKED: CheckCounts = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Check mode: `on` is the conversion with the target of a library converted without it to `off`,
-/// `family` the conversion with the family alone. Counts the outcome, warns about each refusal,
-/// and logs the counts at the first library and at every 100th.
-fn check_target(off: &[u8], on: Result<Vec<u8>, ConvError>, family: Result<Vec<u8>, ConvError>) {
+/// `family` the conversion with the family alone. Adds the outcome to `counts`, warns about each
+/// refusal, and logs the counts at the first conversion and at every 100th.
+fn check_target(counts: &CheckCounts, off: &[u8], on: Result<Vec<u8>, ConvError>, family: Result<Vec<u8>, ConvError>) {
     use std::sync::atomic::Ordering::Relaxed;
-    let [total, same, changed, refused, unloaded, off_bytes, on_bytes, family_same] = &CHECKED;
+    let [total, same, changed, refused, unloaded, off_bytes, on_bytes, family_same] = counts;
     if family.is_ok_and(|f| f == off) {
         family_same.fetch_add(1, Relaxed);
     }
@@ -337,7 +343,7 @@ fn check_target(off: &[u8], on: Result<Vec<u8>, ConvError>, family: Result<Vec<u
     if n == 1 || n.is_multiple_of(100) {
         let [s, c, r, u, ob, nb, f] = [same, changed, refused, unloaded, off_bytes, on_bytes, family_same].map(|a| a.load(Relaxed));
         tracing::info!(
-            "metal: converter target check (#745): {n} libraries, {s} identical, {c} changed ({ob} -> {nb} bytes), \
+            "metal: converter target check (#745): {n} conversions, {s} identical, {c} changed ({ob} -> {nb} bytes), \
              {r} refused with the target, {u} not loaded by Metal; {f} identical with the family alone"
         );
     }
@@ -497,8 +503,11 @@ impl Msc {
             .map(|m| format!("{path} {} {:?}", m.len(), m.modified().ok()))
             .unwrap_or_else(|_| path.to_owned());
         let settable = has("IRCompilerSetMinimumGPUFamily") && has("IRCompilerSetMinimumDeploymentTarget");
-        let switch = baremetal_core::switches::MSC_GPU_FAMILY.var().ok();
-        let target = target_mode(switch.as_deref(), || Target::of_this_mac().filter(|_| settable));
+        let switch = baremetal_core::switches::MSC_TARGET.var().ok();
+        let target = target_mode(switch.as_deref(), || match settable {
+            false => Err("the shader converter lacks IRCompilerSetMinimumGPUFamily or IRCompilerSetMinimumDeploymentTarget"),
+            true => Target::of_this_mac().ok_or("no Apple or Metal 3 GPU family, or no macOS version"),
+        });
         Ok(Msc { h, id, target })
     }
 
@@ -508,6 +517,12 @@ impl Msc {
             TargetMode::On(t) => Some(t),
             TargetMode::Off | TargetMode::Check(_) => None,
         }
+    }
+
+    /// What tells [`Self::applied_target`] apart in other keys made from the DXIL (Metal's
+    /// compiler-crash memo): none when conversions use the converter's defaults.
+    pub(crate) fn target_key(&self) -> Option<&str> {
+        self.applied_target().map(|t| t.key.as_str())
     }
 
     /// Whether `dxil` is converted with [`UNALIGNED_TYPED`] on: it has typed buffers, the
@@ -599,7 +614,7 @@ impl Msc {
         let made = self.convert_cached(dxil, entry, layout, dual_source);
         if let (TargetMode::Check(t), Ok((_, off))) = (&self.target, &made) {
             let with = |t: &Target| self.convert_uncached(dxil, entry, layout, dual_source, None, Some(t)).map(|(_, l)| l);
-            check_target(off, with(t), with(&t.family_only()));
+            check_target(&CHECKED, off, with(t), with(&t.family_only()));
         }
         made
     }
@@ -642,7 +657,7 @@ impl Msc {
         let made = self.convert_mesh_cached(dxil, layout, amplification);
         if let (TargetMode::Check(t), Ok((off, _))) = (&self.target, &made) {
             let with = |t: &Target| self.convert_uncached(dxil, None, layout, false, None, Some(t)).map(|(_, l)| l);
-            check_target(off, with(t), with(&t.family_only()));
+            check_target(&CHECKED, off, with(t), with(&t.family_only()));
         }
         made
     }
@@ -1038,7 +1053,7 @@ mod tests {
         }
     }
 
-    /// A library made for a GPU family and macOS (`BAREMETAL_MSC_GPU_FAMILY=1`) is cached apart
+    /// A library made for a GPU family and macOS (`BAREMETAL_MSC_TARGET=1`) is cached apart
     /// from one made without, and from one made for another family or macOS (#745; #476 was a key
     /// that left out how the converter was set up).
     #[test]
@@ -1094,47 +1109,55 @@ mod tests {
     #[test]
     fn check_mode_counts_each_outcome() {
         use std::sync::atomic::Ordering::Relaxed;
-        let counts = || CHECKED.each_ref().map(|a| a.load(Relaxed));
+        // Counts of this test's own: the global ones are shared with any conversion in check mode.
+        let counts: CheckCounts = Default::default();
         let refused = || Err(ConvError { code: 13, msg: "UnableToLinkModule".into() });
-        let before = counts();
-        check_target(b"off", Ok(b"off".to_vec()), Ok(b"off".to_vec()));
-        check_target(b"off", Ok(b"not a metallib".to_vec()), Ok(b"other".to_vec()));
-        check_target(b"off", refused(), refused());
-        let after = counts();
-        let delta: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        check_target(&counts, b"off", Ok(b"off".to_vec()), Ok(b"off".to_vec()));
+        check_target(&counts, b"off", Ok(b"not a metallib".to_vec()), Ok(b"other".to_vec()));
+        check_target(&counts, b"off", refused(), refused());
         // total, identical, changed, refused, not loaded, bytes off, bytes on, family identical.
-        assert_eq!(delta, [3, 1, 1, 1, 1, 3, 14, 1]);
+        assert_eq!(counts.each_ref().map(|a| a.load(Relaxed)), [3, 1, 1, 1, 1, 3, 14, 1]);
     }
 
     #[test]
     fn the_switch_value_picks_the_mode() {
-        let t = || Some(Target::new(1009, 26));
+        let t = || Ok(Target::new(1009, 26));
         for off in [None, Some(""), Some("0"), Some("yes")] {
             assert_eq!(target_mode(off, t), TargetMode::Off, "{off:?}");
         }
         assert_eq!(target_mode(Some("1"), t), TargetMode::On(Target::new(1009, 26)));
         assert_eq!(target_mode(Some("check"), t), TargetMode::Check(Target::new(1009, 26)));
-        // No family or OS to target: off, whatever was asked.
-        assert_eq!(target_mode(Some("1"), || None), TargetMode::Off);
+        // No family or OS to target, or no setters in the converter: off, whatever was asked.
+        assert_eq!(target_mode(Some("1"), || Err("no family")), TargetMode::Off);
+        assert_eq!(target_mode(Some("check"), || Err("no setters")), TargetMode::Off);
     }
 
-    /// With this Mac's target set, the converter still converts a compute shader and Metal loads
-    /// the library (needs the installed converter and a GPU, as the converter tests do).
+    /// Whether a library names the macOS `t` targets (the converter's own default otherwise).
+    fn made_for(lib: &[u8], t: &Target) -> bool {
+        let macos = format!("macosx{}", t.macos.as_deref().unwrap().to_str().unwrap());
+        lib.windows(macos.len()).any(|w| w == macos.as_bytes())
+    }
+
+    /// With this Mac's target on, `convert_with` and `convert_mesh_with` (the paths the host uses,
+    /// with the disk cache or without) make libraries for that macOS, and Metal loads them (needs
+    /// the installed converter and a GPU, as the converter tests do).
     #[test]
     fn a_library_made_for_this_mac_converts_and_loads() {
         let Some(apple) = converter_for_test() else { return };
         let Some(t) = Target::of_this_mac() else { return skip_or_fail("no Apple or Metal 3 GPU family") };
         let dev = objc2_metal::MTLCreateSystemDefaultDevice().unwrap();
         let affine = include_bytes!("../tests/affine.dxil");
+        let mesh = include_bytes!("../tests/fixtures/tri_ms.dxil");
         let off = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::Off };
         let on = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::On(t.clone()) };
-        let (stage_off, lib_off) = off.convert_uncached(affine, None, None, false, None, off.applied_target()).unwrap();
-        let (stage_on, lib_on) = on.convert_uncached(affine, None, None, false, None, on.applied_target()).unwrap();
+        let (stage_off, lib_off) = off.convert_with(affine, None, None, false).unwrap();
+        let (stage_on, lib_on) = on.convert_with(affine, None, None, false).unwrap();
         assert_eq!(stage_on, stage_off);
-        // The library names the macOS it was made for (the converter's own default otherwise).
-        let macos = format!("macosx{}", t.macos.as_deref().unwrap().to_str().unwrap());
-        assert!(lib_on.windows(macos.len()).any(|w| w == macos.as_bytes()), "{macos}");
+        assert!(made_for(&lib_on, &t), "{t:?}");
         crate::metal::load_library(&dev, &lib_on).unwrap();
+        let (mesh_on, _) = on.convert_mesh_with(mesh, None, false).unwrap();
+        assert!(made_for(&mesh_on, &t), "{t:?}");
+        crate::metal::load_library(&dev, &mesh_on).unwrap();
         eprintln!("{t:?}: {} -> {} bytes, identical: {}", lib_off.len(), lib_on.len(), lib_off == lib_on);
     }
 
