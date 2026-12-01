@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
+#import <stdlib.h>
 #import <sys/resource.h>
 #import <sys/sysctl.h>
 
@@ -60,14 +61,29 @@ typedef struct {
     double ramGB, vramGB, cpuPercent, gpuPercent;
 } BMHostStats;
 
+static io_service_t gpuService;
+
+static void releaseGPUService(void) {
+    if (gpuService) {
+        IOObjectRelease(gpuService);
+        gpuService = IO_OBJECT_NULL;
+    }
+}
+
 static double gpuUtilization(id<MTLDevice> device) {
-    if (!device) return NAN;
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                       IORegistryEntryIDMatching(device.registryID));
-    if (!service) return NAN;
-    id stats = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, CFSTR("PerformanceStatistics"),
+    // Only the AppKit thread samples this cache, for the lifetime of the windowed run.
+    static uint64_t cachedRegistryID;
+    uint64_t registryID = device.registryID;
+    if (!registryID) return NAN;
+    if (registryID != cachedRegistryID) {
+        if (!cachedRegistryID) atexit(releaseGPUService);
+        releaseGPUService();
+        gpuService = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(registryID));
+        cachedRegistryID = registryID;
+    }
+    if (!gpuService) return NAN;
+    id stats = CFBridgingRelease(IORegistryEntryCreateCFProperty(gpuService, CFSTR("PerformanceStatistics"),
                                                                kCFAllocatorDefault, 0));
-    IOObjectRelease(service);
     if (![stats isKindOfClass:NSDictionary.class]) return NAN;
     // The Apple GPU driver exposes device-wide utilization when this counter is available.
     id value = stats[@"Device Utilization %"];

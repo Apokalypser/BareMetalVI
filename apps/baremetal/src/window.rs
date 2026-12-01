@@ -811,7 +811,7 @@ fn title_text_for(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
     format!(
-        "{name} | {commit}({branch}) | {model} | {activity} | {} avg / {} worst | RAM {} / VRAM {} | CPU {} / GPU {}",
+        "{name} | {commit} ({branch}) | {model} | {activity} | {} avg / {} worst | RAM {} / VRAM {} | CPU {} / GPU {}",
         metric(avg_ms, 1, " ms"),
         metric(worst_ms, 1, " ms"),
         metric(host.ram_gb, 1, " GB"),
@@ -1213,16 +1213,16 @@ mod tests {
         let host = HostStats { ram_gb: 12.3, vram_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame), &host, None),
-            "baremetal | 41d6563(feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
+            "baremetal | 41d6563 (feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
         );
         assert_eq!(
             title_text_for("baremetal", "unknown", "detached", Console::SeriesX, None, &HostStats::UNAVAILABLE, None),
-            "baremetal | unknown(detached) | Series X | — fps | — avg / — worst | RAM — / VRAM — | CPU — / GPU —"
+            "baremetal | unknown (detached) | Series X | — fps | — avg / — worst | RAM — / VRAM — | CPU — / GPU —"
         );
         let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0 };
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
-            "baremetal | 41d6563(feat/hud) | Series S | 0.0 fps | — avg / — worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
+            "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
         );
     }
 
