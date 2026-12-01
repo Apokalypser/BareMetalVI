@@ -187,10 +187,8 @@ fn is_builder_container(bytes: &[u8]) -> bool {
     builder_container(bytes).0
 }
 
-/// Whether the container holds a program of the BVH builder, and whether one of them has the
-/// copy shape: a root SRV in parameter 0 and a root UAV in parameter 1, its only root views
-/// (`native::bvh_copy_trace`). The translator does not list those views (the builder reads title
-/// memory through the page table), so the shape comes from the descriptors the program uses.
+/// Whether the container holds a BVH builder program, and one of the copy shape (#496). The
+/// translator lists no root views for the builder, so the shape comes from the used descriptors.
 #[cfg(target_os = "macos")]
 fn builder_container(bytes: &[u8]) -> (bool, bool) {
     use crate::native::list::View;
@@ -202,14 +200,9 @@ fn builder_container(bytes: &[u8]) -> (bool, bool) {
         return (false, false);
     };
     let copy = |p: &NativeProgram| {
-        let views: Vec<(u8, View)> = p.used.iter()
-            .filter(|u| u.root == RootType::Descriptor)
-            .map(|u| (u.slot, match u.kind {
-                ResourceType::Srv => View::Srv,
-                ResourceType::Uav => View::Uav,
-                _ => View::Cbv,
-            }))
-            .collect();
+        let kind = |k| match k { ResourceType::Srv => View::Srv, ResourceType::Uav => View::Uav, _ => View::Cbv };
+        let used = p.used.iter().filter(|u| u.root == RootType::Descriptor);
+        let views: Vec<(u8, View)> = used.map(|u| (u.slot, kind(u.kind))).collect();
         crate::native::bvh_copy_trace::is_copy_shape(&views)
     };
     let builder = programs.iter().any(NativeProgram::is_spilled);

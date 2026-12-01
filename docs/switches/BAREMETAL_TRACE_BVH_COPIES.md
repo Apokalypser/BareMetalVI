@@ -12,7 +12,7 @@ Off. It has no effect unless `BAREMETAL_BVH_BUILDER=1`.
 
 ## What it logs
 
-Six of the builder's 52 compute programs take a root SRV in parameter 0, a root UAV in parameter 1 and root constants. That is the shape of a structure copy and of a post-build size write. After each dispatch of one of them, the host copies the first 16 bytes of the source and of the destination on the GPU, in queue order. From two presents later it reads them back (a snapshot that has not landed yet is tried again for up to 30 presents) and logs one line:
+Six of the builder's 52 compute programs take a root SRV in parameter 0, a root UAV in parameter 1 and root constants. That is the shape of a structure copy and of a post-build size write. After each dispatch of one of them, the host records a barrier, then copies the first 16 bytes of the source and of the destination on the GPU, in queue order. From two presents later it reads them back (a snapshot that has not landed yet is tried again for up to 30 presents) and logs one line:
 
 - `in-place`: the source and the destination are one address. No size and no overlap check.
 - `record`: the source is not 256-byte aligned, so it is not a structure. Both heads are logged.
