@@ -558,6 +558,7 @@ mod build_git_tests {
         assert!(watched.iter().any(|p| p.ends_with("logs/HEAD")));
         assert!(watched.iter().any(|p| p.ends_with("refs/heads/feat/hud")));
         assert!(watched.iter().any(|p| p.ends_with("packed-refs")));
+        assert_eq!(build_git::branch(&worktree_checkout), "feat/hud");
         assert_eq!(
             build_git::commit_from_files(&worktree_checkout).as_deref(),
             Some("e20c939")
@@ -574,6 +575,9 @@ mod build_git_tests {
             build_git::commit_from_files(&worktree_checkout).as_deref(),
             Some("41d6563")
         );
+
+        fs::write(worktree_git.join("HEAD"), "41d6563000000000000000000000000000000000\n").unwrap();
+        assert_eq!(build_git::branch(&worktree_checkout), "detached");
 
         let _ = fs::remove_dir_all(&root);
     }
