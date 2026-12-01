@@ -270,9 +270,7 @@ fn run(scaler: &TemporalScaler, q: &Queue, f: &Frame, frames: usize) {
 #[test]
 fn a_flat_picture_upscales_to_the_same_flat_picture() {
     let Some((m, q)) = gpu() else { return };
-    let Some(scaler) = crate::msc::test_resource(TemporalScaler::new(&m.dev, desc(false))) else {
-        return;
-    };
+    let scaler = TemporalScaler::new(&m.dev, desc(false)).expect("scaler");
     let f = frame(&m, &q, |_, _| [0.25, 0.5, 0.75]);
     run(&scaler, &q, &f, 8);
     let out = read(&m, &q, &f.output);
@@ -294,9 +292,7 @@ fn a_flat_picture_upscales_to_the_same_flat_picture() {
 #[test]
 fn a_ramp_upscales_in_place_with_auto_exposure() {
     let Some((m, q)) = gpu() else { return };
-    let Some(scaler) = crate::msc::test_resource(TemporalScaler::new(&m.dev, desc(true))) else {
-        return;
-    };
+    let scaler = TemporalScaler::new(&m.dev, desc(true)).expect("scaler");
     let ramp = |x: f32| 0.1 + 0.8 * x / (IN[0] - 1) as f32;
     let f = frame(&m, &q, |x, _| [ramp(x as f32); 3]);
     run(&scaler, &q, &f, 8);
@@ -325,9 +321,7 @@ fn a_ramp_upscales_in_place_with_auto_exposure() {
 #[test]
 fn a_frame_that_does_not_fit_is_refused() {
     let Some((m, q)) = gpu() else { return };
-    let Some(scaler) = crate::msc::test_resource(TemporalScaler::new(&m.dev, desc(false))) else {
-        return;
-    };
+    let scaler = TemporalScaler::new(&m.dev, desc(false)).expect("scaler");
     let f = frame(&m, &q, |_, _| [0.5; 3]);
     let usage =
         MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget;
@@ -382,8 +376,51 @@ fn a_frame_that_does_not_fit_is_refused() {
         })
         .contains("MTLPixelFormat(65)")
     );
+    // The right format and size, but a usage MetalFX cannot read it with.
+    let target = MTLTextureUsage::RenderTarget;
+    let unreadable = texture(
+        &m,
+        MTLPixelFormat::RGBA16Float,
+        IN,
+        target,
+        MTLStorageMode::Private,
+    );
+    let e = err(TemporalFrame {
+        color: &unreadable,
+        ..f.inputs([0.0; 2], true)
+    });
+    assert!(e.contains("colour") && e.contains("lacks"), "{e}");
     cb.commit();
     cb.waitUntilCompleted();
+    // A committed command buffer: MetalFX would crash encoding into it.
+    let e = scaler.encode(&cb, &f.inputs([0.0; 2], true)).unwrap_err();
+    assert!(e.contains("committed"), "{e}");
+}
+
+/// Sizes Metal makes no texture of, and scales outside the GPU's range, are refused before
+/// MetalFX makes the scaler (it aborts the process on them).
+#[test]
+fn sizes_metal_cannot_make_are_refused() {
+    let range = [1.0, 3.0];
+    let with = |input, output| TemporalDesc {
+        input,
+        output,
+        ..desc(false)
+    };
+    assert_eq!(sizes(&with(IN, OUT), range), Ok(()));
+    assert_eq!(sizes(&with([1280, 720], [1280, 720]), range), Ok(()));
+    assert_eq!(sizes(&with([1280, 720], [3840, 2160]), range), Ok(()));
+    for (input, output, says) in [
+        (IN, [0, 54], "0x54"),
+        ([0, 36], OUT, "0x36"),
+        ([8192, 4608], [16385, 9216], "16385x9216"),
+        ([20000, 36], [20000, 54], "20000x36"),
+        ([640, 360], [2560, 1440], "scale 4"),
+        ([1920, 1080], [1280, 720], "scale 0.6"),
+    ] {
+        let e = sizes(&with(input, output), range).unwrap_err();
+        assert!(e.contains(says), "{input:?} to {output:?}: {e}");
+    }
 }
 
 /// What the title's FidelityFX dispatch has (#745): RGBA16Float colour, its R32G8X24 depth as
@@ -425,6 +462,11 @@ fn the_title_formats_and_sizes_make_a_scaler() {
         assert!(read.contains(MTLTextureUsage::ShaderRead), "{read:?}");
     }
     assert!(!output.is_empty(), "{output:?}");
+    // A size MetalFX would abort on is refused instead.
+    for output in [[0, 1080], [16385, 9216]] {
+        let e = TemporalScaler::new(&m.dev, TemporalDesc { output, ..title }).err();
+        assert!(e.is_some_and(|e| e.contains("size")), "{output:?}");
+    }
 }
 
 /// Detail between the render pixels: two sine waves of 0.4 cycles per render pixel, one across and
@@ -511,6 +553,15 @@ fn the_jitter_is_minus_the_sample_offset() {
         assert!(
             right < 0.5 * wrong,
             "sign {sign:?}: {wrong} against {right} negated"
+        );
+    }
+    // The units are render pixels: the offset in output pixels (x1.5) or scaled down to 2/3 of it
+    // builds up less of the detail.
+    for scale in [-1.5, -0.667] {
+        let (wrong, ..) = converge(&m, &q, [scale; 2]);
+        assert!(
+            right < 0.9 * wrong,
+            "scale {scale}: {wrong} against {right} at -1"
         );
     }
 }

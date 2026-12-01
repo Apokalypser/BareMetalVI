@@ -12,10 +12,10 @@
 //! is encoded. MetalFX does not need the same texture objects every frame, only ones that match.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLCommandBuffer, MTLDevice, MTLPixelFormat, MTLResource, MTLStorageMode, MTLTexture,
-    MTLTextureUsage,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLPixelFormat, MTLResource,
+    MTLStorageMode, MTLTexture, MTLTextureUsage,
 };
 use objc2_metal_fx::{MTLFXTemporalScaler, MTLFXTemporalScalerBase, MTLFXTemporalScalerDescriptor};
 
@@ -48,8 +48,8 @@ pub struct TemporalFrame<'a> {
     /// sampled at, y down (the tests measure it). How the title's own jitter maps onto it is
     /// settled where it is wired (#745).
     pub jitter: [f32; 2],
-    /// Multiplies the motion texture's values into render pixels, pointing from this frame's
-    /// position to last frame's (MetalFX's convention).
+    /// Multiplies the motion texture's values into render pixels; per Apple's header they point
+    /// from this frame's position to last frame's. Not measured yet (#745).
     pub motion_scale: [f32; 2],
     /// Depth 0 is the far plane.
     pub depth_reversed: bool,
@@ -64,21 +64,31 @@ pub struct TemporalScaler {
 }
 
 impl TemporalScaler {
-    /// Makes a scaler for `desc` on `dev`. Fails with the reason when this Mac has no MetalFX
-    /// temporal scaling or MetalFX would not make one for these sizes and formats.
+    /// Makes a scaler for `desc` on `dev`. Fails with the reason when the GPU has no MetalFX
+    /// temporal scaling, a size is 0 or over 16384, the output-to-input scale is outside what the
+    /// GPU supports, or MetalFX would not make one for these formats.
     pub fn new(dev: &ProtocolObject<dyn MTLDevice>, desc: TemporalDesc) -> Result<Self, String> {
-        if AnyClass::get(c"MTLFXTemporalScalerDescriptor").is_none() {
-            return Err("MetalFX temporal scaling is not on this Mac (macOS 13 or later)".into());
-        }
-        // SAFETY: a class method taking the device.
-        if !unsafe { MTLFXTemporalScalerDescriptor::supportsDevice(dev) } {
+        // SAFETY: class methods taking the device (the scale range: macOS 14.4 and later).
+        let (supported, scales) = unsafe {
+            (
+                MTLFXTemporalScalerDescriptor::supportsDevice(dev),
+                [
+                    MTLFXTemporalScalerDescriptor::supportedInputContentMinScaleForDevice(dev),
+                    MTLFXTemporalScalerDescriptor::supportedInputContentMaxScaleForDevice(dev),
+                ],
+            )
+        };
+        if !supported {
             return Err(format!(
                 "MetalFX temporal scaling does not support {}",
                 dev.name()
             ));
         }
-        // SAFETY: the descriptor's own setters, on a fresh descriptor; MetalFX validates the
-        // values when it makes the scaler and returns nil for ones it rejects.
+        // MetalFX makes textures of these sizes and aborts the process (no nil) on a size
+        // Metal refuses, so they are checked first.
+        sizes(&desc, scales)?;
+        // SAFETY: the descriptor's own setters, on a fresh descriptor, with sizes Metal can make
+        // textures of; MetalFX returns nil for formats it rejects.
         let scaler = unsafe {
             let d = MTLFXTemporalScalerDescriptor::new();
             d.setColorTextureFormat(desc.color);
@@ -115,18 +125,28 @@ impl TemporalScaler {
         }
     }
 
-    /// Encodes one frame's upscale into `cb`, or says why `frame` does not fit this scaler
-    /// (then nothing is encoded).
+    /// Encodes one frame's upscale into `cb`, or says why `frame` or `cb` does not fit (then
+    /// nothing is encoded). A committed `cb` is refused. The caller must have ended every
+    /// encoder on `cb` first: Metal cannot be asked, and MetalFX aborts the process on one open.
     pub fn encode(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         frame: &TemporalFrame<'_>,
     ) -> Result<(), String> {
+        let status = cb.status();
+        if status != MTLCommandBufferStatus::NotEnqueued
+            && status != MTLCommandBufferStatus::Enqueued
+        {
+            return Err(format!(
+                "the command buffer is already committed ({status:?})"
+            ));
+        }
         self.check(frame)?;
         let s = &self.scaler;
-        // SAFETY: every texture matches the format, size, usage and storage the scaler asks for
-        // (checked above), and all of them outlive the encode: `frame` borrows them, and the
-        // command buffer retains what the encoded work uses.
+        // SAFETY: `cb` is not committed (checked above) and has no open encoder (the caller's
+        // precondition). Every texture matches the format, size, usage and storage the scaler
+        // asks for (checked above), and all of them outlive the encode: `frame` borrows them,
+        // and the command buffer retains what the encoded work uses.
         unsafe {
             s.setColorTexture(Some(frame.color));
             s.setDepthTexture(Some(frame.depth));
@@ -178,6 +198,31 @@ impl TemporalScaler {
         }
         Ok(())
     }
+}
+
+/// The largest 2D texture side Metal makes on Apple silicon.
+const MAX_SIDE: usize = 16384;
+
+/// Whether `desc`'s sizes are ones Metal makes textures of, with an output-to-input scale on each
+/// axis within `[min, max]` (what the GPU supports).
+fn sizes(desc: &TemporalDesc, [min, max]: [f32; 2]) -> Result<(), String> {
+    for (what, [w, h]) in [("input", desc.input), ("output", desc.output)] {
+        if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+            return Err(format!(
+                "the {what} size {w}x{h} is not 1 to {MAX_SIDE} on each side"
+            ));
+        }
+    }
+    for axis in 0..2 {
+        let scale = desc.output[axis] as f32 / desc.input[axis] as f32;
+        if scale < min - 1e-3 || scale > max + 1e-3 {
+            return Err(format!(
+                "the scale {scale} ({:?} to {:?}) is outside the {min} to {max} this GPU supports",
+                desc.input, desc.output
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether texture `t`, the scaler's `role` input or output, has `format`, `size` and at least
