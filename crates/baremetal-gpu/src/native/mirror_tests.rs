@@ -83,6 +83,11 @@ impl Recording {
 
 impl DescriptorBackend for Recording {
     type Descriptor = RecordedEntry;
+    fn argument_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
+        let (address, size) = heap.borrow().get(&index).copied().unwrap_or_default();
+        Some([address as u64, 0, u64::from(size)])
+    }
+
     fn capture_descriptor(&self, heap: &Heap, index: usize) -> Self::Descriptor {
         let (a, b) = heap.borrow()[&index];
         let detail = self.capture_details.get().then(|| Rc::new(self.details.borrow()[&(heap as *const _ as usize, index)]));
@@ -1532,7 +1537,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 // Force the initial heap walk through dispatch preparation, before any mirror.
                 *heap.addresses.borrow_mut() = None;
                 crate::descriptor::record(start, view.clone());
-                let prepared = h.prep(&list.cmds[0], &mut Vec::new()).unwrap();
+                let prepared = h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
                 assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
                 // SAFETY: the CPU backend owns eight initialized dwords; no GPU work is run.
@@ -2187,7 +2192,7 @@ fn a_twin_created_during_a_table_scan_invalidates_later_shared_stamps() {
 }
 
 fn table_clean_now(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, first: usize, end: usize) -> bool {
-    h.clean_tables.contains((heap.start, first, end), table_clean::Dependencies {
+    h.clean_tables.contains((heap.start, (heap as *const NativeHeap<Recording>).cast(), first, end), table_clean::Dependencies {
         memory: h.memory.generation(), resources: h.resources_epoch.get(), spans: h.spans_made.get(),
     })
 }
@@ -2265,6 +2270,78 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
     h.remirror_tables(&roots, None);
     assert_eq!(replacement.heap.borrow()[&0].1, 0);
     crate::descriptor::forget(key);
+}
+
+#[test]
+fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
+    use crate::descriptor::{View, record};
+    let mut host = NativeHost::new(Recording::default());
+    host.enable_descriptor_batch_for_test();
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&host, &mut slots);
+    let shorter = host.heap(HeapKind::Resource, heap.start, 4).unwrap();
+    let image = heap.start as usize;
+    host.register_texture(image, &Rc::new(42));
+    record(heap.start + 20 * 32, View::Shader(image, None));
+
+    let mut list = NativeList::default();
+    let pipeline = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
+    list.set_compute_pipeline(&pipeline);
+    for start in [0, 8, 0] {
+        list.set_compute_root_table(0, &heap, start);
+        list.dispatch(1, 1, 1).unwrap();
+    }
+
+    list.set_compute_root_table(0, &shorter, 0);
+    list.dispatch(1, 1, 1).unwrap();
+
+    let _scope = host.clean_tables.begin(true);
+    host.batch_tables(&[&list]);
+    assert!(table_clean_now(&host, &heap, 0, 16));
+    assert!(!table_clean_now(&host, &heap, 8, 24));
+    assert!(table_clean_now(&host, &shorter, 0, 4));
+    assert_eq!(shorter.heap.borrow().len(), 4, "shared title address, distinct backend heap");
+    assert_eq!(host.backend.writes.get(), 27, "each plain slot in each heap union writes once");
+    assert!(!heap.heap.borrow().contains_key(&20), "the changed texture stays ordered");
+    for cmd in &list.cmds {
+        let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
+        host.remirror_tables(root, None);
+    }
+    assert_eq!(host.backend.writes.get(), 28);
+    assert_eq!(heap.heap.borrow()[&20], (42, u32::MAX));
+    assert!(!heap.heap.borrow().contains_key(&24), "outside the union");
+    host.drop_heap(heap.start);
+    assert!(!table_clean_now(&host, &heap, 0, 16));
+    crate::descriptor::forget(image);
+}
+
+#[test]
+fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
+    use crate::descriptor::{View, record};
+    let mut host = NativeHost::new(Recording::default());
+    host.descriptor_batch = descriptor_batch::Mode::Check;
+    let mut slots = [0u32; 8 * 32];
+    let heap = constant_views(&host, &mut slots);
+    let mut list = NativeList::default();
+    let pipeline = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
+    list.set_compute_pipeline(&pipeline);
+    list.set_compute_root_table(0, &heap, 0);
+    list.set_compute_root_table(1, &heap, 8);
+    list.dispatch(1, 1, 1).unwrap();
+    list.set_compute_root_table(0, &heap, 9);
+    list.dispatch(1, 1, 1).unwrap();
+
+    let _scope = host.clean_tables.begin(true);
+    let mut check = host.batch_tables(&[&list]);
+    assert_eq!(host.backend.writes.get(), 0, "check leaves the live argument words to legacy");
+    let Cmd::Dispatch { root, .. } = &list.cmds[0] else { unreachable!() };
+    check.sync_tables(&host, root, None);
+    assert_eq!(check.results(), (32, 0), "overlapping roots compare the same prediction");
+    record(heap.start + 12 * 32, View::Constant(0x7000_2800, 16));
+    let Cmd::Dispatch { root, .. } = &list.cmds[1] else { unreachable!() };
+    check.sync_tables(&host, root, None);
+    assert_eq!(check.results(), (64, 2), "both tables observe the changed slot");
+    assert_eq!(heap.heap.borrow()[&12].1, 16, "legacy words remain live");
 }
 
 #[test]
@@ -2808,7 +2885,7 @@ fn prepared_dispatches_and_draws_feed_the_trace_their_tables_and_heap_reads() {
         let c = capture(|| {
             let _submission = Submission;
             for cmd in &list.cmds {
-                h.prep(cmd, &mut Vec::new()).unwrap();
+                h.prep(cmd, &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
             }
         });
         assert_eq!(

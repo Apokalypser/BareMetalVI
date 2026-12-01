@@ -88,14 +88,13 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_WATCH_MEM` | int | unset | value | diagnostic | Hex address; every second logs the qwords of its 4 KiB page that changed |
 | `BAREMETAL_WATCH_POOL` | string | unset | value | diagnostic | &lt;d\|p\|g&gt;&lt;hex rva&gt;[,&lt;hex bytes&gt;]: arms a write watch on the title pool's generation words |
 
-## System calls (`baremetal-hle`) (25)
+## System calls (`baremetal-hle`) (24)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
 | `BAREMETAL_AUDIO_CAPTURE` | string | unset | value | deprecated | WAV file path: a child process records what the title plays, 48 kHz stereo 16-bit (Windows host only) |
 | `BAREMETAL_AUDIO_CAPTURE_OF` | int | unset | value | deprecated | Internal: the pid the audio recorder child records; the parent process sets it (Windows host only) |
 | `BAREMETAL_DSTORAGE_LOG` | bool | off | set | diagnostic | Logs DirectStorage staging bytes and per-lane queue counts every 3 s |
-| `BAREMETAL_DSTORAGE_REUSE_FILE_INPUT` | bool | off | only 1 | experimental | Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15) |
 | `BAREMETAL_DUMP_BCPACK` | string | unset | value | diagnostic | Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded |
 | `BAREMETAL_DUMP_DSP` | string | unset | value | diagnostic | Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files |
 | `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent |
@@ -118,7 +117,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_WINDOW_MAX` | string | unset | value | experimental | WIDTHxHEIGHT limit for the title's top-level window inside the work area; render targets unchanged |
 | `BAREMETAL_XMA_DUMP` | string | unset | value | diagnostic | Directory where the context words and input buffer of the first 32 enabled XMA voices are saved |
 
-## GPU host (`baremetal-gpu`) (148)
+## GPU host (`baremetal-gpu`) (149)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -151,6 +150,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DEBUG_NO_DEPTH_ATTACH` | bool | off | set | diagnostic | Binds render targets without their depth attachment |
 | `BAREMETAL_DEBUG_ONLY_INDEXED` | bool | off | set | diagnostic | Drops every non-indexed draw, so targets hold only the indexed (content) draws |
 | `BAREMETAL_DENSE_ENTRIES` | bool | on | unless 0 | kill switch | 0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab |
+| `BAREMETAL_DESCRIPTOR_BATCH_SYNC` | enum | off | value | experimental | 1 batches bound table sync once per submission, parallelizing raw Metal entry writes. check compares against per-draw sync (#537, expires 2026-12-15) |
 | `BAREMETAL_DEPTH_TWINS` | bool | on | unless 0 | kill switch | 0 disables colour twins of depth planes for unordered views and later colour reads |
 | `BAREMETAL_DUMP_ALL_SHADERS` | bool | off | set | diagnostic | Writes every translated shader container to the DUMP_REFUSED folder, not only refused ones (needs `BAREMETAL_DUMP_REFUSED`) |
 | `BAREMETAL_DUMP_DESC` | bool | off | set | diagnostic | Dumps the first shaderless pipeline descriptions and the bytes behind their pointers to stderr |
