@@ -329,7 +329,7 @@ fn infer_with(
         .into_iter()
         .map(|(user_data, kind)| (stage.user_sgpr(user_data), kind))
         .collect();
-    let inferred_roots = crate::resource::infer_roots(&p, &layout, stage, &flagged)?;
+    let inferred_roots = crate::resource::infer_roots_placed(&p, &layout, stage, &flagged)?;
     // The tracer names SGPRs; a mesh program's user data starts at s8 (`HwStage::user_sgpr`).
     let user_data_of = |sgpr: u8| sgpr.checked_sub(stage.user_sgpr(0));
     for (user_data, root) in inferred_roots.heaps {

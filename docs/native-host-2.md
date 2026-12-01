@@ -842,8 +842,7 @@ wrap. A synthetic two-wave group reads its bound, changes the store address afte
 and reports the final value and trip count. A first-trip store that overlaps the bound is refused.
 
 The loop barriers in `0f6e2b2e2dd4b4f8` and `15a505084f355e59` pass this check. Both programs
-then reached the separate refusal “a descriptor outside the heaps”, since settled by their root
-signature's heap flag (#11). The four locally checked
+then reach the separate refusal “a descriptor outside the heaps”. The four locally checked
 programs whose loop bound comes from a buffer still fail the barrier check.
 
 ## Lane masks joined with data
