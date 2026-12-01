@@ -801,9 +801,8 @@ pub(crate) fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
 /// None at all unless they end the program's `user_sgprs` exactly and no root parameter of
 /// `layout` holds one of them: otherwise the guess does not fit the program.
 ///
-/// Guess: the console compiler puts them there. Observed on the 2,680 FSPX compute containers of
-/// a corpus (`docs/native-host-2.md`, "Compute programs that index the heap through a
-/// waterfall (#11)"): each has exactly 4 + its root signature's parameter dwords + one per
+/// Guess (#11): the console compiler puts them there. Observed on the 2,680 FSPX compute
+/// containers of a corpus: each has exactly 4 + its root signature's parameter dwords + one per
 /// flagged heap user SGPRs, and every heap inferred from its use (`hi == 0`) sits where this
 /// places it, with no counterexample.
 pub fn flagged_heaps(
