@@ -342,6 +342,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_NO_ORDERED_ATOMICS",
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
+    "BAREMETAL_SHADER_OPT",
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
@@ -463,6 +464,9 @@ pub const DISPATCH_THREADS: u8 = u8::MAX;
 /// [`UserData::slot`] for the four coverage bits of the draw's 2×2 pixel quad.
 pub const QUAD_SAMPLE_MASK: u8 = u8::MAX - 1;
 
+/// [`UserData::slot`] for the host frame interval as f32 seconds.
+pub const FRAME_SECONDS: u8 = u8::MAX - 2;
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -523,6 +527,8 @@ pub struct Options {
     pub lds_bounds: bool,
     /// Translated pixel shaders read and apply the draw's quad sample mask.
     pub quad_sample_mask: bool,
+    /// Replace a static pixel CBV dword with the host frame interval.
+    pub frame_seconds_at: Option<u32>,
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,

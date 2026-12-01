@@ -2378,6 +2378,34 @@ impl ResourceBackend for Metal {
         };
     }
 
+    const UPLOAD_TEXTURE_ROWS: bool = true;
+
+    fn upload_texture_rows(
+        &self, t: &Texture, (mip, slice): (usize, usize),
+        rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
+    ) {
+        let width = (t.tex.width() >> mip).max(1);
+        let height = (t.tex.height() >> mip).max(1);
+        let block = t.format.block().0;
+        if rows.is_empty() || rows.end > height || !rows.start.is_multiple_of(block)
+            || (rows.end != height && !rows.end.is_multiple_of(block))
+            || !transfer_fits("upload_texture_rows", t, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
+        {
+            return;
+        }
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
+            size: size([width, rows.len(), 1]),
+        };
+        // SAFETY: the validated pitches cover the region, including a final partial BC block.
+        unsafe {
+            t.tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region, mip, slice, NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+                row_pitch, data.len(),
+            )
+        };
+    }
+
     fn read_texture(
         &self,
         t: &Texture,
@@ -2915,6 +2943,7 @@ impl GraphicsBackend for Metal {
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -3197,6 +3226,7 @@ impl Metal {
             // up first, so an attach that races the completion sees it and pays at once.
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            notify_completion();
             })
         };
         // SAFETY: the block is retained by Metal until it has run.
@@ -3766,6 +3796,19 @@ pub(crate) fn work_mark() -> u64 {
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
+}
+
+/// The host may subscribe to command-buffer completion to drive fence publication.
+static COMPLETION_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_completion_wake(wake: fn()) {
+    let _ = COMPLETION_WAKE.set(wake);
+}
+
+fn notify_completion() {
+    if let Some(wake) = COMPLETION_WAKE.get() {
+        wake();
+    }
 }
 
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).

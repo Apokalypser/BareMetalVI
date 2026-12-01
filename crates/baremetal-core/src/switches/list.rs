@@ -37,14 +37,14 @@ super::switches! {
         "Patches the lookup miss path in the known build to exit, not loop; trimmed 0 leaves the code, 1 on";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
+        "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PAIRS: List = "unset", App, Deprecated, Value,
         "Comma list of <vertex>+<pixel> shader names: translate builds a pipeline for each pair (Windows host only)";
     PATCH_MASKED: List = "unset", App, Deprecated, Value,
         "all, or comma list of hex RVAs: rewrites masked stores as plain stores at load (Windows host only)";
-    POKE: List = "unset", App, Deprecated, Value,
-        "<rva>:<byte>,... (hex): writes each byte into the title image twice a second (Windows host only)";
     PREBUILD_KEYS: String = "unset", App, Deprecated, Value,
         "File to write each pipeline record's key and shaders to; the pre-build then makes nothing (Windows host only)";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
@@ -95,6 +95,8 @@ super::switches! {
         "File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only)", requires STACKS;
     STEP_OVER: List = "unset", Loader, Experimental, Value,
         "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
+    TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
+        "Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
     TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
@@ -137,6 +139,12 @@ super::switches! {
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+    MOUSE: String = "unset", Hle, Experimental, Value,
+        "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
+    MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
+        "#611: captured mouse drives the stand-in pad while the physical controller is idle";
+    MOUSE_LOOK_SENSITIVITY: Float = "0.025", Hle, Stable, Value,
+        "#611: positive stick deflection per mouse delta unit", requires MOUSE_LOOK;
     MUTE: Bool = "off", Hle, Stable, Number,
         "Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device";
     READ_CACHE: String = "unset", Hle, Experimental, Value,
@@ -169,12 +177,16 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
+        "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
+    BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Elides legacy barriers between read-only resource states on the native Metal path (#627)";
     BARRIER_OWNERSHIP: Bool = "off", Gpu, Experimental, Number,
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
@@ -261,6 +273,10 @@ super::switches! {
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Steps the auto-exposure shader by the recent present interval (#627)";
+    GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
+        "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
@@ -315,6 +331,8 @@ super::switches! {
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
+    PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
+        "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
@@ -365,10 +383,18 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
+        "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
+    TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
+        "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
+    TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -565,6 +591,8 @@ super::switches! {
         "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
+    SHADER_OPT: Int = "0", Shader, Experimental, Value,
+        "Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,
