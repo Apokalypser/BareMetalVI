@@ -114,7 +114,7 @@ super::switches! {
     TRAP_WRITES: List = "unset", Loader, Diagnostic, Value,
         "<hex page>,<hex address>,...: keeps the page read-only and logs title writes to the listed addresses";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
-        "Upscaler the title picks: 6 its own, 7 FidelityFX, 9-check 7 with MetalFX compared beside it (#745); others warn";
+        "Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745)";
     WATCH_MEM: Int = "unset", Loader, Diagnostic, Value,
         "Hex address; every second logs the qwords of its 4 KiB page that changed";
     WATCH_POOL: String = "unset", Loader, Diagnostic, Value,

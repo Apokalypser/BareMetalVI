@@ -1,7 +1,8 @@
-//! `BAREMETAL_UPSCALER=9-check` (#745): after the title's FidelityFX output pass, MetalFX temporal
-//! upscaling runs on the inputs FidelityFX's main pass read, and its output is compared with
-//! FidelityFX's (the backend's `metalfx_check`). The title runs FidelityFX (kind 7) and its
-//! picture does not change. Unset, the only cost is one switch read per dispatch.
+//! `BAREMETAL_UPSCALER=9` and `9-check` (#745): after the title's FidelityFX output pass, MetalFX
+//! temporal upscaling runs on the inputs FidelityFX's main pass read. With `9` its output
+//! replaces FidelityFX's (the backend's `metalfx_upscale`); with `9-check` it is compared with
+//! FidelityFX's and the picture does not change (`metalfx_check`). The title runs FidelityFX
+//! (kind 7) either way. Unset, the only cost is one switch read per dispatch.
 //!
 //! What the passes bind, from the E1.1 findings (#745): the main pass `a5c970cce63a623f` reads
 //! colour at SRV table 1 entry 3, depth at 1.2 and motion vectors at 1.1; the output pass
@@ -44,18 +45,23 @@ fn decode(bytes: &[u8; 0x4c]) -> Constants {
     }
 }
 
-/// Whether `BAREMETAL_UPSCALER` asks for the check: `9-check`.
-pub(crate) fn is_check(spec: &str) -> bool {
-    spec.trim() == "9-check"
+/// What `BAREMETAL_UPSCALER` asks of MetalFX: nothing, the check (`9-check`, false) or the
+/// upscale (`9`, true).
+pub(crate) fn mode(spec: &str) -> Option<bool> {
+    match spec.trim() {
+        "9-check" => Some(false),
+        "9" => Some(true),
+        _ => None,
+    }
+}
+
+fn asked() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| mode(&baremetal_core::switches::UPSCALER.var().ok()?))
 }
 
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        baremetal_core::switches::UPSCALER
-            .var()
-            .is_ok_and(|v| is_check(&v))
-    })
+    asked().is_some()
 }
 
 thread_local! {
@@ -164,7 +170,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
         return None;
     };
     compare_at_submission(constants, self::constants(root));
-    let (jitter, reset) = (constants.jitter, constants.reset);
+    let (jitter, reset, replace) = (constants.jitter, constants.reset, asked() == Some(true));
     Some(UpscalePass {
         color,
         depth,
@@ -172,6 +178,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
         output,
         jitter,
         reset,
+        replace,
     })
 }
 
@@ -245,11 +252,13 @@ mod tests {
     }
 
     #[test]
-    fn only_9_check_turns_the_check_on() {
-        assert!(is_check("9-check"));
-        assert!(is_check(" 9-check "));
-        for other in ["9", "7", "6", "8", "9check", ""] {
-            assert!(!is_check(other), "{other}");
+    fn only_9_and_9_check_turn_metalfx_on() {
+        assert_eq!(mode("9-check"), Some(false));
+        assert_eq!(mode(" 9-check "), Some(false));
+        assert_eq!(mode("9"), Some(true));
+        assert_eq!(mode(" 9 "), Some(true));
+        for other in ["7", "6", "8", "9check", "99", ""] {
+            assert_eq!(mode(other), None, "{other}");
         }
     }
 
