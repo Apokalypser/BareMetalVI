@@ -36,6 +36,7 @@ mod synchronized;
 mod paired;
 mod rect;
 mod shader_opt;
+pub(super) use shader_opt::prefer_paired_hot;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 

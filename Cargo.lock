@@ -264,6 +264,7 @@ name = "baremetal-shader"
 version = "0.1.0"
 dependencies = [
  "baremetal-core",
+ "blake3",
  "miniz_oxide",
  "thiserror",
  "windows",
