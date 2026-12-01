@@ -93,6 +93,17 @@ pub struct Metal {
     pub(crate) texbuf_window: bool,
 }
 
+/// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
+/// convert typed buffers with unaligned-typed support (`BAREMETAL_MSC_UNALIGNED_TYPED=0`, or a
+/// converter without the symbol): the shader would then ignore the element offset the shared
+/// texture relies on, and read the wrong elements of almost every typed view.
+fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
+    if asked && !unaligned_typed {
+        tracing::warn!("BAREMETAL_TEXBUF_WINDOW is off: the converter has no unaligned typed buffers (MSC_UNALIGNED_TYPED)");
+    }
+    asked && unaligned_typed
+}
+
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
 /// otherwise: no limit (0), the whole submission in one, until other Macs than the one it was
 /// measured on (an M4 Pro) have run the split. 1 is the safest value there; see
@@ -543,9 +554,14 @@ impl Metal {
             });
         let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
             .ok_or("Metal made no default depth-stencil state")?;
+        let msc = Msc::try_open_default().map(std::sync::Arc::new);
+        let texbuf_window = texbuf_window_on(
+            baremetal_core::switches::TEXBUF_WINDOW.on(),
+            msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
+        );
         Ok(Metal {
             dev,
-            msc: Msc::try_open_default().map(std::sync::Arc::new),
+            msc,
             residency_sets,
             pool_sets,
             pool_set: Default::default(),
@@ -580,7 +596,7 @@ impl Metal {
             kept_until_done: Default::default(),
             samplers: Default::default(),
             default_depth,
-            texbuf_window: baremetal_core::switches::TEXBUF_WINDOW.on(),
+            texbuf_window,
         })
     }
 
@@ -1227,6 +1243,14 @@ impl ComputeBackend for Metal {
 
 #[cfg(test)]
 mod tests {
+    /// The window switch needs the converter's unaligned typed buffers; without them it is off.
+    #[test]
+    fn texbuf_window_needs_unaligned_typed_buffers() {
+        assert!(super::texbuf_window_on(true, true));
+        assert!(!super::texbuf_window_on(true, false));
+        assert!(!super::texbuf_window_on(false, true));
+        assert!(!super::texbuf_window_on(false, false));
+    }
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {

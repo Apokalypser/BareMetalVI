@@ -746,6 +746,10 @@ at most 255), as for a view that starts inside a 16-byte unit. Views in one wind
 texture. Writable views, views that start inside an element and views the buffer's end cuts keep
 their exact texture.
 
+The element offset needs the converter's unaligned typed buffers. When the converter lacks the
+`MSC_UNALIGNED_TYPED` symbol, or `BAREMETAL_MSC_UNALIGNED_TYPED=0`, the switch stays off and
+the host logs one warning at start-up (`texbuf_window_on` in `metal.rs`).
+
 Guess, not checked against the console: the shared texture is wider than the view, so a typed
 load past the view's end, inside the texture, reads the bytes there instead of 0, and a
 `getDimensions` the translator kept (a table entry the host did not describe, a descriptor from
