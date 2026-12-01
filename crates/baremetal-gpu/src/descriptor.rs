@@ -502,8 +502,10 @@ pub(crate) enum View {
 /// next.
 /// Views without a resource object (constant buffers, memory views, samplers) have nothing to
 /// free them with: in the world the title makes about 50k new ones a second (#668). Once there
-/// are more than [`KEEP`] entries, those not recorded or looked up for [`IDLE`] frames are freed
-/// as a released resource's are, so their records read stale (null), never another view.
+/// are more than [`KEEP`] entries, those whose record no slot of a shader-visible heap holds and
+/// that were not recorded or looked up for [`IDLE`] frames are freed as a released resource's
+/// are, so their records read stale (null), never another view. Lookups alone can't tell an
+/// entry is in use: the host replays unchanged and cached slots without decoding them.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -528,10 +530,13 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
 
 /// Entries kept before idle views without a resource are freed: a title with fewer never loses one.
 const KEEP: usize = 1 << 16;
-/// Frames a view without a resource may go unrecorded and unread before it is freed; more than
-/// the frames in flight and the deferred mirror queue's lag (#668).
+/// Frames a view without a resource may go unseen (not recorded, looked up or held by a heap
+/// slot) before it is freed: covers the deferred mirror queue and records in staging (non
+/// shader-visible) heaps on their way to a shader-visible one (#668).
 const IDLE: u64 = 8;
 const FREED: u64 = u64::MAX;
+/// The frame [`record`] last offered a sweep in.
+static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Views {
     /// Entry `i` was recorded or looked up in this frame.
@@ -542,12 +547,28 @@ impl Views {
     }
 
     /// Frees the entries of views without a resource object idle for [`IDLE`] frames, once a
-    /// frame, when the table holds more than [`KEEP`].
-    fn sweep(&mut self, now: u64) {
+    /// frame, when the table holds more than [`KEEP`]. First marks every entry whose current
+    /// record a slot of `heaps` (start, end, samplers, ..) holds as seen now; frees nothing if a
+    /// heap can't be read.
+    fn sweep(&mut self, now: u64, heaps: &[(u64, u64, bool, usize, bool)]) {
         if now == self.swept || self.list.len() - self.free.len() <= KEEP {
             return;
         }
         self.swept = now;
+        for &(start, end, samplers, ..) in heaps {
+            #[cfg(target_os = "macos")]
+            if !crate::native::readable(start, end - start) {
+                return;
+            }
+            let step = if samplers { 16 } else { 32 };
+            for slot in (start..end).step_by(step) {
+                // SAFETY: the heap's memory is readable, and held (not released) by the caller.
+                let [tag, i, generation] = unsafe { (slot as *const [u32; 3]).read_unaligned() };
+                if tag == VIEW_TAG && self.list.get(i as usize).is_some_and(|e| e.1 == generation) {
+                    self.used[i as usize].set(now);
+                }
+            }
+        }
         let before = self.free.len();
         for (i, (view, generation)) in self.list.iter_mut().enumerate() {
             let used = self.used[i].get();
@@ -610,8 +631,18 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
+    let now = crate::frame::current();
+    // The heaps' lock before the view table's: releasing a heap takes them in that order.
+    #[cfg(target_os = "macos")]
+    let heaps = (SWEPT.swap(now, std::sync::atomic::Ordering::Relaxed) != now)
+        .then(crate::native::glue::shader_heaps);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    views.sweep(crate::frame::current());
+    #[cfg(target_os = "macos")]
+    if let Some(heaps) = heaps {
+        views.sweep(now, &heaps);
+    }
+    #[cfg(not(target_os = "macos"))]
+    views.sweep(now, &[]);
     let i = match views.index.get(&view) {
         Some(&i) => i,
         None => {
@@ -1288,6 +1319,22 @@ pub(crate) mod tests {
         assert_ne!(VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list[i as usize].0, view, "entry reused");
         assert_eq!(super::view_record(copied), None, "a stale record names no view");
         assert_eq!(super::view(other.as_ptr() as u64), Some(View::Constant(address, 256)));
+    }
+
+    /// A slot bound every frame through the host's cache-hit path: its record stays in a
+    /// shader-visible heap, but nothing records or decodes it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_view_held_by_a_heap_slot_but_never_looked_up_is_never_freed() {
+        let heap = super::test_heap(false, 64);
+        let (start, ..) = super::span(heap).expect("a shader-visible heap");
+        let slot = start + 5 * 32;
+        let view = View::Constant(0x7600_0000_0000, 128);
+        super::record(slot, view.clone());
+        // SAFETY: the heap's slot, 32 bytes.
+        let held = unsafe { (slot as *const [u8; 12]).read_unaligned() };
+        churn(4 * IDLE, || ());
+        assert_eq!(super::view_record(held), Some(view));
     }
 
     #[test]
