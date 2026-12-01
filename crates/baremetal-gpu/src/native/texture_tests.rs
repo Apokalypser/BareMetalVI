@@ -74,6 +74,116 @@ fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
     .unwrap()
 }
 
+/// A completed write through another alias updates only the band containing its texels.
+#[test]
+fn texture_write_watch_uploads_dirty_rows_and_preserves_unreported_changes() {
+    use crate::native::textures::{prepare, write_watch::{Mode, with_test_mode}};
+    with_test_mode(Mode::On, || {
+        let Some(pool) = pool(9521, 64) else { return };
+        let res = crate::resource::test_texture_at(
+            pool.va(0), (256, 256), 3, 28, Swizzle::SW_4KB_S_X.0, 0,
+        );
+        let info = crate::resource::texture_info(res).unwrap();
+        let key = res as usize;
+        let layout = info.layout;
+        tile(&pool, 0, &layout);
+
+        let alias = baremetal_metal::mem::Stitch::new(
+            pool.mem.len, &[(0, pool.mem.primary, pool.mem.len)],
+        ).expect("second view of the same pool");
+        let observer = glue::pool_observer();
+        let pool_info = PoolInfo { id: 9521, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None };
+        observer.mapped(alias.ptr as usize, pool.mem.len, &pool_info, 0);
+        let write_alias = |offset: usize, bytes: [u8; 4]| {
+            // SAFETY: all fixture texels are inside the pool and GPU work is idle.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), alias.ptr.add(offset), bytes.len()) };
+            crate::native::note_texture_write(alias.ptr as usize + offset, bytes.len());
+        };
+
+        with_title(|t| {
+            assert!(t.realize(key));
+            let jobs = t.dirty_jobs();
+            t.sync(jobs);
+
+            let first = layout.offset(0, 17, 144, 0).unwrap() as usize;
+            write_alias(first, [1, 2, 3, 4]);
+            let prepared = prepare(&t.dirty_jobs());
+            let bands = prepared.row_uploads_for_tests(key);
+            assert_eq!(bands.len(), 1);
+            assert!(bands[0].contains(&144));
+            assert!(bands[0].len() < 256);
+            t.sync_apply(prepared);
+            assert_eq!(t.uploads_of(key), 2);
+        });
+        let expected = |x, y, first, second| match (x, y) {
+            (17, 144) => first,
+            (9, 9) => second,
+            _ => texel(0, x as u32, y as u32),
+        };
+        let check = |first, second| {
+            let out = read_mip(key, 0, 256, 256);
+            for (index, bytes) in out.chunks_exact(4).enumerate() {
+                assert_eq!(bytes, expected(index % 256, index / 256, first, second));
+            }
+        };
+        check([1, 2, 3, 4], texel(0, 9, 9));
+
+        with_title(|t| {
+            let first = layout.offset(0, 17, 144, 0).unwrap() as usize;
+            let second = layout.offset(0, 9, 9, 0).unwrap() as usize;
+            pool.write(second, &[9u8, 10, 11, 12]);
+            write_alias(first, [5, 6, 7, 8]);
+            let prepared = prepare(&t.dirty_jobs());
+            assert!(prepared.row_uploads_for_tests(key).is_empty(), "an unreported page requires a full upload");
+            t.sync_apply(prepared);
+            assert_eq!(t.uploads_of(key), 3);
+        });
+        check([5, 6, 7, 8], [9, 10, 11, 12]);
+        observer.unmapped(alias.ptr as usize, alias.len);
+        glue::resource_released(res);
+    });
+}
+
+/// The final compressed block row can end at a mip edge that is not block aligned.
+#[test]
+fn texture_write_watch_uploads_the_last_compressed_row() {
+    use crate::native::textures::{prepare, write_watch::{Mode, with_test_mode}};
+    with_test_mode(Mode::On, || {
+        let Some(pool) = pool(9522, 16) else { return };
+        let res = crate::resource::test_texture_at(
+            pool.va(0), (256, 257), 3, 71, Swizzle::SW_4KB_S_X.0, 0,
+        );
+        let info = crate::resource::texture_info(res).unwrap();
+        let key = res as usize;
+        let row = Format::Bc1.row_bytes(256);
+        let mut expected = vec![0x27u8; row * 65];
+        pool.write(0, &vec![0x27u8; info.size]);
+
+        with_title(|t| {
+            assert!(t.realize(key));
+            let jobs = t.dirty_jobs();
+            t.sync(jobs);
+            let changed = [3u8, 12, 23, 34, 45, 56, 67, 78];
+            let at = info.layout.offset(0, 1, 64, 0).unwrap() as usize;
+            pool.write(at, &changed);
+            crate::native::note_texture_write(pool.va(at) as usize, changed.len());
+            let prepared = prepare(&t.dirty_jobs());
+            let bands = prepared.row_uploads_for_tests(key);
+            assert_eq!(bands.len(), 1);
+            assert_eq!(bands[0], 256..257);
+            t.sync_apply(prepared);
+
+            let texture = t.texture_of(key).unwrap();
+            let mut actual = vec![0u8; expected.len()];
+            t.host.backend.read_texture(&texture, 0, 0, &mut actual, row, 0);
+            let at = 64 * row + changed.len();
+            expected[at..at + changed.len()].copy_from_slice(&changed);
+            assert_eq!(actual, expected);
+        });
+        glue::resource_released(res);
+    });
+}
+
 /// A tiled texture with a mip chain is detiled mip by mip into its host texture when work is
 /// submitted, again only when its memory changed.
 #[test]
@@ -1697,8 +1807,8 @@ fn check_present_order(held: bool) {
 #[test]
 fn a_target_the_host_cannot_make_does_not_shift_the_ones_after_it() {
     let Some(pool) = pool(9201, 4) else { return };
-    // 12 (R16G16B16A16_UINT) has no host texture; 28 is R8G8B8A8_UNORM.
-    let gone = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 12, Swizzle::SW_64KB_R_X.0, 1);
+    // 88 (B8G8R8X8_UNORM) has no host texture; 28 is R8G8B8A8_UNORM.
+    let gone = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 88, Swizzle::SW_64KB_R_X.0, 1);
     let good = crate::resource::test_texture_at(pool.va(0x2000), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
     // Two view handles, 64 bytes apart, as a title's own descriptor memory holds them.
     let mut slots = vec![0u64; 16];
@@ -2095,7 +2205,7 @@ fn a_render_target_view_selects_its_mip_and_slice() {
                 [28, 5, 2, 0, 1, 0], // Out-of-range mip.
                 [28, 5, 0, 2, 1, 0], // Out-of-range slice.
                 [28, 5, 0, 0, 0, 0], // Empty array view.
-                [28, 5, 0, 0, 2, 0], // Unsupported layered view.
+                [28, 5, 0, 0, 3, 0], // Array range extends past the texture.
                 [28, 5, 0, 0, 1, 1], // Unsupported plane.
                 [28, 2, 0, 0, 0, 0], // 1D view of a 2D resource.
                 [28, 6, 0, 0, 0, 0], // Multisampled view of a single-sampled resource.
@@ -2738,6 +2848,171 @@ fn check_rectangular_color_clear(
         }).expect("Metal title");
         println!("DXGI {view_format}, {name}: {} changed / {} preserved in view, adjacent subresources unchanged", required.len(), 12 - required.len());
     }
+}
+
+#[test]
+fn layered_rtv_clears_only_the_selected_uint_view_of_typeless_storage() {
+    use crate::list::Rect;
+    let pool = pool(9593, 16).expect("Metal device and generated texture pool");
+    let mut slots = [0u64; 16];
+    let handle = slots.as_mut_ptr() as u64;
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 3, 39, Swizzle::LINEAR.0, 1,
+    );
+    let key = resource as usize;
+    let clear_color = [91.0, 0.0, 0.0, 0.0];
+    let rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+    for (array_size, rect_count) in [(2, 0), (u32::MAX, 1)] {
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = (layer as u32 + 1).to_ne_bytes().repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [42, 5, 1, 1, array_size, 0];
+        crate::descriptor::create_rtv(std::ptr::null(), resource, &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        glue::targets(list, &[handle], 0);
+        with_list(list, |_, l| {
+            assert!(l.targets_ready);
+            assert_eq!(l.targets.color, [Format::R32Uint]);
+        }).unwrap();
+        let clear = slot::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(list, 0x1a0);
+        clear(list, handle, &clear_color, rect_count, &rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            91
+                        } else {
+                            layer as u32 + 1
+                        };
+                        assert_eq!(u32::from_ne_bytes(*pixel), expected, "mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
+    }
+}
+
+#[test]
+fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
+    use crate::list::Rect;
+    let pool = pool(9594, 16).expect("Metal device and generated texture pool");
+    let mut slots = [0u64; 4];
+    let handle = slots.as_mut_ptr() as u64;
+    let cases = [
+        (4, 1, 28), (5, 1, 28), (4, 0, 28),
+        (4, 1, 42), (5, 1, 42), (4, 0, 42), (5, 0, 42),
+        (4, 1, 43),
+    ];
+    for (flags, rect_count, format) in cases {
+        // Neither the unsigned nor the signed value can survive an f32 round trip.
+        let (method, color, cleared) = if matches!(format, 42 | 43) {
+            let value = 0xf000_0001u32;
+            (0x1a8, [value, 0, 0, 0], value.to_ne_bytes())
+        } else {
+            (0x1b0, [1f32, 0., 0., 1.].map(f32::to_bits), [255, 0, 0, 255])
+        };
+        let resource = crate::resource::test_texture_array_at(
+            pool.va(0), (8, 8), 2, 3, format, Swizzle::LINEAR.0, flags,
+        );
+        let key = resource as usize;
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            // Model data written by an earlier GPU operation. A new UAV-only
+            // texture would still take its first upload from title memory.
+            title.sync_dirty();
+            title.gpu_written(key);
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = [17, layer as u8, mip as u8, 255].repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [format, 5, 1, 1, 2, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, method);
+        let mut rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+        clear(list, 0, handle, resource, &color, rect_count, &rect);
+        rect.left = 0;
+        std::hint::black_box(rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            cleared
+                        } else {
+                            [17, layer as u8, mip as u8, 255]
+                        };
+                        assert_eq!(*pixel, expected, "format {format}, flags {flags}, mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
+        slot::<extern "system" fn(This) -> u32>(list, 0x10)(list);
+        slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+    }
+}
+
+#[test]
+fn depth_clear_and_draw_binding_share_the_dsv_mip_and_slice() {
+    let pool = pool(9595, 16).expect("Metal device and generated texture pool");
+    let mut slots = [[0u64; 16]; 4];
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 2, 20, Swizzle::LINEAR.0, 2,
+    );
+    let list = crate::list::test_list(false, std::ptr::null());
+    let mut views = Vec::new();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let (mip, slice) = ((index / 2) as u32, (index % 2) as u32);
+        let desc = [20, 4, 0, mip, slice, 1];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(std::ptr::null(), resource, &desc, handle);
+        views.push((handle, (mip, slice)));
+        glue::clear_dsv(list, handle, 3, 0.125 * (index + 1) as f32, index as u8, 0);
+    }
+    let (selected, _) = views[3];
+    glue::targets(list, &[], selected);
+    glue::clear_dsv(list, selected, 1, 0.875, 0, 0);
+    with_list(list, |_, l| {
+        assert!(l.targets_ready);
+        assert_eq!(l.targets.depth, Some(Format::D32FloatS8));
+        let [.., super::super::list::Cmd::Clear { depth: Some((cleared, _, _)), .. }] = l.list.cmds.as_slice() else {
+            panic!("the non-base DSV needs a clear");
+        };
+        assert!(std::rc::Rc::ptr_eq(cleared, l.list.depth_target().unwrap()));
+    }).unwrap();
+    run_title_list(list);
+    with_title(|title| {
+        for (index, (handle, (mip, _))) in views.into_iter().enumerate() {
+            let (texture, _) = title.depth_target_of(crate::descriptor::dsv_record(handle).unwrap()).unwrap();
+            let w = 8 >> mip;
+            let mut readback = vec![0; w * w * 4];
+            assert_eq!(title.host.backend.debug_read_depth(&texture, &mut readback), Some(4));
+            let expected = if index == 3 { 0.875 } else { 0.125 * (index + 1) as f32 };
+            assert!(readback.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == expected));
+        }
+    }).unwrap();
 }
 
 /// Closes title list `list`, submits it and waits for the GPU to run it.
@@ -3858,47 +4133,40 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
 
 /// `BAREMETAL_TEXTURE_DROP_TOP_MIP` makes a large sampled texture without its top level, and a GPU
 /// encoder's result copied into that level (`CopyTextureRegion` of RGBA32_UINT into BC7, the
-/// title's compressors write level 0 only) went nowhere. With `BAREMETAL_COPY_FULL` (the default) the
-/// texture is made again with every level and the copy arrives; with `=0` the copy is skipped.
+/// title's compressors write level 0 only) went nowhere. Remake the texture with every level
+/// so the copy arrives.
 #[test]
 fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
-    use super::super::textures::{force_drop_top_mip, switch};
+    use super::super::textures::force_drop_top_mip;
     let _drop = force_drop_top_mip();
-    let run = |full: bool, at: usize| {
-        let _full = if full { switch::force(switch::COPY_FULL) } else { switch::force_off(switch::COPY_FULL) };
-        let pool = pool(9330 + at, 192)?;
-        // DXGI 3 (R32G32B32A32_UINT) 256x256 for unordered access; DXGI 98 (BC7) 1024x1024, two levels.
-        let src = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 3, Swizzle::LINEAR.0, 4);
-        let dst = crate::resource::test_texture_at(pool.va(0x10_0000), (1024, 1024), 2, 98, Swizzle::LINEAR.0, 0);
-        let blocks: Vec<u8> = (0..256 * 256 * 16u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        with_title(|t| {
-            assert!(t.realize(src as usize) && t.realize(dst as usize));
-            assert_eq!(t.host.dropped_count(dst as usize), 1, "made without its top level");
-            t.sync_textures();
-            let tex = t.texture_of(src as usize).unwrap();
-            t.host.backend.upload_texture(&tex, 0, 0, &blocks, 256 * 16, 0);
-            t.gpu_written(src as usize);
-        });
-        let list = crate::list::test_list(false, std::ptr::null());
-        slot::<CopyRegion>(list, 0x80)(list, &crate::list::CopyLocation::whole(dst), 0, 0, 0, &crate::list::CopyLocation::whole(src), std::ptr::null());
-        run_title_list(list);
-        let out = with_title(|t| {
-            let dropped = t.host.dropped_count(dst as usize);
-            let tex = t.texture_of(dst as usize).unwrap();
-            let mut out = vec![0u8; 256 * 256 * 16];
-            t.host.backend.read_texture(&tex, 0, 0, &mut out, 256 * 16, 0);
-            (dropped, out == blocks)
-        });
-        glue::resource_released(src);
-        glue::resource_released(dst);
-        out
-    };
-    let Some((dropped, arrived)) = run(true, 0) else { return };
+    let Some(pool) = pool(9330, 192) else { return };
+    // DXGI 3 (R32G32B32A32_UINT) 256x256 for unordered access; DXGI 98 (BC7) 1024x1024, two levels.
+    let src = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 3, Swizzle::LINEAR.0, 4);
+    let dst = crate::resource::test_texture_at(pool.va(0x10_0000), (1024, 1024), 2, 98, Swizzle::LINEAR.0, 0);
+    let blocks: Vec<u8> = (0..256 * 256 * 16u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    with_title(|t| {
+        assert!(t.realize(src as usize) && t.realize(dst as usize));
+        assert_eq!(t.host.dropped_count(dst as usize), 1, "made without its top level");
+        t.sync_textures();
+        let tex = t.texture_of(src as usize).unwrap();
+        t.host.backend.upload_texture(&tex, 0, 0, &blocks, 256 * 16, 0);
+        t.gpu_written(src as usize);
+    });
+    let list = crate::list::test_list(false, std::ptr::null());
+    slot::<CopyRegion>(list, 0x80)(list, &crate::list::CopyLocation::whole(dst), 0, 0, 0, &crate::list::CopyLocation::whole(src), std::ptr::null());
+    run_title_list(list);
+    let copied = with_title(|t| {
+        let dropped = t.host.dropped_count(dst as usize);
+        let tex = t.texture_of(dst as usize).unwrap();
+        let mut out = vec![0u8; 256 * 256 * 16];
+        t.host.backend.read_texture(&tex, 0, 0, &mut out, 256 * 16, 0);
+        (dropped, out == blocks)
+    });
+    glue::resource_released(src);
+    glue::resource_released(dst);
+    let Some((dropped, arrived)) = copied else { return };
     assert_eq!(dropped, 0, "every level now");
     assert!(arrived, "the encoder's blocks are in level 0");
-    let (dropped, arrived) = run(false, 1).unwrap();
-    assert_eq!(dropped, 1);
-    assert!(!arrived, "skipped without the switch");
 }
 
 fn setup_placed_compressed_view(

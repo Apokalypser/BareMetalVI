@@ -387,6 +387,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// The frame whose one round of probes was taken (`BAREMETAL_PROBE_ONCE_A_FRAME`).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) probe_round_frame: u64,
+    #[cfg(target_os = "macos")]
+    pub(super) write_audit: super::textures::write_watch::Audit,
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
     pub(super) blank_cursor: usize,
@@ -557,6 +559,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             probe_round_frame: u64::MAX,
+            #[cfg(target_os = "macos")]
+            write_audit: Default::default(),
             blank_keys: Vec::new(),
             blank_cursor: 0,
             glyph_keys: Vec::new(),
@@ -891,6 +895,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn timer_needed(&self) -> bool {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
+    }
+
+    /// Work that can become ready without a Metal callback keeps the short retry.
+    #[cfg(target_os = "macos")]
+    pub(super) fn timer_poll_needed(&self) -> bool {
+        self.held.has_polling_head() || !self.unmade.waits.is_empty() || self.host.holds_fills()
     }
 
     /// Runs the heads of held queues that may run, until none can.
@@ -1295,6 +1305,7 @@ mod timer_cpu_tests {
         assert!(!t.timer_needed());
         t.signal_queue(1, 2, 0, 3);
         assert!(t.timer_needed(), "submission is not completion");
+        assert!(!t.timer_poll_needed(), "a committed signal can wake on completion");
         t.completed();
         assert!(t.timer_needed());
         let f = t.fence(2, 0).unwrap();
@@ -1302,7 +1313,8 @@ mod timer_cpu_tests {
         assert_eq!(t.completed(), vec![(2, 3)]);
         assert!(!t.timer_needed());
         t.wait_queue(1, 2, 0, 4);
-        assert!(t.timer_needed(), "memory/fence waits must keep polling");
+        assert!(t.timer_needed(), "a fence wait must keep the timer active");
+        assert!(!t.timer_poll_needed(), "a made fence wait also wakes on completion");
         t.signal_cpu(2, 0, 4);
         t.completed();
         assert!(!t.timer_needed());

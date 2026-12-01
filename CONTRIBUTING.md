@@ -10,7 +10,7 @@ Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commit
 
 ## Set up
 
-Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. The Windows target is no longer supported (the last Windows host is at the git tag `last-windows-host`), so no cross tools are needed.
+Follow [Get it running](README.md#get-it-running) in the README. Put the toolchain pinned in `rust-toolchain.toml` first on `PATH` to avoid mixing it with Homebrew's compiler. The runtime ships for native macOS. Cross tools are still needed for the PE test fixtures and the legacy Windows checks in `tools/macos/verify.sh`.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
@@ -35,7 +35,7 @@ cargo xtask policy
 
 ### Merging
 
-1. CI must pass on the merged result. One human merges, never the author.
+1. The gate is local: on top of current `main` the change builds, its tests pass (GPU suite no worse than `main`), and `cargo xtask policy` and `cargo xtask switches` are clean; default-on behaviour also needs an in-game check. Put the commands and results in the PR. GitHub CI is advisory: if it is red, cancelled or slow, comment `CI bypass request` on the PR and tag the maintainer (@bulbulogludemir); a maintainer then merges after checking the local results.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
 4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.

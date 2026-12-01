@@ -11,6 +11,7 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -347,9 +348,7 @@ impl Heap {
     }
 
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
-        assert!(index < self.count);
-        // SAFETY: the checked slot is live; the descriptor writer excludes concurrent GPU use.
-        let words = unsafe { self.buf().contents().as_ptr().cast::<[u64; 3]>().add(index).read() };
+        let words = self.argument_words(index);
         let keep = match &self.dense {
             Some(dense) => dense.borrow().get(index).map(|(_, r, view)| Rc::new((r.clone(), view.cloned()))),
             None => self.refs.borrow().get(&index).cloned(),
@@ -589,6 +588,8 @@ pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
+    /// Number of addressed layers when this texture is used as a render attachment.
+    target_layers: usize,
     /// Present reuses the display-value view instead of allocating an sRGB view each frame.
     present_view: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
@@ -755,6 +756,17 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
         Format::X32Stencil8 => MTLPixelFormat::X32_Stencil8,
+        Format::Rgba32Sint => MTLPixelFormat::RGBA32Sint,
+        Format::Rgba16Sint => MTLPixelFormat::RGBA16Sint,
+        Format::Rg32Sint => MTLPixelFormat::RG32Sint,
+        Format::Rgba8Sint => MTLPixelFormat::RGBA8Sint,
+        Format::Rg16Sint => MTLPixelFormat::RG16Sint,
+        Format::R32Sint => MTLPixelFormat::R32Sint,
+        Format::Rg8Sint => MTLPixelFormat::RG8Sint,
+        Format::R16Sint => MTLPixelFormat::R16Sint,
+        Format::R8Sint => MTLPixelFormat::R8Sint,
+        Format::Bc4Snorm => MTLPixelFormat::BC4_RSnorm,
+        Format::Bc5Snorm => MTLPixelFormat::BC5_RGSnorm,
     }
 }
 
@@ -926,6 +938,22 @@ fn dynamic_sampler_descriptor(d: &SamplerDesc) -> Retained<MTLSamplerDescriptor>
     // Heap entries store resource IDs, which exist only for argument-buffer samplers.
     sd.setSupportArgumentBuffers(true);
     sd
+}
+
+fn set_sampler_reduction(sd: &MTLSamplerDescriptor, d: &SamplerDesc) {
+    use objc2_foundation::NSObjectProtocol;
+    let mode = match d.reduction {
+        SamplerReduction::WeightedAverage => return,
+        SamplerReduction::Minimum => MTLSamplerReductionMode::Minimum,
+        SamplerReduction::Maximum => MTLSamplerReductionMode::Maximum,
+    };
+    // Metal ignores reduction unless all three filters are linear. Keep the title's
+    // filter choices for mixed modes, which need a separate shader implementation.
+    if d.min == Filter::Linear && d.mag == Filter::Linear && d.mip == Filter::Linear
+        && sd.respondsToSelector(objc2::sel!(setReductionMode:))
+    {
+        sd.setReductionMode(mode);
+    }
 }
 
 /// A sampler for a static sampler's `D3D12_STATIC_SAMPLER_DESC` words up to `MaxLOD` (filter,
@@ -1798,7 +1826,7 @@ impl ResourceBackend for Metal {
         let words = [gpu, 0, u64::from(size)];
         if let Some(dense) = heap.dense.as_ref().filter(|_| heap.fast_buffers) {
             assert!(index < heap.count);
-            let mut dense = dense.borrow_mut();
+            let dense = dense.borrow_mut();
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
             let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
@@ -1814,32 +1842,7 @@ impl ResourceBackend for Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::BufferFast, 1); }
                 return;
             }
-            // A fresh or different slot: an index and an increment when the heap already holds
-            // the buffer (the pool of every view into it); the Metal object is retained only the
-            // first time. Counts still describe every slot, and commit_set reconciles from them.
-            let made = Cell::new(false);
-            let change = dense.set(index, Some(id), || { made.set(true); allocation.retain() }, None);
-            heap.typed_views.set(dense.typed());
-            let retired_views = dense.retired_views();
-            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
-            drop(dense);
-            heap.note_entry(index, false, change.added || change.retired);
-            if heap.trace_mirrors && !made.get() { frame_time::count(Metric::BufferRetained, 1); }
-            if heap.set.is_some() {
-                if change.added || change.retired {
-                    heap.dirty.set(true);
-                }
-                if retired_views > 0 {
-                    heap.views_dirty.set(true);
-                }
-                if (change.retired || retired_views > 0) && full {
-                    if heap.dirty.get() {
-                        heap.commit_set(self);
-                    } else {
-                        heap.flush_retired_views(self);
-                    }
-                }
-            }
+            self.bind_dense_buffer(heap, index, allocation, id, dense);
             return;
         }
         if heap.fast_buffers {
@@ -1879,6 +1882,10 @@ impl ResourceBackend for Metal {
         } else { Rc::new((allocation.retain(), None)) };
         // IRDescriptorTableSetBuffer(entry, gpu, metadata = size & 0xffffffff).
         self.heap_entry(heap, index, words, Some(keep), kind, true);
+    }
+
+    fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
+        self.write_raw_batch(heap, entries);
     }
 
     fn write_typed_buffer(
@@ -2096,7 +2103,7 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2259,7 +2266,20 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+    }
+
+    fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
+        view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
+    }
+
+    fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
+        let mut view = self.create_texture_view(t, v)?;
+        if view.tex.textureType() != MTLTextureType::Type2DArray || view.tex.arrayLength() != v.slices.1 {
+            return Err("layered attachment does not cover the requested 2D array slices".into());
+        }
+        view.target_layers = v.slices.1;
+        Ok(view)
     }
 
     fn create_texture_over_memory(
@@ -2289,7 +2309,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2333,6 +2353,34 @@ impl ResourceBackend for Metal {
                     if is_1d { 0 } else { row_pitch },
                     if is_1d { 0 } else { slice_pitch },
                 )
+        };
+    }
+
+    const UPLOAD_TEXTURE_ROWS: bool = true;
+
+    fn upload_texture_rows(
+        &self, t: &Texture, (mip, slice): (usize, usize),
+        rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
+    ) {
+        let width = (t.tex.width() >> mip).max(1);
+        let height = (t.tex.height() >> mip).max(1);
+        let block = t.format.block().0;
+        if rows.is_empty() || rows.end > height || !rows.start.is_multiple_of(block)
+            || (rows.end != height && !rows.end.is_multiple_of(block))
+            || !transfer_fits("upload_texture_rows", t, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
+        {
+            return;
+        }
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
+            size: size([width, rows.len(), 1]),
+        };
+        // SAFETY: the validated pitches cover the region, including a final partial BC block.
+        unsafe {
+            t.tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region, mip, slice, NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+                row_pitch, data.len(),
+            )
         };
     }
 
@@ -2380,6 +2428,12 @@ impl ResourceBackend for Metal {
             return Ok(Sampler(s.clone()));
         }
         let sd = dynamic_sampler_descriptor(d);
+        if baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION)
+            && d.reduction != SamplerReduction::WeightedAverage
+            && self.dev.supportsFamily(MTLGPUFamily::Apple10)
+        {
+            set_sampler_reduction(&sd, d);
+        }
         let s = self
             .dev
             .newSamplerStateWithDescriptor(&sd)
@@ -2867,6 +2921,7 @@ impl GraphicsBackend for Metal {
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -3149,6 +3204,7 @@ impl Metal {
             // up first, so an attach that races the completion sees it and pays at once.
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            notify_completion();
             })
         };
         // SAFETY: the block is retained by Metal until it has run.
@@ -3718,6 +3774,19 @@ pub(crate) fn work_mark() -> u64 {
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
+}
+
+/// The host may subscribe to command-buffer completion to drive fence publication.
+static COMPLETION_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_completion_wake(wake: fn()) {
+    let _ = COMPLETION_WAKE.set(wake);
+}
+
+fn notify_completion() {
+    if let Some(wake) = COMPLETION_WAKE.get() {
+        wake();
+    }
 }
 
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
@@ -4356,7 +4425,7 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
                     let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
                     let texel = match (format, *stencil) {
@@ -4366,8 +4435,9 @@ impl Metal {
                         _ => continue,
                     };
                     let at = off(buffer.0, buffer.1);
-                    if sz[0] > texture.tex.width()
-                        || sz[1] > texture.tex.height()
+                    if *mip >= texture.tex.mipmapLevelCount()
+                        || sz[0] > (texture.tex.width() >> mip).max(1)
+                        || sz[1] > (texture.tex.height() >> mip).max(1)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
                         || at % 4 != 0
@@ -4381,7 +4451,7 @@ impl Metal {
                         (true, true) => MTLBlitOption::StencilFromDepthStencil,
                     };
                     let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in level 0 of the texture and the rows in the buffer
+                    // SAFETY: the region lies in the selected mip of the texture and the rows in the buffer
                     // (checked above); the options name the plane of a combined format.
                     unsafe {
                         if *to_texture {
@@ -4393,7 +4463,7 @@ impl Metal {
                                 whole,
                                 &texture.tex,
                                 0,
-                                0,
+                                *mip,
                                 origin([0, 0, 0]),
                                 options,
                             )
@@ -4401,7 +4471,7 @@ impl Metal {
                             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                                 &texture.tex,
                                 0,
-                                0,
+                                *mip,
                                 origin([0, 0, 0]),
                                 whole,
                                 &buffer.0.buf,
@@ -5163,10 +5233,8 @@ impl Metal {
         {
             return Err("rectangular color clear requires a single-sampled 2D color target".into());
         }
-        if target.format.is_depth()
-            || !target.tex.usage().contains(MTLTextureUsage::RenderTarget)
-        {
-            return Err("rectangular color clear requires a renderable color format".into());
+        if target.format.is_depth() {
+            return Err("rectangular color clear requires a color format".into());
         }
 
         // Use Metal's clear conversion in the view format, including sRGB and integer targets.
@@ -5186,6 +5254,7 @@ impl Metal {
         let scratch = Texture {
             tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
             format: target.format,
+            target_layers: 1,
             present_view: Default::default(),
             views: Default::default(),
         };
@@ -5201,18 +5270,21 @@ impl Metal {
             order,
             attached_heaps,
         )?;
+        let scratch = &scratch;
         let copies: Vec<_> = regions
             .into_iter()
-            .map(|(dst_origin, size)| BlitOp::CopyTexture {
-                src: &scratch,
-                src_mip: 0,
-                src_slice: 0,
-                src_origin: [0, 0, 0],
-                size,
-                dst: target,
-                dst_mip: 0,
-                dst_slice: 0,
-                dst_origin,
+            .flat_map(|(dst_origin, size)| {
+                (0..target.target_layers).map(move |layer| BlitOp::CopyTexture {
+                    src: scratch,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size,
+                    dst: target,
+                    dst_mip: 0,
+                    dst_slice: layer,
+                    dst_origin,
+                })
             })
             .collect();
         self.encode_blit(cb, &copies, order)
@@ -5282,6 +5354,14 @@ impl Metal {
             }
         }
         let desc = MTLRenderPassDescriptor::new();
+        let attachments = || rp.color.iter().map(|c| c.texture).chain(rp.depth.iter().map(|d| d.texture));
+        let layers = attachments().map(|t| t.target_layers).max().unwrap_or(1);
+        if layers > 1 {
+            if attachments().any(|t| t.target_layers != layers) {
+                return Err("layered render attachments have different slice counts".into());
+            }
+            desc.setRenderTargetArrayLength(layers);
+        }
         desc.setRenderTargetWidth(rt_size.0);
         desc.setRenderTargetHeight(rt_size.1);
         if targetless {
@@ -7355,6 +7435,92 @@ mod owed_tests {
 #[cfg(test)]
 mod sampler_tests {
     use super::*;
+
+    #[test]
+    fn linear_sampler_reductions_use_distinct_metal_settings() {
+        use objc2_foundation::NSObjectProtocol;
+        let d = SamplerDesc {
+            min: Filter::Linear,
+            mag: Filter::Linear,
+            mip: Filter::Linear,
+            ..SamplerDesc::default()
+        };
+        let sd = dynamic_sampler_descriptor(&d);
+        if !sd.respondsToSelector(objc2::sel!(setReductionMode:)) {
+            return;
+        }
+        for (reduction, expected) in [
+            (SamplerReduction::Minimum, MTLSamplerReductionMode::Minimum),
+            (SamplerReduction::Maximum, MTLSamplerReductionMode::Maximum),
+        ] {
+            set_sampler_reduction(&sd, &SamplerDesc { reduction, ..d });
+            assert_eq!(sd.reductionMode(), expected);
+        }
+    }
+
+    #[test]
+    fn linear_samplers_return_minimum_average_and_maximum_on_apple10() {
+        use objc2_foundation::NSString;
+
+        if !baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION) {
+            return;
+        }
+        let metal = Metal::new().expect("Metal device");
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple10) {
+            eprintln!("sampler reduction requires Apple10");
+            return;
+        }
+        let source = metal.create_texture(&TextureDesc {
+            mips: 2, ..TextureDesc::d2(Format::R32Float, 2, 2)
+        }).unwrap();
+        let data: Vec<_> = [0f32, 1., 2., 3.].into_iter().flat_map(f32::to_ne_bytes).collect();
+        metal.upload_texture(&source, 0, 0, &data, 8, 0);
+        metal.upload_texture(&source, 1, 0, &1.5f32.to_ne_bytes(), 4, 0);
+        let output = metal.create_texture(&TextureDesc {
+            unordered_access: true, ..TextureDesc::d2(Format::R32Float, 1, 1)
+        }).unwrap();
+        let source_code = NSString::from_str(r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void measure(texture2d<float> input [[texture(0)]],
+                                texture2d<float, access::write> output [[texture(1)]],
+                                sampler filter [[sampler(0)]]) {
+                output.write(input.sample(filter, float2(0.5), level(0)), uint2(0));
+            }
+        "#);
+        let lib = metal.dev.newLibraryWithSource_options_error(&source_code, None).unwrap();
+        let function = lib.newFunctionWithName(&NSString::from_str("measure")).unwrap();
+        let pipeline = metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let desc = SamplerDesc {
+            min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear,
+            ..SamplerDesc::default()
+        };
+        for (reduction, expected) in [
+            (SamplerReduction::Minimum, 0.0),
+            (SamplerReduction::WeightedAverage, 1.5),
+            (SamplerReduction::Maximum, 3.0),
+        ] {
+            let sampler = metal.create_sampler(&SamplerDesc { reduction, ..desc }).unwrap();
+            let cb = queue.commandBuffer().unwrap();
+            let encoder = cb.computeCommandEncoder().unwrap();
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: these are the three bindings declared by measure.
+            unsafe {
+                encoder.setTexture_atIndex(Some(&source.tex), 0);
+                encoder.setTexture_atIndex(Some(&output.tex), 1);
+                encoder.setSamplerState_atIndex(Some(&sampler.0), 0);
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
+            encoder.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+            let mut result = [0; 4];
+            metal.read_texture(&output, 0, 0, &mut result, 4, 0);
+            assert_eq!(f32::from_ne_bytes(result), expected, "{reduction:?}");
+        }
+    }
 
     #[test]
     fn dynamic_samplers_apply_the_metal_border_descriptor() {
