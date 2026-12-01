@@ -45,7 +45,7 @@ impl Lower<'_> {
         let op = if max { 35 } else { 36 };
         if a == b {
             let f = self.ftz(a);
-            let result = self.binary(op, f, f);
+            let result = self.max_min_flushed(max, f, f);
             return Some(self.mark_flushed(result));
         }
         // A normal value or infinity can never activate the two-zero fixup. Keep the
