@@ -642,7 +642,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
-        && !super::ambient::on()
+        && !super::ambient::on() && !super::metalfx::on()
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -3979,6 +3979,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 }
                 super::ic_trace::after(t, l, &pso);
                 super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
+                super::metalfx::after(l);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
