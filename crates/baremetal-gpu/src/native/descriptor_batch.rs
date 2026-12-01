@@ -34,6 +34,7 @@ pub(super) struct Check {
     writes: HashMap<Slot, Words>,
     compared: usize,
     differences: usize,
+    invalidated: usize,
 }
 
 impl Check {
@@ -79,6 +80,12 @@ impl Check {
             }
         }
         host.remirror_tables(root, binding);
+        // The ordered scan can change dependencies itself, and a title thread can remap pool
+        // memory while this lock is held. In either case the batch's clean marks no longer
+        // describe all of this scan. Report the invalidated comparisons separately.
+        if !self.can_compare(host.batch_dependencies(), expected.len()) {
+            return;
+        }
         for (heap, index, expected) in expected {
             self.writes.remove(&(Rc::as_ptr(heap).cast(), index));
             let Some(actual) = host.backend.argument_words(&heap.heap, index) else {
@@ -99,6 +106,14 @@ impl Check {
         }
     }
 
+    fn can_compare(&mut self, dependencies: table_clean::Dependencies, count: usize) -> bool {
+        if self.dependencies != Some(dependencies) {
+            self.invalidated += count;
+            return false;
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn results(&self) -> (usize, usize) {
         (self.compared, self.differences)
@@ -110,6 +125,7 @@ impl Check {
                 submission,
                 compared = self.compared,
                 differences = self.differences,
+                invalidated = self.invalidated,
                 "descriptor batch check"
             );
         }
@@ -308,5 +324,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
             frame_time::count(Metric::Mirrors, 1);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dependency_change_during_ordered_remirror_invalidates_the_comparison() {
+        let deps = table_clean::Dependencies {
+            memory: 1,
+            resources: 2,
+            spans: 3,
+        };
+        let mut check = Check {
+            dependencies: Some(deps),
+            ..Default::default()
+        };
+        assert!(check.can_compare(deps, 20));
+        for changed in [
+            table_clean::Dependencies { memory: 4, ..deps },
+            table_clean::Dependencies {
+                resources: 5,
+                ..deps
+            },
+            table_clean::Dependencies { spans: 6, ..deps },
+        ] {
+            assert!(!check.can_compare(changed, 20));
+        }
+        assert_eq!(check.invalidated, 60);
+        assert_eq!(check.results(), (0, 0));
     }
 }
