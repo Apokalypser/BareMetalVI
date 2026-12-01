@@ -6,6 +6,8 @@ use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
+    /// The value of every fence signal submitted (and not refused), in order (#486).
+    pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
@@ -24,6 +26,8 @@ pub(in crate::native) struct Recording {
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
+    /// Texture uploads: host texture, level, slice, and whether every byte was zero.
+    uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -58,6 +62,10 @@ impl PartialEq<(usize, u32)> for RecordedEntry {
 }
 type Heap = RefCell<HashMap<usize, (usize, u32)>>;
 impl Recording {
+    /// The texture uploads recorded since the last call.
+    pub(in crate::native) fn take_texture_uploads(&self) -> Vec<(usize, usize, usize, bool)> {
+        self.uploads.take()
+    }
     fn detail(&self, heap: &Heap, index: usize, detail: EntryDetail) {
         if self.capture_details.get() { self.details.borrow_mut().insert((heap as *const _ as usize, index), detail); }
     }
@@ -245,7 +253,9 @@ impl ResourceBackend for Recording {
     fn linear_alignment(&self, _: Format) -> usize {
         unreachable!()
     }
-    fn upload_texture(&self, _: &usize, _: usize, _: usize, _: &[u8], _: usize, _: usize) {}
+    fn upload_texture(&self, t: &usize, mip: usize, slice: usize, texels: &[u8], _: usize, _: usize) {
+        self.uploads.borrow_mut().push((*t, mip, slice, texels.iter().all(|&b| b == 0)));
+    }
     fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {
         unreachable!()
     }
@@ -263,13 +273,14 @@ impl GraphicsBackend for Recording {
         if self.refuse_submits.get() {
             return Err(SubmitFailure::uncommitted("refused for the test"));
         }
-        if self.complete_on_submit.get() {
-            for (f, v) in work.signals {
-                f.set(f.get().max(*v));
+        for &(f, v) in work.signals {
+            self.signalled.borrow_mut().push(v);
+            if self.complete_on_submit.get() {
+                f.set(f.get().max(v));
             }
-            if !work.passes.is_empty() {
-                self.passes_submitted.set(self.passes_submitted.get() + 1);
-            }
+        }
+        if self.complete_on_submit.get() && !work.passes.is_empty() {
+            self.passes_submitted.set(self.passes_submitted.get() + 1);
         }
         Ok(())
     }
