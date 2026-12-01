@@ -263,6 +263,8 @@ super::switches! {
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
+    LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
+        "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -315,6 +317,8 @@ super::switches! {
         "Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2";
     PROBES_ASYNC: Bool = "off", Gpu, Experimental, OnlyOne,
         "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait", requires SYNC_PROBES_OFFLOCK;
+    PROBE_ONCE_A_FRAME: Bool = "on", Gpu, KillSwitch, Number,
+        "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental, Number,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -323,6 +327,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
+        "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
@@ -453,6 +459,10 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
+        "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
+    WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
+        "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
@@ -519,6 +529,8 @@ super::switches! {
         "Emits each pixel export store right after its value (the old order) to compare pictures";
     GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
+    LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
+        "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,
@@ -527,6 +539,8 @@ super::switches! {
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
     PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
         "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
+    PROVE_MESH_SPILL_COPIES: Bool = "on", Shader, KillSwitch, Number,
+        "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,

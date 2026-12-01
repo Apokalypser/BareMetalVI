@@ -801,8 +801,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What an unordered access clear of `view` clears: the level of a texture the view names
-    /// (the plane of its twin, for a depth texture), as an attachment, with a description for
-    /// traces; or a buffer view's range. A texture the host has not realized gives `None`.
+    /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
+    /// known and a description for traces; or a buffer view's range. A texture the host has not
+    /// realized gives `None`.
     #[cfg(target_os = "macos")]
     pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
         let resources = self.resources.borrow();
@@ -814,7 +815,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let info = texture_info_of(resource);
                 let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
-                    return Some((ClearTarget::Texture(plane), format!("depth twin of format {format}"), size));
+                    return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
@@ -827,16 +828,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     return None;
                 }
                 let mip = mips.map_or(0, |m| m.0 as usize);
+                let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
                 } else {
-                    let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own?, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
                 };
-                Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
+                Some((ClearTarget::Texture(target, own), format!("texture of format {format} level {mip}"), size))
             }
             Decoded::Sampler { .. } => None,
         }
+    }
+
+    /// The format an unordered access clear of `view` writes to twin `plane` of depth texture
+    /// `resource` in: the plane's own (`twin::plane_formats`), whatever the view's, as the plane
+    /// is a texture of that format; but R16_UNORM for a 16-bit unorm view of a float plane (the
+    /// console's 16-bit depth held as host float depth), so a uint clear's 16 bits are its value.
+    #[cfg(target_os = "macos")]
+    fn twin_clear_format(&self, resource: usize, plane: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<Format> {
+        use crate::descriptor::View;
+        let desc = self.depths.borrow().get(&resource)?.1;
+        let twins = self.twins.borrow();
+        let i = twins.get(&resource)?.as_ref()?.planes.iter().position(|p| Rc::ptr_eq(&p.texture, plane))?;
+        let physical = twin::plane_formats(desc.format)?.get(i)?.0;
+        let requested = match view {
+            View::Unordered(_, _, Some(d)) => super::descriptors::format(d[0]),
+            View::Placed(_, _, d) => super::descriptors::format(d[0]),
+            _ => None,
+        };
+        Some(match (physical, requested) {
+            (Format::R32Float, Some(Format::R16Unorm)) => Format::R16Unorm,
+            _ => physical,
+        })
     }
 
     /// The title texture the table bound at root `slot` shows at `entry` (debugging).
@@ -3254,6 +3277,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn note_written_key_for_test(&self, key: usize) {
+        self.gpu_written.borrow_mut().insert(key);
+    }
+
     /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
     /// dispatch may write. More than it does write (the shader may not use every entry).
     ///
@@ -3266,7 +3295,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let span = Self::table_span(h, slot, *at, binding);
+            // `BAREMETAL_UAV_DECLARED_ONLY=1`: only the entries the shader's metadata declares for
+            // this table, so a neighbour it never names keeps taking the title's uploads.
+            let declared = super::textures::uav_declared_only()
+                .then(|| table_declared_count(slot, binding))
+                .flatten();
+            let span = match declared {
+                Some(n) => *at..(*at + n).min(h.count),
+                None => Self::table_span(h, slot, *at, binding),
+            };
             let words = |r: [u8; 12]| -> [u32; 3] {
                 std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
             };
@@ -3730,9 +3767,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         b: &Binding,
         heap: Option<&Rc<NativeHeap<B>>>,
         threads: [u32; 3],
+        quad_sample_mask: Option<u8>,
         p: &mut Prep<B>,
     ) -> Result<(), String> {
-        use baremetal_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
         use baremetal_shader::RootType;
         let set = |slot: u8| {
             root.get(usize::from(slot))
@@ -3752,6 +3790,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
                     args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
+                    continue;
+                }
+                if u.slot == QUAD_SAMPLE_MASK {
+                    args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
                     continue;
                 }
                 let value = match (u.root, set(u.slot)?) {
@@ -4888,7 +4930,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
-                    self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
+                    self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), &mut p)?;
                     } else if let Some(h) = p.heap.clone() {
@@ -4928,6 +4970,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 targets,
                 indirect,
                 count,
+                state,
                 ..
             } => {
                 if let Some(a) = indirect {
@@ -4947,7 +4990,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 match binding {
                     Some(b) => {
-                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
                         if b.memory {
                             self.memory_args(heaps.0.as_ref(), &mut p)?;
                         }
@@ -4959,7 +5002,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
-                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                            self.translated_args(
+                                root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
+                            )?;
                             if ps.memory {
                                 self.memory_args(heaps.0.as_ref(), &mut p)?;
                             }
@@ -5716,7 +5761,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
 #[cfg(target_os = "macos")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
-    Texture(Rc<B::Texture>),
+    /// The attachment and the host format a clear writes it in (`None`: not known, a texture
+    /// the title did not describe).
+    Texture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }
@@ -5920,6 +5967,19 @@ pub(crate) fn heap_set_trace() -> Option<u32> {
     *N.get_or_init(|| std::env::var("BAREMETAL_TRACE_HEAP_SET").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
 }
 
+/// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
+/// stage's, the larger), if it declares that table at all.
+fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+    let slot = u8::try_from(slot).ok()?;
+    let b = binding?;
+    std::iter::once(b)
+        .chain(b.ps.as_deref())
+        .flat_map(|b| b.table_entries.iter())
+        .filter(|&&(s, _)| s == slot)
+        .map(|&(_, n)| n)
+        .max()
+}
+
 fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
     let mut count = floor;
     let Ok(slot) = u8::try_from(slot) else {
@@ -6002,7 +6062,7 @@ mod tests {
     #[test]
     fn translated_args_write_user_data_in_place_with_one_lookup_per_root_view() {
         use super::super::memory::{PoolInfo, PoolObserver};
-        use baremetal_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
         use baremetal_shader::RootType;
         let h = NativeHost::new(super::super::vertex_tests::Capture::default());
         let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
@@ -6017,6 +6077,7 @@ mod tests {
                 ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
                 ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
                 ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(4, QUAD_SAMPLE_MASK, RootType::Constants, 0),
                 ud(5, 0, RootType::Descriptor, 0),
                 ud(6, 0, RootType::Descriptor, 1),
                 ud(7, DISPATCH_THREADS, RootType::Constants, 1),
@@ -6038,10 +6099,10 @@ mod tests {
             heap_ranges: (0, 0),
         };
         ROOT_VIEWS.with(|n| n.set(0));
-        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], &mut p).unwrap();
+        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p).unwrap();
         assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
         let view = addr::pair_index(8, 1);
-        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0, 0x7000_0180, 0, 5]);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5]);
         assert_eq!(p.root.0, want.0);
     }
 

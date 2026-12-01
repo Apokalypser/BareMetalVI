@@ -660,8 +660,9 @@ pub struct MeshPipelineDesc<'a> {
 
 pub struct ColorTarget<'a, B: GraphicsBackend + ?Sized> {
     pub texture: &'a B::Texture,
-    /// `None` loads the previous contents.
-    pub clear: Option<[f32; 4]>,
+    /// `None` loads the previous contents. Doubles, as Metal's clear colour: one holds every
+    /// 32-bit integer exactly (an integer target's clear).
+    pub clear: Option<[f64; 4]>,
 }
 
 pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
@@ -722,6 +723,8 @@ pub struct DrawState {
     /// `RSSetScissorRects`: left, top, right, bottom (texels); clipped to the target.
     pub scissor: Option<[i32; 4]>,
     pub stencil_ref: u32,
+    /// Four single-sample coverage bits for each 2×2 pixel quad. `None` keeps every pixel.
+    pub quad_sample_mask: Option<u8>,
     pub blend_factor: [f32; 4],
 }
 
@@ -874,7 +877,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
         target: &'a B::Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &'a [ClearRect],
     },
 }
