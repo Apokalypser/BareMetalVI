@@ -82,6 +82,12 @@ fn step(hash: &str, kept: Option<usize>, key: usize) -> Step {
     }
 }
 
+/// `Reset` of the list at `key`: a main pass kept from it is forgotten, so a list made again at
+/// the same address cannot pair with it.
+pub(super) fn forget(key: usize) {
+    INPUTS.with_borrow_mut(|kept| kept.take_if(|k| k.0 == key).map(drop));
+}
+
 /// The upscaler constants root CBV 3 of `root` points at, as title memory holds them now.
 fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> {
     let Some(Some(Root::View(address))) = root.get(CONSTANTS) else {
@@ -226,6 +232,16 @@ mod tests {
         );
         assert_eq!(step(output, None, 1), Step::Nothing, "no main pass");
         assert_eq!(step("0123456789abcdef", Some(1), 1), Step::Nothing);
+    }
+
+    /// A reset list's kept main pass is forgotten; another list's is not.
+    #[test]
+    fn a_reset_forgets_the_lists_main_pass() {
+        INPUTS.set(Some((1, Vec::new())));
+        forget(2);
+        assert_eq!(INPUTS.with_borrow(|k| k.as_ref().map(|k| k.0)), Some(1));
+        forget(1);
+        assert!(INPUTS.with_borrow(Option::is_none));
     }
 
     #[test]
