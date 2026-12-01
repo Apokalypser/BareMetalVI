@@ -64,6 +64,36 @@ fn shader_stages(binding: &Binding) -> [Option<StageLayout<'_>>; 2] {
     [Some(stage(binding)), binding.ps.as_deref().map(stage)]
 }
 
+/// The pipeline metadata a list-local recorder can read under its list lock.
+#[cfg(target_os = "macos")]
+pub(super) struct Layout([Option<(usize, Box<[UserData]>)>; 2]);
+
+#[cfg(target_os = "macos")]
+impl Layout {
+    pub(super) fn publish(binding: &Binding) -> Option<Self> {
+        (mode() != Mode::Off).then(|| {
+            Self(
+                shader_stages(binding)
+                    .map(|stage| stage.map(|(dwords, words)| (dwords, words.into()))),
+            )
+        })
+    }
+
+    pub(super) fn capture<'a>(
+        &self,
+        input: impl Fn(u8) -> Option<Input<'a>>,
+        threads: [u32; 3],
+        quad_mask: Option<u8>,
+    ) -> Option<Arc<RecordedArgs>> {
+        let stages = self.0.each_ref().map(|stage| {
+            stage
+                .as_ref()
+                .map(|(dwords, words)| (*dwords, words.as_ref()))
+        });
+        RecordedArgs::from_stages(stages, input, threads, quad_mask)
+    }
+}
+
 pub struct RecordedArgs {
     pub(super) first: Option<Stage>,
     pub(super) fragment: Option<Stage>,
