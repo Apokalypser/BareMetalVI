@@ -55,6 +55,8 @@ metrics! {
     BakeHeldScanned => ("bake_held_scanned", Count),
     BakeHeldSkipped => ("bake_held_skipped", Count),
     BakeSkipMissed => ("bake_skip_missed", Count),
+    BakeMemoHits => ("bake_memo_hits", Count),
+    BakeMemoMissed => ("bake_memo_missed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
     HoldList => ("hold_list", Ms),
