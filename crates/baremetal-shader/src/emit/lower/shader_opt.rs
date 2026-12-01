@@ -10,8 +10,8 @@
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
 //!   `QuadReadLaneAt`s and four selects ([`Lower::quad_form_pick`]).
 //!
-//! Both read the same bytes and lanes as the lowering without the switch; only the number of
-//! operations changes. Other bits mean nothing yet.
+//! - **512, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
+//!   requests depth-before-shader and its inputs and outputs support that order.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -20,6 +20,7 @@ use crate::emit::bitcode::{Attr, Bin, V};
 pub(super) const WIDE_LOADS: u32 = 64;
 /// The bit of the quad swaps.
 pub(super) const QUAD_SWAP: u32 = 128;
+pub(super) const EARLY_DEPTH: u32 = 512;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

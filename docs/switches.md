@@ -341,7 +341,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_PROVE_DESCRIPTOR_RELAYS`](#baremetal_prove_descriptor_relays) | bool | on | number | kill switch | Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value |
 | `BAREMETAL_PROVE_MESH_SPILL_COPIES` | bool | on | number | kill switch | Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08) |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
-| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15) |
+| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | 64 wide loads, 128 quad swaps, 512 declared early depth (#23, #627, review by 2026-12-15) |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
 | `BAREMETAL_WARP` | bool | off | number | deprecated | Uses the D3D12 WARP software adapter instead of hardware (Windows host only) |
@@ -753,8 +753,9 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 |---|---|---|
 | 64 | The dwords of one console load (`s_buffer_load_dwordx2` to `x16` from a raw view, `global_load_dwordx2` to `x4`) are read by one `rawBufferLoad` for every four, where the offset is a constant whose bytes lie below 2^32. Elsewhere each dword is one call, as before. Each dword still comes from the next title page where it lies there (`tail_pick`). | 64bitMango `759c4d6b`, carried by the Halfwave fork line (0xjohnnydev/VIctory-macOS-halfwave50, `VICTORY_SHADER_OPT=64` in its launcher). |
 | 128 | A constant quad permutation in a pixel or mesh program (DPP `quad_perm`, `ds_swizzle_b32` in its quad mode or in a bit-mask mode that stays in the quad) is one quad operation when it is the identity (no read), a broadcast (one `QuadReadLaneAt`) or a swap across X, Y or the diagonal (one `QuadReadAcross*`). Other patterns keep the four `QuadReadLaneAt`s and selects. | notmytempo's `quad_pick` (credit ryriiiigh), carried by the same fork as `VICTORY_QUAD_SWAP=1`. |
+| 512 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. Guessed shaders and rasterizer-ordered views keep their ordinary path. | Halfwave's early-depth lowering, restricted to the declared order. |
 
-Both bits read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
+Bits 64 and 128 read the same bytes and the same lanes as the ordinary lowering. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
 ## How to judge it
 
