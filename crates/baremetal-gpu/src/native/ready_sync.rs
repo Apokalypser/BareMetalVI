@@ -1,10 +1,15 @@
-//! Reuse the ordered synchronization of confirmed raw constants within one ready piece.
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
-use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+use baremetal_metal::frame_time::{self, Metric};
 
 use super::host::ReadyDependencies;
 
 type Record = [u8; 12];
+pub(super) type MarkedSlots = Arc<HashMap<usize, Record>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -53,7 +58,7 @@ static RUN: std::sync::Mutex<Run> = std::sync::Mutex::new(Run {
 
 struct Segment {
     heap: u64,
-    marked: HashMap<usize, Record>,
+    marked: MarkedSlots,
     synced: HashMap<usize, ReadyDependencies>,
     checking: bool,
     full_scan: bool,
@@ -69,11 +74,7 @@ thread_local! {
 pub(super) struct Scope(Option<Segment>);
 
 impl Scope {
-    pub(super) fn begin(heap: u64, marked: HashMap<usize, Record>, frame: u64) -> Option<Self> {
-        let selected = mode();
-        if selected == Mode::Off {
-            return None;
-        }
+    pub(super) fn begin(heap: u64, marked: MarkedSlots, frame: u64) -> Option<Self> {
         let mut run = RUN.lock().unwrap_or_else(|error| error.into_inner());
         if run.disabled {
             return None;
@@ -82,12 +83,12 @@ impl Scope {
         Some(Self::enter(
             heap,
             marked,
-            selected == Mode::Check || full_scan,
+            mode() == Mode::Check || full_scan,
             full_scan,
         ))
     }
 
-    fn enter(heap: u64, marked: HashMap<usize, Record>, checking: bool, full_scan: bool) -> Self {
+    fn enter(heap: u64, marked: MarkedSlots, checking: bool, full_scan: bool) -> Self {
         Self(SEGMENT.replace(Some(Segment {
             heap,
             marked,
@@ -104,10 +105,12 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         let segment = SEGMENT.replace(self.0.take()).expect("live ready piece");
-        if segment.compared != 0 || segment.reused != 0 {
+        if segment.reused != 0 {
+            frame_time::count(Metric::DescriptorReadyReuses, segment.reused);
+        }
+        if segment.compared != 0 {
             tracing::info!(
                 compared = segment.compared,
-                reused = segment.reused,
                 differences = segment.differences,
                 audit = segment.full_scan,
                 "descriptor ready sync"
@@ -116,15 +119,18 @@ impl Drop for Scope {
     }
 }
 
+fn for_heap(heap: u64, condition: impl FnOnce(&Segment) -> bool) -> bool {
+    (cfg!(test) || mode() != Mode::Off)
+        && SEGMENT.with_borrow(|segment| {
+            segment
+                .as_ref()
+                .filter(|s| s.heap == heap)
+                .is_some_and(condition)
+        })
+}
+
 pub(super) fn active(heap: u64) -> bool {
-    if !cfg!(test) && mode() == Mode::Off {
-        return false;
-    }
-    SEGMENT.with_borrow(|segment| {
-        segment
-            .as_ref()
-            .is_some_and(|s| s.heap == heap && !s.marked.is_empty())
-    })
+    for_heap(heap, |segment| !segment.marked.is_empty())
 }
 
 pub(super) fn audit_reads() -> bool {
@@ -132,14 +138,7 @@ pub(super) fn audit_reads() -> bool {
 }
 
 pub(super) fn full_scan(heap: u64) -> bool {
-    if !cfg!(test) && mode() == Mode::Off {
-        return false;
-    }
-    SEGMENT.with_borrow(|segment| {
-        segment
-            .as_ref()
-            .is_some_and(|s| s.heap == heap && s.full_scan)
-    })
+    for_heap(heap, |segment| segment.full_scan)
 }
 
 pub(super) fn disable() {
@@ -149,8 +148,7 @@ pub(super) fn disable() {
     super::descriptor_stores::disarm();
     SEGMENT.with_borrow_mut(|segment| {
         if let Some(segment) = segment {
-            segment.marked.clear();
-            segment.synced.clear();
+            segment.marked = Arc::default();
         }
     });
 }
@@ -179,8 +177,7 @@ pub(super) fn completed(heap: u64, index: usize, record: Record, dependencies: R
     });
 }
 
-/// The caller always reads live bytes. Only an exact, already current constant can be
-/// reused. Changed records still go through the original reader and writer.
+/// Reuse requires an exact match to the live record and the dependencies.
 pub(super) fn current(
     index: usize,
     record: Record,
@@ -231,7 +228,7 @@ pub(super) fn current(
 }
 
 #[cfg(test)]
-pub(super) fn check_scope(heap: u64, marked: HashMap<usize, Record>) -> Scope {
+pub(super) fn check_scope(heap: u64, marked: MarkedSlots) -> Scope {
     Scope::enter(heap, marked, true, false)
 }
 
@@ -256,7 +253,7 @@ mod tests {
         };
         let mark = [7; 12];
         {
-            let _piece = Scope::enter(32, [(0, mark)].into(), false, false);
+            let _piece = Scope::enter(32, Arc::new([(0, mark)].into()), false, false);
             assert!(current(0, mark, dependencies, || true, || true));
             assert!(current(
                 0,
@@ -270,7 +267,7 @@ mod tests {
             assert!(current(0, mark, dependencies, || true, || true));
             assert!(!current(0, [8; 12], dependencies, || false, || true));
         }
-        let _piece = Scope::enter(32, [(0, mark)].into(), false, false);
+        let _piece = Scope::enter(32, Arc::new([(0, mark)].into()), false, false);
         assert!(!current(0, mark, dependencies, || false, || true));
     }
 

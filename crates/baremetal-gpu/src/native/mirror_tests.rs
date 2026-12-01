@@ -3556,28 +3556,42 @@ fn ready_descriptor_check_matches_ordered_metal_words_across_overlapping_tables(
     };
     host.memory().pool_created(&pool);
     host.memory().mapped(backing.alias as usize, backing.len, &pool, 0);
-    let mut slots = [0u64; 12];
+    let mut slots = [0u64; 16];
     let start = slots.as_mut_ptr() as u64;
-    let heap = host.heap(HeapKind::Resource, start, 3).unwrap();
+    let heap = host.heap(HeapKind::Resource, start, 4).unwrap();
     heap.records.set(crate::native::list::Records::Owned);
-    let handle = start + 32;
-    record(handle, View::Constant(backing.alias as u64, 256));
-    let _clean = host.clean_tables.begin(true);
-    let _scope = ready_sync::check_scope(start, [(1, record_at(handle))].into());
-    let binding = reading(2);
-    host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
-    let original = host.backend.argument_words(&heap.heap, 1).unwrap();
-    assert_eq!(original[2], 256);
-    host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
-    assert_eq!(ready_sync::check_counts(), (1, 0));
-    assert_eq!(host.backend.argument_words(&heap.heap, 1), Some(original));
+    let first = start + 32;
+    let second = start + 64;
+    record(first, View::Constant(backing.alias as u64, 256));
+    record(second, View::Constant(backing.alias as u64 + 512, 128));
+    let marks = Arc::new([(1, record_at(first)), (2, record_at(second))].into());
+    let binding = reading(3);
+    let mut compared = 0;
+    for piece in 0..3 {
+        let _clean = host.clean_tables.begin(true);
+        let _scope = ready_sync::check_scope(start, Arc::clone(&marks));
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        let first_words = host.backend.argument_words(&heap.heap, 1).unwrap();
+        let second_words = host.backend.argument_words(&heap.heap, 2).unwrap();
+        assert_eq!((first_words[2], second_words[2]), (256, 128));
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
+        assert_eq!(ready_sync::check_counts(), (2, 0));
+        assert_eq!(host.backend.argument_words(&heap.heap, 1), Some(first_words));
+        assert_eq!(host.backend.argument_words(&heap.heap, 2), Some(second_words));
+        compared += ready_sync::check_counts().0;
 
-    // A different live record stays ordered after an overlapping slot invalidation.
-    record(handle, View::Constant(backing.alias as u64 + 256, 64));
-    host.clean_tables.invalidate(start, 1, 2);
-    host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
-    let updated = host.backend.argument_words(&heap.heap, 1).unwrap();
-    assert_eq!((updated[0], updated[2]), (original[0] + 256, 64));
-    assert_eq!(ready_sync::check_counts(), (1, 0));
-    eprintln!("ready descriptor check compared=1 differences=0");
+        if piece == 2 {
+            // The old mark remains available. The changed live bytes must still take
+            // the ordered path, even after the previous table certified this slot.
+            record(first, View::Constant(backing.alias as u64 + 256, 64));
+            host.clean_tables.invalidate(start, 1, 2);
+            host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
+            let updated = host.backend.argument_words(&heap.heap, 1).unwrap();
+            assert_eq!((updated[0], updated[2]), (first_words[0] + 256, 64));
+            assert_eq!(ready_sync::check_counts(), (3, 0));
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 7);
+    eprintln!("ready descriptor check compared={compared} differences=0");
 }

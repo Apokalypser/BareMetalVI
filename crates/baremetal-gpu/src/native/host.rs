@@ -2977,7 +2977,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut views = None;
         let mut stamps = mirrored.cursor();
         #[cfg(target_os = "macos")]
-        let ready = super::ready_sync::active(heap.start);
+        let ready = !matches!(heap.records.get(), super::list::Records::Released)
+            && super::ready_sync::active(heap.start);
         for index in indices {
             let record = record_of(index);
             let mut ordered = || match stamps.get(index) {

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-use super::descriptor_stores::Source;
+use super::{descriptor_stores::Source, ready_sync::MarkedSlots};
 
 type Record = [u8; 12];
 
@@ -42,6 +42,7 @@ struct Heap {
     ambiguous: bool,
     marked: HashMap<usize, Mark>,
     observed: Arc<HashMap<usize, Record>>,
+    ready: MarkedSlots,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +85,7 @@ impl Audit {
                 heap.ambiguous = true;
                 heap.marked.clear();
                 heap.observed = Arc::default();
+                heap.ready = Arc::default();
                 ambiguous = true;
             }
         }
@@ -93,6 +95,7 @@ impl Audit {
             heap.ambiguous = true;
             heap.marked.clear();
             heap.observed = Arc::default();
+            heap.ready = Arc::default();
             return;
         }
         self.next_generation += 1;
@@ -107,6 +110,7 @@ impl Audit {
                 ambiguous,
                 marked: HashMap::new(),
                 observed: Arc::default(),
+                ready: Arc::default(),
             },
         );
     }
@@ -164,26 +168,29 @@ impl Audit {
         }
     }
 
-    fn apply_store_marks(&mut self) -> Option<(u64, HashMap<usize, Record>)> {
-        let (start, dirty) = super::descriptor_stores::take()?;
+    fn apply_store_marks(
+        &mut self,
+        start: u64,
+        dirty: impl IntoIterator<Item = (usize, Source)>,
+        retain: bool,
+    ) -> Option<MarkedSlots> {
         let heap = self.heaps.get_mut(&start).filter(|heap| !heap.ambiguous && heap.step == 32)?;
-        let mut marked = HashMap::new();
         for (index, source) in dirty.into_iter().filter(|&(index, _)| index < heap.count) {
             let mut record = [0; 12];
             let address = start + index as u64 * heap.step;
             if super::safe_read(address as *const u8, &mut record) {
-                heap.marked.insert(
-                    index,
-                    Mark {
-                        bytes: record,
-                        source: Some(source),
-                    },
-                );
-                marked.insert(index, record);
+                heap.marked.insert(index, Mark { bytes: record, source: Some(source) });
+                if retain {
+                    Arc::make_mut(&mut heap.ready).insert(index, record);
+                }
                 self.counts.reported_slots += 1;
+            } else if retain {
+                heap.marked.remove(&index);
+                Arc::make_mut(&mut heap.ready).remove(&index);
             }
         }
-        Some((start, marked))
+        // Coverage reads consume `marked`. Keep the bytes for later ready pieces.
+        retain.then(|| Arc::clone(&heap.ready))
     }
 
     fn observe(&mut self, start: u64, index: usize, record: Option<Record>) {
@@ -302,8 +309,9 @@ impl ReadySegment {
             return None;
         }
         let mut state = audit();
-        let marked = state.apply_store_marks();
-        let sync = marked.filter(|_| allow_reuse).and_then(|(heap, marked)| {
+        let retain = allow_reuse && super::ready_sync::mode() != super::ready_sync::Mode::Off;
+        let sync = super::descriptor_stores::take().and_then(|(heap, dirty)| {
+            let marked = state.apply_store_marks(heap, dirty, retain)?;
             super::ready_sync::Scope::begin(heap, marked, super::glue::presents())
         });
         let segment = (super::descriptor_stores::coverage_enabled()
@@ -459,6 +467,35 @@ pub(super) fn report(submission: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_marks_survive_empty_ready_boundaries_but_not_heap_reuse() {
+        let mut words = [0u32; 24];
+        words[..3].copy_from_slice(&[1, 2, 3]);
+        words[8..11].copy_from_slice(&[4, 5, 6]);
+        let start = words.as_mut_ptr() as u64;
+        let mut audit = Audit::default();
+        audit.add_heap(start, 32, 3);
+        let first = audit
+            .apply_store_marks(start, [(0, Source::Store), (1, Source::Copy)], true)
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        audit.observe(start, 0, Some(first[&0]));
+        audit.observe(start, 1, Some(first[&1]));
+        assert!(audit.heaps[&start].marked.is_empty());
+        let next = audit.apply_store_marks(start, [], true).unwrap();
+        assert!(Arc::ptr_eq(&first, &next));
+
+        words[0] = 7;
+        std::hint::black_box(&words);
+        let updated = audit.apply_store_marks(start, [(0, Source::Store)], true).unwrap();
+        assert_ne!(updated[&0], first[&0]);
+        assert_eq!(updated[&1], first[&1]);
+
+        audit.remove_heap(start);
+        audit.add_heap(start, 32, 3);
+        assert!(audit.apply_store_marks(start, [], true).unwrap().is_empty());
+    }
 
     #[test]
     fn counts_first_matched_and_uncovered_records_separately() {

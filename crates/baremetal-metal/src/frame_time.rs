@@ -73,6 +73,7 @@ metrics! {
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
     DescriptorUntoldSlots => ("descriptor_untold_slots", Count),
+    DescriptorReadyReuses => ("descriptor_ready_reuses", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
