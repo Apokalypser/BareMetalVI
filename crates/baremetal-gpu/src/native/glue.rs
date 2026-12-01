@@ -734,6 +734,9 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+/// Submission order, also held when an A/B phase changes at a present boundary.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -742,9 +745,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -2005,6 +2007,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
     });
+    let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
         Some(Ok(false)) => {
@@ -2014,7 +2017,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     super::textures::maybe_log_watch_trace(false);
-    frame_time::report();
+    super::ab::present(presented, &SUBMIT_ORDER);
 }
 
 /// Nanoseconds since the first present, at the last present.

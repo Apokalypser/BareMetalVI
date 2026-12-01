@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(key, cache_key("a", &options, env(&[])), "a variable the translator does not read");
         assert_ne!(key, cache_key("b", &options, env(&[])));
         assert_ne!(key, cache_key("a", &Options { no_if_convert: true, ..options }, env(&[])));
-        assert_ne!(key, cache_key("a", &options, env(&[("BAREMETAL_NO_LOCKSTEP", "1")])));
+        assert_ne!(key, cache_key("a", &options, env(&[("BAREMETAL_DEBUG_PS_RED", "1")])));
     }
 
     #[test]
