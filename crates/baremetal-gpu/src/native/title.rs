@@ -378,6 +378,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
+    /// the `sync_serial` they were last scanned for heap-drawn textures at (`BAREMETAL_BAKE_RESCAN_AGE`).
+    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -550,6 +553,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
+            held_scanned: std::collections::HashMap::new(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
