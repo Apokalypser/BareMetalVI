@@ -2,8 +2,8 @@
 //! dispatch hooks in #246. Metal applies the stand-in before later passes read the result.
 
 use super::glue::MetalList;
-use super::list::ComputePso;
-use baremetal_backend::resources::{AmbientConstants, AmbientStage};
+use super::list::{Cmd, ComputePso, Root};
+use baremetal_backend::resources::{AmbientConstants, AmbientStage, GraphicsBackend};
 use baremetal_metal::metal::Metal;
 use std::sync::OnceLock;
 
@@ -315,6 +315,19 @@ thread_local! {
     pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(super) fn list_local() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIST_LOCAL.with(std::cell::Cell::get) {
+        return on;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::AMBIENT_LIST_LOCAL)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LIST_LOCAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
     settings()?.role(stage, bytes, hash)
 }
@@ -340,10 +353,18 @@ pub(super) fn after(
     pso: Option<&ComputePso<Metal>>,
     empty_dispatch: bool,
 ) {
-    let Some(settings) = settings() else { return };
-    let Some(role) = crate::pipeline::ambient_role(l.pipeline as crate::object::This) else {
+    if settings().is_none() {
         return;
-    };
+    }
+    let role = crate::pipeline::ambient_role(l.pipeline as crate::object::This);
+    if let Some(request) = request(role, pso) {
+        l.list.ambient_after(request, previous_len, empty_dispatch);
+    }
+}
+
+pub(super) fn request(role: Option<Role>, pso: Option<&ComputePso<Metal>>) -> Option<Request> {
+    let role = role?;
+    let settings = settings()?;
     let (stage, override_binding, mut output, depth) = match role {
         Role::Resolve => (
             AmbientStage::Raise,
@@ -372,7 +393,7 @@ pub(super) fn after(
         Role::Sky => (AmbientStage::Sky, None, None, None),
     };
     if stage.is_sky() != pso.is_none() {
-        return;
+        return None;
     }
     if let Some(binding) = override_binding {
         let slot = match binding.table {
@@ -380,20 +401,30 @@ pub(super) fn after(
             Table::Sgpr(sgpr) => pso.and_then(|pso| super::ic_trace::table_slot(pso, sgpr)),
         };
         let Some(slot) = slot else {
-            return warn_missing(stage);
+            warn_missing(stage);
+            return None;
         };
         output = Some((slot, binding.entry));
     }
-    l.list.ambient_after(
-        Request {
-            stage,
-            output,
-            depth,
-            constants: settings.constants(stage),
-        },
-        previous_len,
-        empty_dispatch,
-    );
+    Some(Request { stage, output, depth, constants: settings.constants(stage) })
+}
+
+impl Request {
+    pub(super) fn compute<B: GraphicsBackend>(self, root: &[Option<Root<B>>]) -> Cmd<B> {
+        Cmd::Ambient { request: self, root: root.to_vec(), sky: None }
+    }
+
+    pub(super) fn after_command<B: GraphicsBackend>(self, cmd: &Cmd<B>) -> Option<Cmd<B>> {
+        match cmd {
+            Cmd::Draw { targets, .. } if self.stage.is_sky() => Some(Cmd::Ambient {
+                request: self,
+                root: Vec::new(),
+                sky: Some(targets.color.first()?.clone()),
+            }),
+            Cmd::Dispatch { root, .. } if !self.stage.is_sky() => Some(self.compute(root)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
