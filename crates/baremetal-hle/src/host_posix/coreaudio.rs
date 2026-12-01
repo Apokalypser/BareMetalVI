@@ -19,7 +19,7 @@ use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -33,9 +33,27 @@ pub trait Output: Send {}
 /// Opens an output of `channels` at `rate` that pulls frames from `render`.
 pub type Opener = fn(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>>;
 
-/// CoreAudio, or the silent clock if it cannot open or `BAREMETAL_MUTE` is on.
+#[repr(u8)]
+enum WindowMute {
+    Unmanaged,
+    Audible,
+    Muted,
+}
+
+static WINDOW_MUTE: AtomicU8 = AtomicU8::new(WindowMute::Unmanaged as u8);
+
+/// Set the windowed game's output mute before the title starts, or change it during playback.
+/// Keep the hardware queue open so the menu can restore audio without reopening streams.
+pub fn set_windowed_mute(muted: bool) {
+    let mode = if muted { WindowMute::Muted } else { WindowMute::Audible };
+    WINDOW_MUTE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// CoreAudio, or the silent clock if no device opens or a run without a window is muted.
 pub fn open_default(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>> {
-    if baremetal_core::switches::MUTE.on() {
+    if WINDOW_MUTE.load(Ordering::Relaxed) == WindowMute::Unmanaged as u8
+        && baremetal_core::switches::MUTE.on()
+    {
         return Ok(Box::new(Silent::open(rate, channels, render)));
     }
     match CoreAudio::open(rate, channels, render) {
@@ -275,6 +293,9 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
             drop(drop_after);
         }
 
+        if WINDOW_MUTE.load(Ordering::Relaxed) == WindowMute::Muted as u8 {
+            samples.fill(0.0);
+        }
         buffer.byte_size = ctx.bytes;
         let status = (ctx.enqueue)(queue, buffer, 0, std::ptr::null());
         // shortcut: runtime output failure is detected on enqueue, monitor queue state if a device can stop without another refill.
@@ -776,6 +797,34 @@ mod tests {
         cb(user, q, buf);
         // SAFETY: `buf` points into `m.buffers`'s `Vec<u8>` of `len * 4` bytes.
         unsafe { std::slice::from_raw_parts((*buf).data.cast::<f32>(), len).to_vec() }
+    }
+
+    #[test]
+    fn windowed_mute_silences_and_restores_output_without_interrupting_rendering() {
+        let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
+        lock_unpoisoned(&MOCK).reset();
+        let hub = Hub::new(MOCK_API);
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let rendered = pulls.clone();
+        let _stream = hub
+            .open(48_000, 2, Box::new(move |out| {
+                rendered.fetch_add(1, Ordering::Relaxed);
+                out.unwrap().fill(0.5);
+            }))
+            .ok()
+            .unwrap();
+
+        let previous = WINDOW_MUTE.load(Ordering::Relaxed);
+        set_windowed_mute(true);
+        let muted = pump_once();
+        set_windowed_mute(false);
+        let audible = pump_once();
+        WINDOW_MUTE.store(previous, Ordering::Relaxed);
+
+        assert!(muted.iter().all(|&sample| sample == 0.0));
+        assert!(audible.iter().all(|&sample| sample == 0.5));
+        assert_eq!(pulls.load(Ordering::Relaxed), 2);
+        assert_eq!(lock_unpoisoned(&MOCK).new_calls, 1);
     }
 
     #[test]

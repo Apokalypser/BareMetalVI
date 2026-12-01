@@ -99,8 +99,16 @@ pub fn run<T: Send + 'static>(
         Instant::now(),
         enabled,
     );
+    let silent_preference = SavedPreference::new(
+        std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH")
+            .map(|path| PathBuf::from(path).with_file_name("SilentMode")),
+        Instant::now(),
+        enabled,
+    );
+    let silent_mode = baremetal_core::env_flag(baremetal_core::switches::MUTE.name, silent_preference.saved);
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
+    baremetal_hle::posix::set_windowed_mute(silent_mode);
     let activity = WindowActivity::begin(baremetal_core::switches::NATIVE_NO_APPNAP.on());
     if engagement_menu.is_none() {
         baremetal_gpu::watch_first_window_drawable();
@@ -116,7 +124,7 @@ pub fn run<T: Send + 'static>(
         .context("starting the title")?;
     // SAFETY: as above.
     unsafe {
-        event_loop(&window, engagement_menu, frame_preference, || {
+        event_loop(&window, engagement_menu, frame_preference, silent_preference, silent_mode, || {
             done.lock().is_ok_and(|d| d.is_some())
         })
     };
@@ -191,6 +199,7 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         anyhow::ensure!(!app.is_null(), "no NSApplication");
+        let _: () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
         let _: Bool = msg_send![app, setActivationPolicy: 0isize]; // regular: a Dock icon and menu
         let menubar: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
@@ -200,13 +209,15 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let _: () = msg_send![&*menu, setTitle: &*NSString::from_str(app_name)];
         unsafe extern "C" {
-            fn bm_settings_add_menu_item(
-                menu: *const AnyObject,
+            fn bm_settings_install_menus(
+                menubar: *const AnyObject,
+                app_menu: *const AnyObject,
                 version: *const std::ffi::c_char,
                 revision: *const std::ffi::c_char,
             );
         }
-        bm_settings_add_menu_item(
+        bm_settings_install_menus(
+            &*menubar,
             &*menu,
             concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
             concat!(env!("BAREMETAL_GIT_COMMIT"), "\0").as_ptr().cast(),
@@ -733,6 +744,16 @@ struct FrameSample {
     worst_ms: f64,
 }
 
+impl FrameSample {
+    fn average_ms(&self) -> f64 {
+        self.fps.filter(|&fps| fps > 0.0).map_or(f64::NAN, |fps| 1000.0 / fps)
+    }
+
+    fn reported_worst_ms(&self) -> f64 {
+        if self.worst_ms > 0.0 { self.worst_ms } else { f64::NAN }
+    }
+}
+
 #[derive(Default)]
 struct FrameStats {
     since: Option<(std::time::Instant, u64)>,
@@ -796,10 +817,8 @@ fn title_text_for(
         Console::SeriesS => "Series S",
     };
     let fps = frame.and_then(|sample| sample.fps).unwrap_or(f64::NAN);
-    let avg_ms = if fps > 0.0 { 1000.0 / fps } else { f64::NAN };
-    let worst_ms = frame
-        .filter(|sample| sample.worst_ms > 0.0)
-        .map_or(f64::NAN, |sample| sample.worst_ms);
+    let avg_ms = frame.map_or(f64::NAN, FrameSample::average_ms);
+    let worst_ms = frame.map_or(f64::NAN, FrameSample::reported_worst_ms);
     let metric = |value: f64, precision: usize, suffix: &str| {
         if value.is_finite() {
             format!("{value:.precision$}{suffix}")
@@ -810,12 +829,17 @@ fn title_text_for(
     let activity = prewarm
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
+    let branch_suffix = if branch == "main" { String::new() } else { format!(" ({branch})") };
+    let vram = if prewarm.is_some() {
+        String::new()
+    } else {
+        format!(" / VRAM {}", metric(host.vram_gb, 1, " GB"))
+    };
     format!(
-        "{name} | {commit} ({branch}) | {model} | {activity} | {} avg / {} worst | RAM {} / VRAM {} | CPU {} / GPU {}",
+        "{name} | {commit}{branch_suffix} | {model} | {activity} | {} avg / {} worst | RAM {}{vram} | CPU {} / GPU {}",
         metric(avg_ms, 1, " ms"),
         metric(worst_ms, 1, " ms"),
         metric(host.ram_gb, 1, " GB"),
-        metric(host.vram_gb, 1, " GB"),
         metric(host.cpu_percent, 0, "%"),
         metric(host.gpu_percent, 0, "%"),
     )
@@ -949,11 +973,17 @@ unsafe extern "C" {
     fn bm_settings_take_hud_change() -> std::ffi::c_int;
     fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;
     fn bm_settings_set_hud_state(visible: std::ffi::c_int);
+    fn bm_settings_take_frame_time_change() -> std::ffi::c_int;
+    fn bm_settings_set_frame_time_state(visible: std::ffi::c_int);
+    fn bm_settings_take_silent_mode_change() -> std::ffi::c_int;
+    fn bm_settings_set_silent_mode_state(enabled: std::ffi::c_int);
     fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
     fn bm_stats_sample_host(layer: *mut AnyObject, stats: *mut HostStats);
     fn bm_stats_update(view: *mut AnyObject, fps: f64, host: *const HostStats);
     fn bm_stats_set_minimal(view: *mut AnyObject, minimal: std::ffi::c_int);
     fn bm_stats_set_position(view: *mut AnyObject, corner: std::ffi::c_int);
+    fn bm_frame_time_attach(window: *const AnyObject) -> *mut AnyObject;
+    fn bm_frame_time_update(view: *mut AnyObject, average_ms: f64, worst_ms: f64);
     fn bm_startup_loading_attach(window: *const AnyObject) -> *mut AnyObject;
     fn bm_startup_loading_set_hidden(view: *mut AnyObject, hidden: std::ffi::c_int);
 }
@@ -988,11 +1018,30 @@ unsafe fn set_hud_visible(
     }
 }
 
+unsafe fn set_frame_time_visible(
+    window: &AnyObject,
+    overlay: &mut Option<NonNull<AnyObject>>,
+    visible: bool,
+) {
+    // SAFETY: AppKit calls on the main thread with the live window and its retained overlay.
+    unsafe {
+        if visible && overlay.is_none() {
+            *overlay = NonNull::new(bm_frame_time_attach(window));
+        }
+        if let Some(view) = overlay {
+            let _: () = msg_send![view.as_ptr(), setHidden: Bool::new(!visible)];
+        }
+        bm_settings_set_frame_time_state(i32::from(visible));
+    }
+}
+
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(
     window: &AnyObject,
     mut engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
     mut frame_preference: SavedPreference<bool>,
+    mut silent_preference: SavedPreference<bool>,
+    mut silent_mode: bool,
     finished: impl Fn() -> bool,
 ) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
@@ -1017,14 +1066,25 @@ unsafe fn event_loop(
         now,
         HudCorner::from_preference,
     );
+    let mut frame_time_preference = SavedPreference::new(
+        hud_path.as_ref().map(|path| path.with_file_name("FrameTimeHUD")),
+        now,
+        enabled,
+    );
     let mut hud_preference = SavedPreference::new(hud_path, now, enabled);
     let mut hud_visible =
         baremetal_core::env_flag(baremetal_core::switches::STATS_HUD.name, hud_preference.saved);
     let mut hud_minimal = minimal_preference.saved;
     let mut hud_corner = corner_preference.saved;
     let mut hud = None;
+    let mut frame_time_overlay = None;
+    let mut frame_time_visible = frame_time_preference.saved;
     // SAFETY: the live window and its retained content view own the HUD throughout this loop.
     unsafe { set_hud_visible(window, &mut hud, hud_visible, hud_minimal, hud_corner) };
+    // SAFETY: the window owns the overlay for the same lifetime as the stats HUD.
+    unsafe { set_frame_time_visible(window, &mut frame_time_overlay, frame_time_visible) };
+    // SAFETY: the menu receives its initial checkmark on the AppKit thread.
+    unsafe { bm_settings_set_silent_mode_state(i32::from(silent_mode)) };
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
@@ -1066,6 +1126,21 @@ unsafe fn event_loop(
                     hud_corner = corner;
                     set_hud_visible(window, &mut hud, visible, minimal, corner);
                 }
+                let frame_time_change = hud_setting_change(bm_settings_take_frame_time_change());
+                if let Some(visible) = frame_time_preference.change(now, frame_time_change)
+                    && visible != frame_time_visible
+                {
+                    frame_time_visible = visible;
+                    set_frame_time_visible(window, &mut frame_time_overlay, visible);
+                }
+                let silent_change = hud_setting_change(bm_settings_take_silent_mode_change());
+                if let Some(enabled) = silent_preference.change(now, silent_change)
+                    && enabled != silent_mode
+                {
+                    silent_mode = enabled;
+                    baremetal_hle::posix::set_windowed_mute(enabled);
+                    bm_settings_set_silent_mode_state(i32::from(enabled));
+                }
                 let prewarm = crate::warm::PROGRESS.shown();
                 if let Some(sample) = stats.sample(now, baremetal_gpu::native::frame_stats) {
                     let host_update = if now >= next_host_sample {
@@ -1077,6 +1152,9 @@ unsafe fn event_loop(
                     };
                     if let (true, Some(view)) = (hud_visible, hud) {
                         bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0), host_update);
+                    }
+                    if let (true, Some(view)) = (frame_time_visible, frame_time_overlay) {
+                        bm_frame_time_update(view.as_ptr(), sample.average_ms(), sample.reported_worst_ms());
                     }
                     let title = live_title(Some(&sample), &host_stats, prewarm.as_ref().map(|(text, _)| text.as_str()));
                     let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
@@ -1211,6 +1289,8 @@ mod tests {
         use baremetal_hle::console::Console;
         let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
         let host = HostStats { ram_gb: 12.3, vram_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
+        let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, Some(&frame), &host, None);
+        assert_eq!(title.split(" | ").nth(1), Some("41d6563"));
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame), &host, None),
             "baremetal | 41d6563 (feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
@@ -1230,14 +1310,16 @@ mod tests {
     fn title_replaces_fps_with_prewarm_progress() {
         use baremetal_hle::console::Console;
         let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let host = HostStats { ram_gb: 12.3, vram_gb: 4.6, ..HostStats::UNAVAILABLE };
         for progress in ["Preparing shaders: 1 / 4", "Compiling compute pipelines: 1 / 2"] {
             let title = title_text_for(
                 "baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame),
-                &HostStats::UNAVAILABLE, Some(progress),
+                &host, Some(progress),
             );
             assert_eq!(title.split(" | ").nth(3), Some(progress));
             assert!(title.contains("33.3 ms avg / 50.0 ms worst"));
-            assert!(title.contains("RAM — / VRAM — | CPU — / GPU —"));
+            assert_eq!(title.split(" | ").nth(5), Some("RAM 12.3 GB"));
+            assert!(!title.contains("VRAM"));
         }
     }
 
