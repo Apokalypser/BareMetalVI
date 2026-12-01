@@ -5,7 +5,7 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use baremetal_backend::backend::{RootLayout, RootParam};
 use baremetal_backend::resources::{
@@ -26,10 +26,27 @@ pub struct PendingTyped {
     typed: Vec<u64>,
     explicit: Vec<u64>,
     explicit_count: usize,
+    /// The batch leaves typed candidates ordered even after their pending bits are drained.
+    batch_ordered: Option<BTreeSet<usize>>,
 }
 
 impl PendingTyped {
+    pub(super) fn new(track_batch: bool) -> Self {
+        Self { batch_ordered: track_batch.then(BTreeSet::new), ..Self::default() }
+    }
+
+    pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        self.batch_ordered.iter().flat_map(move |slots| slots.range(range.clone()).copied())
+    }
+
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
+        if let Some(slots) = &mut self.batch_ordered {
+            if is_typed {
+                slots.insert(index);
+            } else {
+                slots.remove(&index);
+            }
+        }
         let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
             return;
@@ -2452,6 +2469,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.targets.color
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn depth_target(&self) -> Option<&Rc<B::Texture>> {
+        self.state.targets.depth.as_ref()
+    }
+
     /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
     /// clear); folding it into the following draws' pass saves one pass per clear.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
@@ -2473,8 +2495,17 @@ impl<B: GraphicsBackend> NativeList<B> {
         color: [f32; 4],
         rects: &[ClearRect],
     ) {
+        self.clear_render_target_rects_exact(target, color.map(f64::from), rects);
+    }
+
+    pub fn clear_render_target_rects_exact(
+        &mut self,
+        target: &Rc<B::Texture>,
+        color: [f64; 4],
+        rects: &[ClearRect],
+    ) {
         self.cmds.push(Cmd::Clear {
-            color: Some((target.clone(), color.map(f64::from))),
+            color: Some((target.clone(), color)),
             depth: None,
             rects: Some(Rc::from(rects)),
         });
