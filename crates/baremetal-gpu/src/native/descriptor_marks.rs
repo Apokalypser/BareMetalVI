@@ -9,7 +9,15 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
+use super::descriptor_stores::Source;
+
 type Record = [u8; 12];
+
+#[derive(Clone, Copy)]
+struct Mark {
+    bytes: Record,
+    source: Option<Source>,
+}
 
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -33,7 +41,7 @@ struct Heap {
     end: u64,
     registrations: usize,
     ambiguous: bool,
-    marked: HashMap<usize, Record>,
+    marked: HashMap<usize, Mark>,
     observed: Arc<HashMap<usize, Record>>,
 }
 
@@ -53,6 +61,9 @@ struct Counts {
     unmarked: u64,
     mismatched: u64,
     unreadable: u64,
+    reported_slots: u64,
+    matched_stores: u64,
+    matched_copies: u64,
     predicted: u64,
     prediction_diffs: u64,
     prediction_fallbacks: u64,
@@ -144,7 +155,40 @@ impl Audit {
             return;
         };
         for (slot, record) in (slots.first..heap.count).zip(records) {
-            heap.marked.insert(slot, record);
+            heap.marked.insert(
+                slot,
+                Mark {
+                    bytes: record,
+                    source: None,
+                },
+            );
+        }
+    }
+
+    fn apply_store_marks(&mut self) {
+        let Some((start, dirty)) = super::descriptor_stores::take() else {
+            return;
+        };
+        let Some(heap) = self
+            .heaps
+            .get_mut(&start)
+            .filter(|heap| !heap.ambiguous && heap.step == 32)
+        else {
+            return;
+        };
+        for (index, source) in dirty.into_iter().filter(|&(index, _)| index < heap.count) {
+            let mut record = [0; 12];
+            let address = start + index as u64 * heap.step;
+            if super::safe_read(address as *const u8, &mut record) {
+                heap.marked.insert(
+                    index,
+                    Mark {
+                        bytes: record,
+                        source: Some(source),
+                    },
+                );
+                self.counts.reported_slots += 1;
+            }
         }
     }
 
@@ -171,7 +215,14 @@ impl Audit {
             Some(_) => {
                 self.counts.changed += 1;
                 match mark {
-                    Some(expected) if expected == record => self.counts.matched += 1,
+                    Some(expected) if expected.bytes == record => {
+                        self.counts.matched += 1;
+                        match expected.source {
+                            Some(Source::Store) => self.counts.matched_stores += 1,
+                            Some(Source::Copy) => self.counts.matched_copies += 1,
+                            None => {}
+                        }
+                    }
                     Some(_) => self.counts.mismatched += 1,
                     None => self.counts.unmarked += 1,
                 }
@@ -182,7 +233,7 @@ impl Audit {
 
 struct Prediction {
     generation: u64,
-    marks: HashMap<usize, Record>,
+    marks: HashMap<usize, Mark>,
     baseline: Arc<HashMap<usize, Record>>,
 }
 
@@ -218,6 +269,7 @@ impl Segment {
             prediction
                 .marks
                 .get(&index)
+                .map(|mark| &mark.bytes)
                 .or_else(|| prediction.baseline.get(&index))
         });
         match (expected, record) {
@@ -246,7 +298,11 @@ impl ReadySegment {
         if !enabled() {
             return None;
         }
-        let segment = Segment::capture(&audit());
+        let segment = {
+            let mut state = audit();
+            state.apply_store_marks();
+            Segment::capture(&state)
+        };
         Some(Self {
             previous: READY.replace(Some(segment)),
             _local: PhantomData,
@@ -375,8 +431,17 @@ pub(super) fn report(submission: u64) {
         let state = audit();
         let c = &state.counts;
         eprintln!(
-            "DESCRIPTOR_WRITE_MARKS submission={submission} observed={} first={} changed={} matched={} unmarked={} mismatched={} unreadable={}",
-            c.observed, c.first, c.changed, c.matched, c.unmarked, c.mismatched, c.unreadable
+            "DESCRIPTOR_WRITE_MARKS submission={submission} observed={} first={} changed={} matched={} unmarked={} mismatched={} unreadable={} reported_slots={} matched_stores={} matched_copies={}",
+            c.observed,
+            c.first,
+            c.changed,
+            c.matched,
+            c.unmarked,
+            c.mismatched,
+            c.unreadable,
+            c.reported_slots,
+            c.matched_stores,
+            c.matched_copies
         );
         eprintln!(
             "DESCRIPTOR_MARK_PREDICTION submission={submission} compared={} diffs={} fallbacks={} predicted_unreadable={}",
@@ -397,15 +462,27 @@ mod tests {
         audit.observe(0x1000, 0, Some([0; 12]));
         audit.observe(0x1000, 1, Some([0; 12]));
         audit.mark(slots, [[1; 12], [2; 12], [3; 12]]);
+        audit
+            .heaps
+            .get_mut(&0x1000)
+            .unwrap()
+            .marked
+            .get_mut(&0)
+            .unwrap()
+            .source = Some(Source::Store);
         audit.observe(0x1000, 0, Some([1; 12]));
         audit.observe(0x1000, 1, Some([4; 12]));
         audit.observe(0x1000, 0, Some([5; 12]));
         // The scan consumed the marks of the first two slots only.
-        assert_eq!(audit.heaps[&0x1000].marked.get(&2), Some(&[3; 12]));
+        assert_eq!(
+            audit.heaps[&0x1000].marked.get(&2).map(|mark| mark.bytes),
+            Some([3; 12])
+        );
         let c = audit.counts;
         assert_eq!((c.observed, c.first, c.changed), (5, 2, 3));
         assert_eq!((c.matched, c.mismatched, c.unmarked), (1, 1, 1));
         assert_eq!(c.untold(), 2);
+        assert_eq!((c.matched_stores, c.matched_copies), (1, 0));
     }
 
     #[test]

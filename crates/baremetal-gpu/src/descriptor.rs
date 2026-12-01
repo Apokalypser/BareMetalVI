@@ -1057,6 +1057,10 @@ pub(crate) extern "system" fn create_heap(
     if visible && result == crate::object::S_OK {
         let step = u64::from(increment(desc.kind).expect("valid shader-visible heap kind"));
         crate::native::descriptor_marks::add_heap(start, step, desc.count as usize);
+        if placed && desc.kind == VIEWS_KIND {
+            // SAFETY: a successful hand_out returned a live descriptor heap in out.
+            crate::native::descriptor_stores::adopt(unsafe { *out } as usize, start as usize, desc.count as usize);
+        }
     }
     result
 }
@@ -1096,6 +1100,7 @@ extern "system" fn release(this: This) -> u32 {
         #[cfg(target_os = "macos")]
         if let Some((start, ..)) = span(this) {
             if heap(this).desc.flags & SHADER_VISIBLE != 0 {
+                crate::native::descriptor_stores::release(this as usize);
                 crate::native::descriptor_marks::remove_heap(start);
             }
             crate::native::glue::heap_released(start);

@@ -405,6 +405,8 @@ super::switches! {
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
+    TRACE_DESCRIPTOR_STORE_PROFILE: String = "unset", Gpu, Diagnostic, Value,
+        "Reads a local six-site store signature profile for descriptor coverage checks (#537)", requires TRACE_DESCRIPTOR_WRITE_MARKS;
     TRACE_DESCRIPTOR_WRITE_MARKS: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "Checks descriptor API write coverage and ready-segment slot predictions in batch check mode (#537)", requires DESCRIPTOR_BATCH_SYNC;
     TRACE_DESCRIPTORS: Enum = "unset", Gpu, Diagnostic, Value,

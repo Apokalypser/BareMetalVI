@@ -40,6 +40,8 @@ pub mod cpu_kind;
 pub mod cpu_watch;
 #[cfg(target_os = "macos")]
 pub(crate) mod descriptor_marks;
+#[cfg(target_os = "macos")]
+pub mod descriptor_stores;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;

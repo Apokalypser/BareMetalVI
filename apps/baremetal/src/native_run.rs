@@ -262,6 +262,30 @@ pub fn run(
         image.info().image_base
     );
     // NativeImage is writable until bind() finalizes it. Nothing has run yet.
+    #[cfg(target_arch = "x86_64")]
+    if execute {
+        use baremetal_core::switches::{
+            DESCRIPTOR_BATCH_SYNC, TRACE_DESCRIPTOR_STORE_PROFILE, TRACE_DESCRIPTOR_WRITE_MARKS,
+        };
+        if DESCRIPTOR_BATCH_SYNC.var().as_deref() == Ok("check")
+            && TRACE_DESCRIPTOR_WRITE_MARKS.on()
+            && let Ok(profile) = TRACE_DESCRIPTOR_STORE_PROFILE.var()
+        {
+            use baremetal_gpu::native::descriptor_stores;
+            // SAFETY: the main image is writable, no guest thread has started, and
+            // the marker cell and its retained generations are process-wide.
+            let result = unsafe {
+                image.patch_descriptor_stores(Path::new(&profile), descriptor_stores::marks_cell())
+            };
+            match result {
+                Ok(()) => {
+                    descriptor_stores::installed();
+                    tracing::info!("descriptor store notifications installed");
+                }
+                Err(error) => tracing::warn!(%error, "descriptor store notifications disabled"),
+            }
+        }
+    }
     if let Some(resolution) = resolution {
         use baremetal_loader::resolution::{Patched, Site};
         if baremetal_core::switches::NO_HANG_WATCHDOG.on() {
