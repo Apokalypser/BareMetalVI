@@ -295,7 +295,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_VOLUME_UAV_RANGE` | bool | off | only 1 | experimental | 1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge) |
 | `BAREMETAL_WRITTEN_BEFORE_SYNC` | bool | off | number | experimental | Textures earlier dispatches wrote stop taking title memory before the next sync, not after it |
 
-## Metal backend (`baremetal-metal`) (25)
+## Metal backend (`baremetal-metal`) (26)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |

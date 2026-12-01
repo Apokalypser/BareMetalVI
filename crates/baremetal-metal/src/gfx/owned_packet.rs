@@ -850,6 +850,8 @@ mod tests {
         let fence = metal.create_fence(0).unwrap();
         let (source, at) = metal.host_buffer(4096).unwrap();
         let (target, target_at) = metal.host_buffer(4096).unwrap();
+        // SAFETY: the shared buffer is idle and its first 20 bytes are mapped.
+        unsafe { target_at.write_bytes(0, 20) };
         let passes = [
             Pass::Blit(vec![BlitOp::Fill {
                 dst: (&source, at.wrapping_add(8)),
