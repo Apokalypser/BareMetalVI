@@ -49,10 +49,10 @@ fn motion_stats_count_the_marker_apart() {
 #[test]
 fn the_phases_try_the_jitter_then_the_motion_then_the_jitter_again() {
     let render = [1280.0, 720.0];
-    let first = candidates(None, None, render);
+    let first = candidates([None, None], render);
     assert_eq!(first.len(), 4);
     assert!(first.iter().all(|c| c.1 == [0.0; 2]));
-    let then = candidates(Some([-1.0, 1.0]), None, render);
+    let then = candidates([Some([-1.0, 1.0]), None], render);
     assert_eq!(then.len(), POOL);
     assert!(then.iter().all(|c| c.0 == [-1.0, 1.0]));
     for scale in [
@@ -60,7 +60,7 @@ fn the_phases_try_the_jitter_then_the_motion_then_the_jitter_again() {
     ] {
         assert!(then.iter().any(|c| c.1 == scale), "{scale:?}");
     }
-    let last = candidates(Some([-1.0, 1.0]), Some([1.5; 2]), render);
+    let last = candidates([Some([-1.0, 1.0]), Some([1.5; 2])], render);
     assert_eq!(last.len(), 4);
     assert!(last.iter().all(|c| c.1 == [1.5; 2]));
     assert_eq!(last.iter().filter(|c| c.0 == [1.0, -1.0]).count(), 1);
@@ -198,7 +198,8 @@ fn the_check_fits_the_jitter_metalfx_needs() {
 
 /// With the host's encoder ordering (`Order`), in its one-fence mode and in its two-wave mode
 /// (`BAREMETAL_FENCE_ON_BARRIER=1`), the check's work is ordered after the encoders before it and
-/// orders the ones after it: the fence is marked updated, or the wave gets a fence.
+/// orders the ones after it: the fence is marked updated, or its fence is the wave the next
+/// encoders wait for.
 #[test]
 fn the_check_takes_part_in_the_encoder_order() {
     let Some(m) = crate::msc::test_resource(Metal::new()) else {
@@ -215,7 +216,15 @@ fn the_check_takes_part_in_the_encoder_order() {
             .expect("the check runs");
         match &order.single {
             Some((_, started)) => assert!(started.get(), "frame {n}: the fence is updated"),
-            None => assert_eq!(order.curr_wave.borrow().len(), 1, "frame {n}: the wave"),
+            // The check's fence ends its wave: every encoder after it waits for it, even one
+            // the title put no barrier before.
+            None => {
+                let waves = (
+                    order.prev_wave.borrow().len(),
+                    order.curr_wave.borrow().len(),
+                );
+                assert_eq!(waves, (1, 0), "frame {n}: the wave");
+            }
         }
         cb.commit();
         cb.waitUntilCompleted();
@@ -241,10 +250,14 @@ fn scalers_are_not_remade_while_their_work_is_in_flight() {
         texture(&m, Format::R32Uint, [128, 72], &[0; 128 * 72 * 4]),
     );
     let mut check = Check::default();
+    // The first frame's command buffer is committed but cannot run until the event is signalled.
+    let gate = m.dev.newSharedEvent().expect("shared event");
     let first = queue.0.commandBuffer().expect("command buffer");
+    first.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate), 1);
     check
         .encode(&m, &first, &pass(&m, 0, &output), None)
         .expect("the check runs");
+    first.commit();
     let second = queue.0.commandBuffer().expect("command buffer");
     check
         .encode(&m, &second, &pass(&m, 1, &larger), None)
@@ -252,9 +265,9 @@ fn scalers_are_not_remade_while_their_work_is_in_flight() {
     assert_eq!(
         check.desc.map(|d| d.output),
         Some(OUT),
-        "kept while the first is not run"
+        "kept while the first, committed, has not run"
     );
-    first.commit();
+    gate.setSignaledValue(1);
     first.waitUntilCompleted();
     check
         .encode(&m, &second, &pass(&m, 2, &larger), None)

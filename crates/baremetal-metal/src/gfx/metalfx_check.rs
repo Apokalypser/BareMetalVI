@@ -25,17 +25,13 @@ const MOTION_MARKER: f32 = -9999.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Mapping([f32; 2], [f32; 2]);
 
-/// The candidates of the phase the fits so far (`jitter`, `motion`) leave: four jitter signs
-/// with no motion; then with the jitter, motion scales in render pixels per unit (none, 0.5 to
-/// 2, the opposite sign, and UV: the render size `[w, h]`); then the four jitter signs again
-/// with the motion.
-fn candidates(
-    jitter: Option<[f32; 2]>,
-    motion: Option<[f32; 2]>,
-    [w, h]: [f32; 2],
-) -> Vec<Mapping> {
+/// The candidates of the phase the fits so far (the jitter, the motion) leave: four jitter
+/// signs with no motion; then with the jitter, motion scales in render pixels per unit (none,
+/// 0.5 to 2, the opposite sign, and UV: the render size `[w, h]`); then the four jitter signs
+/// again with the motion.
+fn candidates(fit: [Option<[f32; 2]>; 2], [w, h]: [f32; 2]) -> Vec<Mapping> {
     let signs = [[1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]];
-    match (jitter, motion) {
+    match (fit[0], fit[1]) {
         (Some(j), None) => [0.0, 0.5, 1.0, 1.5, 2.0, -1.0]
             .map(|s| [s, s])
             .into_iter()
@@ -55,9 +51,11 @@ const POOL: usize = 7;
 pub(crate) struct Check {
     frame: u64,
     desc: Option<TemporalDesc>,
-    /// Each candidate's scaler and output, and the command buffer they last encoded into.
+    /// Each candidate's scaler and output, the command buffers they encoded into that have not
+    /// run, and sizes and formats MetalFX made no scalers for (not tried again).
     pool: Vec<(TemporalScaler, RawTexture)>,
-    last: Option<Cb>,
+    flight: Vec<Cb>,
+    refused_desc: Option<TemporalDesc>,
     /// The candidates' mappings, each with its mean differences summed and their count.
     mappings: Vec<(Mapping, (f64, u32))>,
     /// Bumped when the mappings change: a copy of others is not counted.
@@ -66,8 +64,6 @@ pub(crate) struct Check {
     fitted: [Option<[f32; 2]>; 2],
     /// Frames since the last compare whose history was dropped.
     resets: u32,
-    /// Ordering MetalFX's work after the encoders before it and before those after it.
-    fence: Option<Retained<ProtocolObject<dyn MTLFence>>>,
     /// A compare's command buffer, generation and copies: FidelityFX's, the motion vectors',
     /// then each candidate's.
     pending: Option<(Cb, u64, Vec<RawBuffer>)>,
@@ -112,50 +108,53 @@ impl Check {
             auto_exposure: true,
         };
         self.frame += 1;
-        let generation = self.generation;
         if let Some((done, made, copies)) = self.pending.take_if(|p| p.0.status().0 >= 4)
             && done.status() == MTLCommandBufferStatus::Completed
-            && made == generation
+            && made == self.generation
         {
             self.report(&copies);
         }
+        self.flight.retain(|cb| cb.status().0 < 4);
         if self.desc != Some(desc) {
             // New sizes or formats: never make scalers while the old ones' work is in flight
-            // (the abort above); this frame goes unchecked until it has run.
-            if self.last.as_ref().is_some_and(|cb| cb.status().0 < 4) {
+            // (the abort above); these frames go unchecked until it has run.
+            if !self.flight.is_empty() || self.refused_desc == Some(desc) {
                 return Ok(());
             }
-            self.pool.clear();
-            self.last = None;
-            self.pool = (0..POOL)
-                .map(|_| {
-                    let scaler = TemporalScaler::new(&m.dev, desc)?;
-                    let output = private(m, desc.output, scaler.usage()[3])?;
-                    Ok((scaler, output))
-                })
-                .collect::<Result<_, String>>()?;
-            (self.desc, self.fence) = (Some(desc), m.dev.newFence());
+            (self.pool, self.desc) = (Vec::new(), None);
             self.mappings.clear();
+            let made = (0..POOL).map(|_| {
+                let scaler = TemporalScaler::new(&m.dev, desc)?;
+                let output = private(m, desc.output, scaler.usage()[3])?;
+                Ok((scaler, output))
+            });
+            match made.collect::<Result<_, String>>() {
+                Ok(pool) => (self.pool, self.desc) = (pool, Some(desc)),
+                Err(error) => return Err(error).inspect_err(|_| self.refused_desc = Some(desc)),
+            }
             tracing::info!(?desc, "metalfx check: MetalFX scalers made");
         }
         let fresh = self.mappings.is_empty();
         if fresh {
             let render = desc.input.map(|v| v as f32);
-            let next = candidates(self.fitted[0], self.fitted[1], render).into_iter();
+            let next = candidates(self.fitted, render).into_iter();
             self.mappings = next.take(POOL).map(|c| (c, (0.0, 0))).collect();
             self.generation += 1;
         }
         let reset = pass.reset || fresh;
         self.resets += u32::from(reset);
-        // MetalFX after the encoders before it (`Order`, through a blit that waits for them),
-        // and the encoders after it after MetalFX (the closing blit updates `Order`).
-        let fence = self.fence.as_deref().filter(|_| order.is_some());
-        if let (Some(order), Some(fence)) = (order, fence) {
+        // MetalFX after the encoders before it (`Order`, through a blit that waits for them,
+        // then a fence of this frame's own), and the encoders after it after MetalFX (the
+        // closing blit updates `Order`, which then starts a new wave).
+        let fence = order.and(m.dev.newFence());
+        if let (Some(order), Some(fence)) = (order, &fence) {
             let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
             order.wait_blit(&gate);
             gate.updateFence(fence);
             gate.end();
         }
+        let fence = fence.as_deref();
+        let mut encoded = Ok(());
         for ((scaler, output), (mapping, _)) in self.pool.iter().zip(&self.mappings) {
             let Mapping([jx, jy], motion_scale) = *mapping;
             let frame = TemporalFrame {
@@ -171,31 +170,35 @@ impl Check {
                 reset,
                 fence,
             };
-            scaler.encode(cb, &frame)?;
+            encoded = encoded.and_then(|()| scaler.encode(cb, &frame));
         }
-        self.last = Some(cb.retain());
-        let compare = self.frame.is_multiple_of(EVERY) && self.pending.is_none();
+        self.flight.push(cb.retain());
+        let compare = encoded.is_ok() && self.frame.is_multiple_of(EVERY) && self.pending.is_none();
         if !compare && order.is_none() {
-            return Ok(());
+            return encoded;
         }
+        // Order is updated even when an encode or a copy failed: the encoders after it wait.
         let blit = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
         if let (Some(order), Some(fence)) = (order, fence) {
             blit.waitForFence(fence);
             order.wait_blit(&blit);
         }
-        if compare {
-            let outputs = self.pool.iter().take(self.mappings.len()).map(|c| &c.1);
-            let copies = [fsr, motion].into_iter().chain(outputs);
-            let copies = copies
-                .map(|t| crop(m, &blit, t))
-                .collect::<Result<_, _>>()?;
-            self.pending = Some((cb.retain(), self.generation, copies));
-        }
+        let outputs = self.pool.iter().take(self.mappings.len()).map(|c| &c.1);
+        let copies = [fsr, motion].into_iter().chain(outputs).filter(|_| compare);
+        let copied = copies
+            .map(|t| crop(m, &blit, t))
+            .collect::<Result<Vec<_>, _>>();
         if let Some(order) = order {
             order.update_blit(&blit);
+            order.barrier();
         }
         blit.end();
-        Ok(())
+        match copied {
+            Ok(copies) if compare => self.pending = Some((cb.retain(), self.generation, copies)),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        encoded
     }
 
     /// Compares a finished copy and logs it; after each of the first two [`PHASES`] keeps the
