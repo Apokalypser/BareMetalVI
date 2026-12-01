@@ -54,6 +54,8 @@ metrics! {
     SyncNamedEnsure => ("sync_named_ensure", Ms),
     BakeHeldScanned => ("bake_held_scanned", Count),
     BakeHeldSkipped => ("bake_held_skipped", Count),
+    BakeHeldRevalidated => ("bake_held_revalidated", Count),
+    BakeHeldChanged => ("bake_held_changed", Count),
     BakeSkipMissed => ("bake_skip_missed", Count),
     BakeHeldMissedSegs => ("bake_held_missed_segs", Count),
     BakeMemoHits => ("bake_memo_hits", Count),
