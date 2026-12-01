@@ -221,8 +221,6 @@ super::switches! {
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Turns on device-removed breadcrumbs and page-fault data and names objects for it (Windows host only)";
-    D3D12_GBV: Bool = "off", Gpu, Deprecated, SetNotZero,
-        "Turns on GPU-based validation in the D3D12 debug layer (Windows host only)", requires D3D12_DEBUG;
     D3D12_WARP: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Creates the device on the WARP software adapter, so a wild shader access crashes here (Windows host only)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
