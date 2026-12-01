@@ -1115,9 +1115,24 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
     {
         return None;
     }
-    // A refused run goes page by page, which maps the pages before the refused one (#528).
+    // A refused run (a page not the title's, or two reservations) batches its longest accepted
+    // prefix, as page by page would map it; a prefix under 2 goes page by page (#528).
+    // Every prefix of an accepted range is accepted, so a binary search finds it.
+    let mut run = run;
     if !may_map(&physical, base, run * PAGE) {
-        return None;
+        let (mut accepted, mut refused) = (0, run);
+        while refused - accepted > 1 {
+            let mid = (accepted + refused) / 2;
+            if may_map(&physical, base, mid * PAGE) {
+                accepted = mid;
+            } else {
+                refused = mid;
+            }
+        }
+        if accepted < 2 {
+            return None;
+        }
+        run = accepted;
     }
     let first = first.clone();
     let slice_at = |k| Slice {
@@ -1405,13 +1420,18 @@ mod tests {
     /// A reservation of `n` 64 KiB pages, as titles make them for mapping (a region of ours, so
     /// physical pages may be mapped there).
     fn reserve(n: usize) -> *mut c_void {
+        reserve_at(std::ptr::null_mut(), n)
+    }
+
+    /// [`reserve`] at `base` (null if taken), or anywhere for a null `base`.
+    fn reserve_at(base: *mut c_void, n: usize) -> *mut c_void {
         use super::super::xmem::{PAGES_64K, XMemVirtualAlloc};
         #[cfg(windows)]
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE};
         #[cfg(not(windows))]
         use super::super::xmem_posix::{MEM_RESERVE, PAGE_READWRITE};
         XMemVirtualAlloc(
-            std::ptr::null_mut(),
+            base,
             n * PAGE,
             MEM_RESERVE | PAGES_64K,
             0,
@@ -1808,46 +1828,108 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn refused_scatter_run_keeps_the_successful_prefix() {
+        use super::super::xmem_posix::release_reservation;
         let pages = allocate(2);
-        // A free 64 KiB page followed directly by a host mapping that is not the title's.
-        // SAFETY: a fresh anonymous mapping of our own.
-        let host = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4 * PAGE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
+        // Unmaps what is left of the host mapping: around the hole, never in it.
+        let unmap_host = |host: *mut c_void, hole: *mut c_void| {
+            // SAFETY: the parts of our own mapping before and after the hole.
+            unsafe {
+                if hole != host {
+                    assert_eq!(libc::munmap(host, hole as usize - host as usize), 0);
+                }
+                let end = host as usize + 4 * PAGE;
+                assert_eq!(libc::munmap(at(hole, 1), end - at(hole, 1) as usize), 0);
+            }
         };
-        assert_ne!(host, libc::MAP_FAILED);
-        let free = (host as usize).next_multiple_of(PAGE) as *mut c_void;
-        // SAFETY: inside the mapping above; the page after it stays mapped.
-        unsafe {
-            assert_eq!(libc::munmap(free, PAGE), 0);
-            at(free, 1).cast::<u8>().write(0x5a);
-        }
-        assert!(view_at(&physical(), free as usize).is_none());
+        // A 64 KiB reservation of ours followed directly by a host mapping that is not the
+        // title's. The hole is reserved at once: another test may map there otherwise.
+        let (host, hole) = (0..8)
+            .find_map(|_| {
+                // SAFETY: a fresh anonymous mapping of our own.
+                let host = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4 * PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(host, libc::MAP_FAILED);
+                let hole = (host as usize).next_multiple_of(PAGE) as *mut c_void;
+                // SAFETY: inside the mapping above; the page after it stays mapped.
+                assert_eq!(unsafe { libc::munmap(hole, PAGE) }, 0);
+                if reserve_at(hole, 1) == hole {
+                    return Some((host, hole));
+                }
+                unmap_host(host, hole);
+                None
+            })
+            .expect("a reservation next to a host mapping");
+        // SAFETY: the host page after the hole is mapped read-write.
+        unsafe { at(hole, 1).cast::<u8>().write(0x5a) };
 
         // Both pages are consecutive slices of one pool at consecutive addresses: one batch.
-        let addresses = [free, at(free, 1)];
+        let addresses = [hole, at(hole, 1)];
         assert_eq!(
             XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages.as_ptr()),
             0
         );
-        assert!(mapped(free), "the page before the refused one is mapped");
-        assert!(view_at(&physical(), free as usize).is_some());
-        assert!(view_at(&physical(), at(free, 1) as usize).is_none());
+        assert!(mapped(hole), "the page before the refused one is mapped");
+        assert!(view_at(&physical(), hole as usize).is_some());
+        assert!(view_at(&physical(), at(hole, 1) as usize).is_none());
         // SAFETY: the host mapping is untouched.
-        assert_eq!(unsafe { at(free, 1).cast::<u8>().read() }, 0x5a);
+        assert_eq!(unsafe { at(hole, 1).cast::<u8>().read() }, 0x5a);
 
-        assert_eq!(XMemMapPhysicalPages(free, 1, std::ptr::null()), free);
+        assert_eq!(XMemMapPhysicalPages(hole, 1, std::ptr::null()), hole);
+        release_reservation(hole as usize);
+        unmap_host(host, hole);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
-        // SAFETY: the whole range is ours again (the cleared view is a no-access mapping).
+    }
+
+    /// A batched scatter run across two adjacent reservations maps both, one batch for each
+    /// (#528, was #499): one region must hold a run for it to be accepted whole.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scatter_runs_cross_adjacent_reservations() {
+        use super::super::xmem_posix::release_reservation;
+        let pages = allocate(4);
+        let (a, b) = (0..8)
+            .find_map(|_| {
+                let p = reserve(4);
+                release_reservation(p as usize);
+                let a = reserve_at(p, 2);
+                if a.is_null() {
+                    return None;
+                }
+                let b = reserve_at(at(p, 2), 2);
+                if b.is_null() {
+                    release_reservation(a as usize);
+                    return None;
+                }
+                Some((a, b))
+            })
+            .expect("two adjacent reservations");
+        let addresses = [0, 1, 2, 3].map(|k| at(a, k));
+        let before = MAPS.with(std::cell::Cell::get);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 4, pages.as_ptr()),
+            1
+        );
+        assert!(addresses.iter().all(|&p| mapped(p)));
+        assert_eq!(MAPS.with(std::cell::Cell::get) - before, 2);
+        // SAFETY: both views are mapped read-write; each shows its own page.
         unsafe {
-            assert_eq!(libc::munmap(host, 4 * PAGE), 0);
+            at(a, 3).cast::<u8>().write(7);
+            assert_eq!(at(b, 1).cast::<u8>().read(), 7);
         }
+
+        for p in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(p, 2, std::ptr::null()), p);
+            release_reservation(p as usize);
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     #[test]
