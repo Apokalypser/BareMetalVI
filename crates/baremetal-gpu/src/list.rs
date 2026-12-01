@@ -563,6 +563,8 @@ extern "system" fn list_release(this: This) -> u32 {
         // Its recording holds `Rc`s of the native host: dropped under the host's lock.
         // Uploads were moved out above so `Upload::drop` never runs under `TITLE`.
         #[cfg(target_os = "macos")]
+        crate::native::glue::forget_list(this);
+        #[cfg(target_os = "macos")]
         crate::native::glue::locked(|| {
             let recording = std::mem::take(&mut *list.native.lock().unwrap_or_else(|e| e.into_inner()));
             drop(recording);
