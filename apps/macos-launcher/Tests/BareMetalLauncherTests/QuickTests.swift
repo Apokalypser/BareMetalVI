@@ -19,3 +19,21 @@ final class QuickTests: XCTestCase {
         }
     }
 }
+
+final class ConsoleModelTests: XCTestCase {
+    func testSeriesXAvailabilityUsesPhysicalMemoryAndExactOverride() {
+        let gib: UInt64 = 1 << 30
+        XCTAssertTrue(ConsoleModel.seriesXUnavailable(physicalMemory: 18 * gib, override: nil))
+        XCTAssertTrue(ConsoleModel.seriesXUnavailable(physicalMemory: 18 * gib, override: "true"))
+        XCTAssertFalse(ConsoleModel.seriesXUnavailable(physicalMemory: 18 * gib, override: "1"))
+        XCTAssertFalse(ConsoleModel.seriesXUnavailable(physicalMemory: 24 * gib, override: nil))
+    }
+
+    func testLauncherLetsCurrentRuntimeResolveTheProfileAndProtectsLegacyBuilds() {
+        XCTAssertEqual(ConsoleModel.automatic.launchArgument(supportsMemoryPolicy: true, seriesXUnavailable: true), "automatic")
+        XCTAssertEqual(ConsoleModel.seriesX.launchArgument(supportsMemoryPolicy: true, seriesXUnavailable: true), "series-x")
+        XCTAssertEqual(ConsoleModel.seriesX.launchArgument(supportsMemoryPolicy: false, seriesXUnavailable: true), "series-s")
+        XCTAssertEqual(ConsoleModel.seriesX.launchArgument(supportsMemoryPolicy: false, seriesXUnavailable: false), "series-x")
+        XCTAssertNil(ConsoleModel.automatic.launchArgument(supportsMemoryPolicy: false, seriesXUnavailable: false))
+    }
+}

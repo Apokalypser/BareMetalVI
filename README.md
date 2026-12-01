@@ -88,6 +88,10 @@ You need:
 - Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
 - your own copy of the title's console files.
 
+On Macs with less than 24 GB of unified memory, the runtime uses Series S. Macs with 24 GB or more can use either profile.
+Automatic selects Series S below 32 GB and Series X from 32 GB up. Series S leaves more memory available for macOS on a 24 GB Mac.
+Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Series X request below 24 GB. See [#8](https://github.com/BareMetalVI/BareMetalVI/issues/8).
+
 **1. Build.**
 
 ```bash

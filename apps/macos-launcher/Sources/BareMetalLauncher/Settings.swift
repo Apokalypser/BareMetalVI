@@ -14,6 +14,20 @@ enum Runtime: String, Codable, CaseIterable, Identifiable {
 
 enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
     case automatic, seriesS = "series-s", seriesX = "series-x"
+    static let lowMemoryOverride = "BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY"
+    static let seriesXUnavailableReason = "Series X needs at least 24 GB of RAM."
+
+    static func seriesXUnavailable(physicalMemory: UInt64, override: String?) -> Bool {
+        physicalMemory < 24 * (1 << 30) && override != "1"
+    }
+
+    func launchArgument(supportsMemoryPolicy: Bool, seriesXUnavailable: Bool) -> String? {
+        if supportsMemoryPolicy { return rawValue }
+        // Older builds resolve Automatic in the script and do not enforce the minimum.
+        if seriesXUnavailable { return Self.seriesS.rawValue }
+        return self == .automatic ? nil : rawValue
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {
