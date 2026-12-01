@@ -125,7 +125,8 @@ impl Check {
             if self.last.as_ref().is_some_and(|cb| cb.status().0 < 4) {
                 return Ok(());
             }
-            (self.pool.clear(), self.last.take());
+            self.pool.clear();
+            self.last = None;
             self.pool = (0..POOL)
                 .map(|_| {
                     let scaler = TemporalScaler::new(&m.dev, desc)?;
