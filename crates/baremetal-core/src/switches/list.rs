@@ -193,8 +193,6 @@ super::switches! {
         "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
         "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
-    REMIRROR_SAME: String = "off", Gpu, Experimental, Value,
-        "1: a rewritten buffer record naming the range its entry shows only restamps; verify: counts misses";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
         "1: a buffer view's pool lookup and entry words are kept per ticket and pool generation; verify: counts misses";
     ENSURE_MEMO: String = "off", Gpu, Experimental, Value,

@@ -286,12 +286,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffer views answered from `entry_cache`, and verified answers that differed.
     entry_hits: Cell<u64>,
     entry_missed: Cell<u64>,
-    /// `BAREMETAL_REMIRROR_SAME`: off; `1` (a rewritten record naming the stamp's range only
-    /// restamps); `verify` (mirrors as ever and counts resolutions that differ).
-    same_mode: Cell<EntryMode>,
-    /// Quick buffer mirrors that found their entry's range unchanged, and verified ones that differed.
-    same_hits: Cell<u64>,
-    same_missed: Cell<u64>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -726,23 +720,6 @@ pub struct MirrorStamp {
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
     /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
     epoch: Cell<u64>,
-    /// `BAREMETAL_REMIRROR_SAME`: what a quick buffer mirror resolved the record to, so a new
-    /// record naming the same range at the same pool generation needs no second resolution.
-    quick: Option<QuickSame>,
-}
-
-/// A quick buffer view's decode and resolution, as [`NativeHost::mirror_quick`] wrote them to the
-/// entry. Pool buffer and pointer are kept as addresses: they are only compared, never followed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QuickSame {
-    addr: u64,
-    size: u32,
-    key: Option<usize>,
-    constant: bool,
-    words: Option<([u32; 8], u32)>,
-    buf: usize,
-    ptr: usize,
-    sig: Option<u64>,
 }
 
 impl Nothing {
@@ -804,13 +781,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }),
             entry_hits: Cell::new(0),
             entry_missed: Cell::new(0),
-            same_mode: Cell::new(match std::env::var("BAREMETAL_REMIRROR_SAME").as_deref() {
-                Ok("1") => EntryMode::On,
-                Ok("verify") => EntryMode::Verify,
-                _ => EntryMode::Off,
-            }),
-            same_hits: Cell::new(0),
-            same_missed: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
@@ -2550,7 +2520,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
-            quick: None,
         }
     }
 
@@ -3088,43 +3057,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             Quick::Buffer { addr, size, key, constant, words } => {
                 self.forget_released();
-                let same_mode = self.same_mode.get();
-                let resources = key.map(|key| (key, self.resource_version(key)));
-                // The entry already shows this range from this pool generation and resource
-                // version: everything below would write what is there, so only the stamp changes.
-                let kept = (same_mode != EntryMode::Off)
-                    .then(|| heap.mirrored.borrow().get(&index).and_then(|s| {
-                        s.quick.filter(|q| {
-                            s.memory == memory && s.resources == resources && q.addr == addr && q.size == size
-                                && q.key == key && q.constant == constant && q.words == words
-                        })
-                    }))
-                    .flatten();
-                if let Some(q) = kept {
-                    self.same_hits.set(self.same_hits.get() + 1);
-                    #[cfg(target_os = "macos")]
-                    if self.trace_mirrors { frame_time::count(Metric::RemirrorSameHits, 1); }
-                    if same_mode == EntryMode::On {
-                        heap.mark_mirrored(index, MirrorStamp {
-                            record, memory, fixed_null: false, resources, epoch: Cell::new(epoch), quick: Some(q),
-                        });
-                        self.count_quick(record, None, constant);
-                        return Some(Ok(true));
-                    }
-                }
                 let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
-                let same = QuickSame {
-                    addr, size, key, constant, words, buf: Rc::as_ptr(&buf) as usize, ptr: ptr as usize, sig,
-                };
-                if kept.is_some_and(|k| k != same) {
-                    let n = self.same_missed.get() + 1;
-                    self.same_missed.set(n);
-                    #[cfg(target_os = "macos")]
-                    frame_time::count(Metric::RemirrorSameMissed, 1);
-                    if n <= 64 || n.is_power_of_two() {
-                        tracing::warn!(missed = n, addr = format!("{addr:#x}"), size, "BAREMETAL_REMIRROR_SAME: an unchanged range resolved differently");
-                    }
-                }
                 // The stamp is replaced below: nothing between here and there can fail.
                 Self::forget_views(heap, index);
                 tables(words);
@@ -3143,9 +3076,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     record,
                     memory,
                     fixed_null: false,
-                    resources,
+                    resources: key.map(|key| (key, self.resource_version(key))),
                     epoch: Cell::new(epoch),
-                    quick: (same_mode != EntryMode::Off).then_some(same),
                 });
                 self.count_quick(record, None, constant);
                 Some(Ok(true))
