@@ -227,8 +227,7 @@ pub fn counts() -> (u64, u64) {
 /// the compiler), the entry's encoding (this file's text) and the
 /// translation settings: the loop limit, which a diagnostics build can
 /// change at run time, and the translator's environment switches
-/// (`baremetal_shader::emit::TRANSLATION_SWITCHES`: `BAREMETAL_DEBUG_*`,
-/// `BAREMETAL_NO_LOCKSTEP`).
+/// ([`baremetal_shader::emit::TRANSLATION_SWITCHES`]).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {

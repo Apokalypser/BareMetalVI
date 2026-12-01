@@ -63,7 +63,7 @@ pub(crate) fn signal_event(event: usize) {
 
 struct TitleGuard {
     guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
-    held: Option<std::time::Instant>,
+    held: Option<frame_time::LockTiming>,
     kind: Metric,
     /// Nanoseconds of `held` spent draining the queues, billed to their own counters, not `kind`.
     drained: u64,
@@ -84,11 +84,6 @@ impl TitleGuard {
             self.drained += ns;
             frame_time::count(if retired { Metric::DrainRetired } else { Metric::DrainDeferred }, ns);
         }
-    }
-
-    fn kind(mut self, kind: Metric) -> Self {
-        self.kind = kind;
-        self
     }
 
     fn may_reclaim_memory(&self) -> bool {
@@ -157,7 +152,7 @@ impl Drop for TitleGuard {
                 );
             }
         }
-        if let Some(held) = self.held {
+        if let Some(held) = self.held.take() {
             frame_time::lock_released(held, self.kind, self.drained);
         }
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
@@ -170,11 +165,11 @@ impl Drop for TitleGuard {
     }
 }
 
-fn lock() -> TitleGuard {
+fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther, drained: 0 };
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
+    let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
     guard.drain(false);
     guard
@@ -353,7 +348,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    let held = waiting.map(frame_time::lock_acquired);
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
     guard.drain(false);
@@ -362,7 +357,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
 
 #[cfg(test)]
 pub(super) fn lock_for_test() -> impl Drop {
-    lock()
+    lock(Metric::HoldOther)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -455,7 +450,7 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
 
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
+    let mut guard = lock(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
             return None;
@@ -540,7 +535,7 @@ fn start_timer() {
                     }
                 } else {
                     let asked = std::time::Instant::now();
-                    let mut guard = lock().kind(Metric::HoldTimer);
+                    let mut guard = lock(Metric::HoldTimer);
                     let got = std::time::Instant::now();
                     if let Some(t) = guard.as_mut() {
                         frame_time::count(Metric::TimerTicks, 1);
@@ -556,6 +551,12 @@ fn start_timer() {
 }
 
 fn refresh(t: &mut MetalTitle) {
+    // The 8 ms completion fallback is already slower than the periodic timer.
+    // Keep its retry cadence even when a submit has announced a handoff.
+    if !super::timer_wake::coalesce_pump()
+        || t.timer_should_pump(
+            !super::timer_wake::enabled() && super::timer_wake::SubmitHandoff::imminent(),
+        )
     {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
@@ -964,9 +965,6 @@ fn run_job(job: Job) {
         }
         Job::Present { queue, keys } => {
             present_now(queue, &keys);
-            if submit_worker().is_some() {
-                frame_time::report();
-            }
         }
         Job::Flush(done) => {
             let _ = done.send(());
@@ -1018,6 +1016,9 @@ impl Lists<'_> {
         }
     }
 }
+
+/// Submission order, also held when an A/B phase changes at a present boundary.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
@@ -1072,10 +1073,10 @@ fn apply_drew() {
 fn submit_now(queue: This, lists: &Lists) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
@@ -1115,7 +1116,7 @@ fn submit_now(queue: This, lists: &Lists) {
             // first submission of a frame takes a round of probes; the others sync what is already
             // known dirty or not loaded (`Title::take_probe_round`).
             let frame = crate::frame::current();
-            if let Some(w) = worker {
+            let jobs = if let Some(w) = worker {
                 let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
                 let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
@@ -1139,7 +1140,11 @@ fn submit_now(queue: This, lists: &Lists) {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
-            } else { t.sync_jobs() }
+            } else { t.sync_jobs() };
+            if jobs.is_empty() && probes.is_none() {
+                handoff.arm();
+            }
+            jobs
         })
         .unwrap_or_default();
         if worker.is_some() {
@@ -1169,6 +1174,7 @@ fn submit_now(queue: This, lists: &Lists) {
             });
         }
     }
+    handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
@@ -2353,14 +2359,10 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     super::exposure::presented();
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-    let queued = submit_worker().is_some();
     send(Job::Present { queue: queue as usize, keys });
     drop(present);
     super::textures::maybe_log_watch_trace(false);
-    // Queued, the frame is presented (and reported) by the submit thread.
-    if !queued {
-        frame_time::report();
-    }
+    // The frame line is written by `present_now` (`ab::present`), on the submit thread when queued.
 }
 
 fn present_now(queue: usize, keys: &[usize]) {
@@ -2370,6 +2372,7 @@ fn present_now(queue: usize, keys: &[usize]) {
         let _ = t.ensure_queue(queue);
         t.present(queue, keys)
     });
+    let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
         Some(Ok(false)) => {
@@ -2377,6 +2380,7 @@ fn present_now(queue: usize, keys: &[usize]) {
         }
         _ => {}
     }
+    super::ab::present(presented, &SUBMIT_ORDER);
 }
 
 /// Nanoseconds since the first present, at the last present.
@@ -2455,7 +2459,7 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
         return;
     }
     let returned = {
-        let mut guard = lock().kind(Metric::HoldResource);
+        let mut guard = lock(Metric::HoldResource);
         match guard.as_mut() {
             Some(t) => t.0.host.defer_or_return_memory(raw),
             None => Some(raw),
@@ -3067,7 +3071,7 @@ fn a_compiler_crash_spends_the_frame_budget() {
     }
     // The budget is the process's and every other test reads it under `TITLE`: hold it, and start
     // the frame here, so no test of theirs runs while this one has spent the budget.
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     whole_frame();
     let _whole = Whole;
     let before = frame_left_now();
@@ -4269,7 +4273,7 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
     assert!(!shader.native_ready());
 
     {
-        let _title = lock();
+        let _title = lock(Metric::HoldOther);
         *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
     }
     let translated = Cell::new(0);
@@ -6981,7 +6985,7 @@ pub(crate) fn with_spent_frame_budget<R>(f: impl FnOnce() -> R) -> R {
             *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
         }
     }
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     let _reset = Reset;
     spend_frame_budget();
     f()
@@ -7182,7 +7186,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // `HoldTimer`: a timer-kind lock must NEVER drop `RawMemory`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        let mut timer_guard = lock().kind(Metric::HoldTimer);
+        let mut timer_guard = lock(Metric::HoldTimer);
         let ready = timer_guard
             .as_mut()
             .is_some_and(|t| !super::host::has_live_own_wraps() || t.0.host.has_ready_memory_for_test());
@@ -7197,7 +7201,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // Now a title-thread lock (`HoldResource`) must reclaim and drop `raw` strictly after
     // releasing `TITLE`.
     {
-        let _title_guard = lock().kind(Metric::HoldResource);
+        let _title_guard = lock(Metric::HoldResource);
     }
     assert_eq!(
         drop_state.load(Ordering::Acquire),

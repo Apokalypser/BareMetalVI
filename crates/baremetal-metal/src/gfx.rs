@@ -11,6 +11,7 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -347,9 +348,7 @@ impl Heap {
     }
 
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
-        assert!(index < self.count);
-        // SAFETY: the checked slot is live; the descriptor writer excludes concurrent GPU use.
-        let words = unsafe { self.buf().contents().as_ptr().cast::<[u64; 3]>().add(index).read() };
+        let words = self.argument_words(index);
         let keep = match &self.dense {
             Some(dense) => dense.borrow().get(index).map(|(_, r, view)| Rc::new((r.clone(), view.cloned()))),
             None => self.refs.borrow().get(&index).cloned(),
@@ -1837,7 +1836,7 @@ impl ResourceBackend for Metal {
         let id = (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
         if let Some(dense) = heap.dense.as_ref().filter(|_| heap.fast_buffers) {
             assert!(index < heap.count);
-            let mut dense = dense.borrow_mut();
+            let dense = dense.borrow_mut();
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
             let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
@@ -1853,32 +1852,7 @@ impl ResourceBackend for Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::BufferFast, 1); }
                 return;
             }
-            // A fresh or different slot: an index and an increment when the heap already holds
-            // the buffer (the pool of every view into it); the Metal object is retained only the
-            // first time. Counts still describe every slot, and commit_set reconciles from them.
-            let made = Cell::new(false);
-            let change = dense.set(index, Some(id), || { made.set(true); allocation.retain() }, None);
-            heap.typed_views.set(dense.typed());
-            let retired_views = dense.retired_views();
-            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
-            drop(dense);
-            heap.note_entry(index, false, change.added || change.retired);
-            if heap.trace_mirrors && !made.get() { frame_time::count(Metric::BufferRetained, 1); }
-            if heap.set.is_some() {
-                if change.added || change.retired {
-                    heap.dirty.set(true);
-                }
-                if retired_views > 0 {
-                    heap.views_dirty.set(true);
-                }
-                if (change.retired || retired_views > 0) && full {
-                    if heap.dirty.get() {
-                        heap.commit_set(self);
-                    } else {
-                        heap.flush_retired_views(self);
-                    }
-                }
-            }
+            self.bind_dense_buffer(heap, index, allocation, id, dense);
             return;
         }
         if heap.fast_buffers {
@@ -1918,6 +1892,10 @@ impl ResourceBackend for Metal {
         } else { Rc::new((allocation.retain(), None)) };
         // IRDescriptorTableSetBuffer(entry, gpu, metadata = size & 0xffffffff).
         self.heap_entry(heap, index, words, Some(keep), kind, true);
+    }
+
+    fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
+        self.write_raw_batch(heap, entries);
     }
 
     fn write_typed_buffer(
@@ -2884,7 +2862,7 @@ impl GraphicsBackend for Metal {
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let timed = self
@@ -2895,9 +2873,9 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -2959,7 +2937,7 @@ impl GraphicsBackend for Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
@@ -3181,7 +3159,7 @@ impl Metal {
             d
         });
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let failed = {
@@ -3190,9 +3168,9 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -3243,7 +3221,7 @@ impl Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
