@@ -1,10 +1,11 @@
 //! `BAREMETAL_UPSCALER=9-check` (#745): MetalFX temporal upscaling beside the title's FidelityFX,
 //! on the inputs FidelityFX read, into textures of its own; the picture stays FidelityFX's.
 //! How the title's jitter and motion vectors map onto MetalFX's is measured, not guessed:
-//! candidate mappings run side by side, each with its own scaler and history. Every [`EVERY`]
-//! frames a centre crop of each candidate's output and of FidelityFX's is copied back and
-//! compared, and a `metalfx check` line gives each candidate's mean difference, the NaNs, and
-//! what the motion vectors hold.
+//! candidate mappings run side by side, each with its own scaler and history, in three phases
+//! (the jitter with no motion, the motion with that jitter, the jitter again with that motion).
+//! Every [`EVERY`] frames a centre crop of each candidate's output and of FidelityFX's is copied
+//! back and compared, and a `metalfx check` line gives each candidate's mean difference, the
+//! NaNs, the resets, and what the motion vectors hold.
 
 use super::*;
 use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
@@ -15,8 +16,8 @@ type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 /// Frames between compares.
 const EVERY: u64 = 64;
-/// Compares the jitter candidates get before the closest is kept.
-const JITTER_SNAPSHOTS: u32 = 8;
+/// Compares the first two phases get before their closest candidate is kept.
+const PHASES: [u32; 2] = [8, 14];
 /// The title clears motion vectors to -10000 where nothing wrote them (#745).
 const MOTION_MARKER: f32 = -9999.0;
 
@@ -24,19 +25,25 @@ const MOTION_MARKER: f32 = -9999.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Mapping([f32; 2], [f32; 2]);
 
-/// Four jitter mappings with no motion until one is `fitted`; then motion scales with it, in
-/// render pixels per unit: none, pixels with each sign on each axis, and UV (the render size
-/// `[w, h]`) with both signs.
-fn candidates(fitted: Option<[f32; 2]>, [w, h]: [f32; 2]) -> Vec<Mapping> {
+/// The candidates of the phase the fits so far (`jitter`, `motion`) leave: four jitter signs
+/// with no motion; then with the jitter, motion scales in render pixels per unit (none, 0.5 to
+/// 2, the opposite sign, and UV: the render size `[w, h]`); then the four jitter signs again
+/// with the motion.
+fn candidates(
+    jitter: Option<[f32; 2]>,
+    motion: Option<[f32; 2]>,
+    [w, h]: [f32; 2],
+) -> Vec<Mapping> {
     let signs = [[1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]];
-    let Some(j) = fitted else {
-        return signs.map(|j| Mapping(j, [0.0; 2])).to_vec();
-    };
-    let scales = [[0.0; 2]]
-        .into_iter()
-        .chain(signs)
-        .chain([[w, h], [-w, -h]]);
-    scales.map(|m| Mapping(j, m)).collect()
+    match (jitter, motion) {
+        (Some(j), None) => [0.0, 0.5, 1.0, 1.5, 2.0, -1.0]
+            .map(|s| [s, s])
+            .into_iter()
+            .chain([[w, h]])
+            .map(|m| Mapping(j, m))
+            .collect(),
+        (_, m) => signs.map(|j| Mapping(j, m.unwrap_or([0.0; 2]))).to_vec(),
+    }
 }
 
 /// Scalers made at the start: the candidates' mappings change in place, with a reset, as
@@ -48,13 +55,19 @@ const POOL: usize = 7;
 pub(crate) struct Check {
     frame: u64,
     desc: Option<TemporalDesc>,
-    /// Each candidate's scaler and output.
+    /// Each candidate's scaler and output, and the command buffer they last encoded into.
     pool: Vec<(TemporalScaler, RawTexture)>,
+    last: Option<Cb>,
     /// The candidates' mappings, each with its mean differences summed and their count.
     mappings: Vec<(Mapping, (f64, u32))>,
     /// Bumped when the mappings change: a copy of others is not counted.
     generation: u64,
-    fitted: Option<[f32; 2]>,
+    /// The jitter, then the motion fitted.
+    fitted: [Option<[f32; 2]>; 2],
+    /// Frames since the last compare whose history was dropped.
+    resets: u32,
+    /// Ordering MetalFX's work after the encoders before it and before those after it.
+    fence: Option<Retained<ProtocolObject<dyn MTLFence>>>,
     /// A compare's command buffer, generation and copies: FidelityFX's, the motion vectors',
     /// then each candidate's.
     pending: Option<(Cb, u64, Vec<RawBuffer>)>,
@@ -76,12 +89,6 @@ impl Metal {
             tracing::warn!(%error, "metalfx check: MetalFX could not run beside FidelityFX");
         }
     }
-}
-
-/// The fence ordering the command buffer's encoders (`Order`), once one has updated it.
-fn fence<'a>(order: Option<&'a Order<'_>>) -> Option<&'a ProtocolObject<dyn MTLFence>> {
-    let (fence, started) = order?.single.as_ref()?;
-    started.get().then_some(&**fence)
 }
 
 impl Check {
@@ -113,6 +120,12 @@ impl Check {
             self.report(&copies);
         }
         if self.desc != Some(desc) {
+            // New sizes or formats: never make scalers while the old ones' work is in flight
+            // (the abort above); this frame goes unchecked until it has run.
+            if self.last.as_ref().is_some_and(|cb| cb.status().0 < 4) {
+                return Ok(());
+            }
+            (self.pool.clear(), self.last.take());
             self.pool = (0..POOL)
                 .map(|_| {
                     let scaler = TemporalScaler::new(&m.dev, desc)?;
@@ -120,16 +133,27 @@ impl Check {
                     Ok((scaler, output))
                 })
                 .collect::<Result<_, String>>()?;
-            self.desc = Some(desc);
+            (self.desc, self.fence) = (Some(desc), m.dev.newFence());
             self.mappings.clear();
             tracing::info!(?desc, "metalfx check: MetalFX scalers made");
         }
         let fresh = self.mappings.is_empty();
         if fresh {
             let render = desc.input.map(|v| v as f32);
-            let next = candidates(self.fitted, render).into_iter().take(POOL);
-            self.mappings = next.map(|mapping| (mapping, (0.0, 0))).collect();
+            let next = candidates(self.fitted[0], self.fitted[1], render).into_iter();
+            self.mappings = next.take(POOL).map(|c| (c, (0.0, 0))).collect();
             self.generation += 1;
+        }
+        let reset = pass.reset || fresh;
+        self.resets += u32::from(reset);
+        // MetalFX after the encoders before it (`Order`, through a blit that waits for them),
+        // and the encoders after it after MetalFX (the closing blit updates `Order`).
+        let fence = self.fence.as_deref().filter(|_| order.is_some());
+        if let (Some(order), Some(fence)) = (order, fence) {
+            let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
+            order.wait_blit(&gate);
+            gate.updateFence(fence);
+            gate.end();
         }
         for ((scaler, output), (mapping, _)) in self.pool.iter().zip(&self.mappings) {
             let Mapping([jx, jy], motion_scale) = *mapping;
@@ -141,33 +165,40 @@ impl Check {
                 exposure: None,
                 jitter: [jx * pass.jitter[0], jy * pass.jitter[1]],
                 motion_scale,
+                // The title clears depth to 0, the far plane (#745, E1.1).
                 depth_reversed: true,
-                reset: pass.reset || fresh,
-                fence: fence(order),
+                reset,
+                fence,
             };
             scaler.encode(cb, &frame)?;
         }
-        if self.frame.is_multiple_of(EVERY) && self.pending.is_none() {
-            let blit = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
-            if let Some(f) = fence(order) {
-                blit.waitForFence(f);
-            }
+        self.last = Some(cb.retain());
+        let compare = self.frame.is_multiple_of(EVERY) && self.pending.is_none();
+        if !compare && order.is_none() {
+            return Ok(());
+        }
+        let blit = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
+        if let (Some(order), Some(fence)) = (order, fence) {
+            blit.waitForFence(fence);
+            order.wait_blit(&blit);
+        }
+        if compare {
             let outputs = self.pool.iter().take(self.mappings.len()).map(|c| &c.1);
-            let copies = [fsr, motion]
-                .into_iter()
-                .chain(outputs)
-                .map(|t| crop(m, &blit, t));
-            let copies = copies.collect::<Result<_, String>>()?;
-            if let Some((f, _)) = order.and_then(|o| o.single.as_ref()) {
-                blit.updateFence(f);
-            }
-            blit.end();
+            let copies = [fsr, motion].into_iter().chain(outputs);
+            let copies = copies
+                .map(|t| crop(m, &blit, t))
+                .collect::<Result<_, _>>()?;
             self.pending = Some((cb.retain(), self.generation, copies));
         }
+        if let Some(order) = order {
+            order.update_blit(&blit);
+        }
+        blit.end();
         Ok(())
     }
 
-    /// Compares a finished copy and logs it; after [`JITTER_SNAPSHOTS`] keeps the best jitter.
+    /// Compares a finished copy and logs it; after each of the first two [`PHASES`] keeps the
+    /// closest candidate's jitter, then its motion.
     fn report(&mut self, copies: &[RawBuffer]) {
         let fsr = words::<u32>(&copies[0]);
         let mut nans = 0;
@@ -184,20 +215,25 @@ impl Check {
             .min_by(|a, b| score(a).total_cmp(&score(b)))
             .map(|c| c.0);
         let mappings: Vec<_> = self.mappings.iter().map(|c| c.0).collect();
+        let resets = std::mem::take(&mut self.resets);
         tracing::info!(
             frame = self.frame,
-            fitted_jitter = ?self.fitted,
+            fitted = ?self.fitted,
             ?mappings,
             ?means,
             nans,
+            resets,
             ?best,
-            motion_marked_mean_max = ?motion_stats(words::<u16>(&copies[1])),
+            motion_marked_mean_max_far_near = ?motion_stats(words::<u16>(&copies[1])),
             "metalfx check"
         );
         let compares = self.mappings.first().map_or(0, |c| c.1.1);
-        if self.fitted.is_none() && compares >= JITTER_SNAPSHOTS {
-            self.fitted = best.map(|b| b.0);
-            tracing::info!(jitter = ?self.fitted, "metalfx check: jitter mapping fitted");
+        let phase = self.fitted.iter().position(Option::is_none);
+        if let (Some(p), Some(best)) = (phase, best)
+            && compares >= PHASES[p]
+        {
+            self.fitted[p] = Some([best.0, best.1][p]);
+            tracing::info!(fitted = ?self.fitted, "metalfx check: a mapping fitted");
             self.mappings.clear();
         }
     }
@@ -275,13 +311,13 @@ fn rgb9e5(w: u32) -> [f32; 3] {
 
 /// The mean difference of tone-mapped colours (`x / (1 + x)` a channel) between FidelityFX's
 /// R9G9B9E5 texels and MetalFX's RGBA16Float ones, and the MetalFX texels holding a NaN (left
-/// out of the mean).
+/// out of the mean, as is one holding an infinity).
 fn difference(fsr: &[u32], metalfx: &[u16]) -> (f64, u32) {
     let tone = |x: f32| f64::from(x.max(0.0) / (1.0 + x.max(0.0)));
     let (mut sum, mut n, mut nans) = (0.0, 0u64, 0);
     for (&f, m) in fsr.iter().zip(metalfx.chunks_exact(4)) {
         let (f, m) = (rgb9e5(f), [half(m[0]), half(m[1]), half(m[2])]);
-        if m.iter().any(|v| v.is_nan()) {
+        if m.iter().any(|v| !v.is_finite()) {
             nans += 1;
             continue;
         }
@@ -291,21 +327,26 @@ fn difference(fsr: &[u32], metalfx: &[u16]) -> (f64, u32) {
     (sum / n.max(1) as f64, nans)
 }
 
-/// What RG16Float motion vectors hold: the share of marked pixels, then of the others the mean
-/// absolute x and y and the largest absolute component.
-fn motion_stats(rg: &[u16]) -> (f32, [f32; 2], f32) {
-    let (mut marked, mut sum, mut max, mut n) = (0, [0f64; 2], 0f32, 0);
+/// What RG16Float motion vectors hold: the share of marked pixels; then of the others the mean
+/// absolute x and y, the largest absolute component, and the shares moving 32 to 1000 render
+/// pixels and under 4 (a vector too long for its pixel, as in #14, shows in the first).
+fn motion_stats(rg: &[u16]) -> (f32, [f32; 2], f32, f32, f32) {
+    let (mut marked, mut sum, mut max, mut n, mut far, mut near) = (0, [0f64; 2], 0f32, 0, 0, 0);
     for v in rg.chunks_exact(2) {
         let [x, y] = [half(v[0]), half(v[1])];
         if x <= MOTION_MARKER || y <= MOTION_MARKER {
             marked += 1;
             continue;
         }
+        let length = x.hypot(y);
+        far += u32::from((32.0..=1000.0).contains(&length));
+        near += u32::from(length < 4.0);
         sum = [sum[0] + f64::from(x.abs()), sum[1] + f64::from(y.abs())];
         (max, n) = (max.max(x.abs()).max(y.abs()), n + 1);
     }
     let mean = sum.map(|s| (s / f64::from(n.max(1))) as f32);
-    (marked as f32 / (marked + n).max(1) as f32, mean, max)
+    let share = |k: u32| k as f32 / (marked + n).max(1) as f32;
+    (share(marked), mean, max, share(far), share(near))
 }
 
 #[cfg(test)]
