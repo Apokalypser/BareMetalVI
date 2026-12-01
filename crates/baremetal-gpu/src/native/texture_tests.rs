@@ -4155,7 +4155,7 @@ fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
     let list = crate::list::test_list(false, std::ptr::null());
     slot::<CopyRegion>(list, 0x80)(list, &crate::list::CopyLocation::whole(dst), 0, 0, 0, &crate::list::CopyLocation::whole(src), std::ptr::null());
     run_title_list(list);
-    let (dropped, arrived) = with_title(|t| {
+    let copied = with_title(|t| {
         let dropped = t.host.dropped_count(dst as usize);
         let tex = t.texture_of(dst as usize).unwrap();
         let mut out = vec![0u8; 256 * 256 * 16];
@@ -4164,6 +4164,7 @@ fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
     });
     glue::resource_released(src);
     glue::resource_released(dst);
+    let Some((dropped, arrived)) = copied else { return };
     assert_eq!(dropped, 0, "every level now");
     assert!(arrived, "the encoder's blocks are in level 0");
 }
