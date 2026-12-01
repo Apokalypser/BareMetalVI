@@ -858,10 +858,10 @@ pub(crate) fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
 }
 
 /// The user-data dwords of a guessed graphics program (vertex, mesh or pixel) before its root
-/// parameters': user data 8 (s8 of a vertex or pixel program, s16 of a mesh program). Observed:
-/// every metadata record of the 18,697 guessed graphics containers with records in a corpus
-/// dumped with their root signatures sits at 8 plus the dwords of the parameters before its slot
-/// (`docs/native-host-2.md`, "Mesh programs that index the heap past the root constants").
+/// parameters': user data 8 (s8 of a vertex or pixel program, s16 of a mesh program). Guess
+/// (#11), observed: every metadata record of the 18,697 guessed graphics containers with records
+/// in a corpus dumped with their root signatures sits at 8 plus the dwords of the parameters
+/// before its slot.
 pub const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
 
 /// The heaps a guessed graphics program's root signature `blob` lets its shaders index
@@ -873,15 +873,15 @@ pub const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
 /// [`crate::emit::graphics::ps_user_sgprs`]); else, for a vertex or mesh program, they are taken
 /// to (at most 32).
 ///
-/// Guess, the graphics side of [`flagged_heaps`]. Observed on that corpus: every pixel program's
-/// user SGPR count (9,959) is 8 plus its root signature's parameter dwords plus one per flagged
-/// heap, and every heap inferred from its use (`hi == 0`; 20,962: 13,523 in pixel programs, 6,880
-/// in mesh programs, 559 in vertex programs) sits where this places it; no counterexample. A
-/// vertex or mesh program's own user SGPR count is not known (the register image words that
-/// matched it are copies of the pixel program's, which shares the root signature), so for those
-/// the placement rests on the heaps inferred from use alone. Every parameter in that corpus was
-/// visible to all stages: how the console lays out one visible to some stages only is not known,
-/// so such a root signature places nothing.
+/// Guess (#11), the graphics side of [`flagged_heaps`]. Observed on that corpus: every pixel
+/// program's user SGPR count (9,959) is 8 plus its root signature's parameter dwords plus one per
+/// flagged heap, and every heap inferred from its use (`hi == 0`; 20,962: 13,523 in pixel programs,
+/// 6,880 in mesh programs, 559 in vertex programs) sits where this places it; no counterexample. A
+/// vertex or mesh program's own user SGPR count is not known (the register image words that matched
+/// it are copies of the pixel program's, which shares the root signature), so for those the
+/// placement rests on the heaps inferred from use alone. Every parameter in that corpus was visible
+/// to all stages: how the console lays out one visible to some stages only is not known, so such a
+/// root signature places nothing.
 pub(crate) fn graphics_heaps(blob: &[u8], layout: &[RootParam], user_sgprs: Option<u8>) -> Vec<(u8, RootType)> {
     let (Some(flags), Some(params)) = (root_signature_flags(blob), root_parameters(blob)) else {
         return Vec::new();
