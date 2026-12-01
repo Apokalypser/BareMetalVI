@@ -147,7 +147,8 @@ enum Command {
         /// or stubbed, and exit without running the entry point.
         #[arg(long, conflicts_with = "execute")]
         list_imports: bool,
-        /// The console model the title sees. On a Mac, Automatic selects Series X at 32 GB or more.
+        /// The console model the title sees.
+        /// On a Mac, Automatic selects Series X with at least 32 GB of memory and 14 Apple GPU cores.
         #[arg(long, value_enum, default_value_t = ConsoleRequest::Automatic)]
         console: ConsoleRequest,
         /// macOS native host: no window; frames are presented to an offscreen layer.

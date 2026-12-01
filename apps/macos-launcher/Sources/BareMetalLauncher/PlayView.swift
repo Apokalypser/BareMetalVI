@@ -44,6 +44,8 @@ struct GeneralView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 ConsolePicker(selection: $settings.data.console)
                                     .labelsHidden().frame(maxWidth: 200)
+                                Text(model.automaticConsole.label)
+                                    .font(.caption).foregroundStyle(.secondary)
                                 if model.seriesXUnavailable {
                                     Text(ConsoleModel.seriesXUnavailableReason)
                                         .font(.caption).foregroundStyle(.secondary)

@@ -65,9 +65,15 @@ final class AppModel {
                                         override: effectiveSwitches[ConsoleModel.lowMemoryOverride])
     }
 
-    var consoleLaunchArgument: String? {
+    var automaticConsole: (console: ConsoleModel, label: String) {
+        ConsoleModel.automaticProfile(physicalMemory: ProcessInfo.processInfo.physicalMemory,
+                                      gpuCores: ConsoleModel.appleGPUCores)
+    }
+
+    var consoleLaunchArgument: String {
         let supportsMemoryPolicy = switches.contains { $0.name == ConsoleModel.lowMemoryOverride }
-        return settings.data.console.launchArgument(supportsMemoryPolicy: supportsMemoryPolicy,
+        return settings.data.console.launchArgument(automatic: automaticConsole.console,
+                                                    supportsMemoryPolicy: supportsMemoryPolicy,
                                                     seriesXUnavailable: seriesXUnavailable)
     }
 
