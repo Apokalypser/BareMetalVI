@@ -104,7 +104,8 @@ impl Check {
             depth: depth.pixelFormat(),
             motion: motion.pixelFormat(),
             output_format: MTLPixelFormat::RGBA16Float,
-            // FidelityFX measures its own exposure here (#745), so MetalFX does too.
+            // Auto exposure: MetalFX then zeroes a frame whose colour holds +Inf, as the title's does
+            // at times; #799 gives the check an exposure texture instead (#745).
             auto_exposure: true,
         };
         self.frame += 1;
