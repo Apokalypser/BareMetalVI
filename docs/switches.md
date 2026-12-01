@@ -316,7 +316,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |
 | `BAREMETAL_TRACE_ARCHIVE` | bool | off | number | diagnostic | Logs one line per pipeline archive writer round with what was added and what is left |
 | `BAREMETAL_TRACE_COMMITS` | bool | off | number | diagnostic | Logs each command buffer when committed (encoders, pipelines, counts) and when it completes |
-| `BAREMETAL_TRACE_FRAME_TIME` | bool | off | number | diagnostic | Accounts native host wall time per scope and logs a frame time breakdown |
+| `BAREMETAL_TRACE_FRAME_TIME` | bool | off | number | diagnostic | Accounts native host wall time per scope, including locked submit phases, and logs a frame time breakdown |
 | `BAREMETAL_TRACE_GATE` | bool | off | number | diagnostic | Records the largest dispatch record each gate let run or stopped and logs it once a second |
 | `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures; names keeps labels without encoder execution status |
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |

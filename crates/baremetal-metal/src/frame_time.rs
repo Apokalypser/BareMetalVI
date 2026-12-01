@@ -43,6 +43,10 @@ metrics! {
     LockMaxHold => ("lock_max_hold", Ms),
     HoldSubmit => ("hold_submit", Ms),
     HoldSync => ("hold_sync", Ms),
+    HoldBakeScan => ("hold_bake_scan", Ms),
+    HoldBuildSegments => ("hold_build_segments", Ms),
+    HoldSyncApply => ("hold_sync_apply", Ms),
+    HoldRefreshDue => ("hold_refresh_due", Ms),
     HoldTimer => ("hold_timer", Ms),
     HoldList => ("hold_list", Ms),
     HoldMirror => ("hold_mirror", Ms),
@@ -181,6 +185,15 @@ impl Counters {
         self.values[metric as usize].fetch_add(value, Relaxed);
     }
 
+    fn record_hold(&self, kind: Metric, total: u64, refresh: u64) {
+        self.add(Metric::LockHeld, total);
+        self.add(kind, total - refresh);
+        if refresh != 0 {
+            self.add(Metric::HoldRefreshDue, refresh);
+        }
+        self.max(Metric::LockMaxHold, total);
+    }
+
     fn max(&self, metric: Metric, value: u64) {
         self.values[metric as usize].fetch_max(value, Relaxed);
     }
@@ -295,12 +308,10 @@ pub fn lock_acquired(waiting: Instant) -> Instant {
     held
 }
 
-/// Called immediately before the TITLE guard unlocks.
-pub fn lock_released(held: Instant, kind: Metric) {
-    let ns = nanos(held.elapsed());
-    TOTAL.add(Metric::LockHeld, ns);
-    TOTAL.add(kind, ns);
-    TOTAL.max(Metric::LockMaxHold, ns);
+/// Called immediately before TITLE unlocks. Charge the deferred refresh to its own
+/// bucket while keeping it in the total and maximum duration of this lock acquisition.
+pub fn lock_released(held: Instant, kind: Metric, refresh: Duration) {
+    TOTAL.record_hold(kind, nanos(held.elapsed()), nanos(refresh));
 }
 
 /// Only called by an enabled completion handler. Metal timestamps are seconds in one
@@ -387,6 +398,19 @@ mod tests {
         assert!(line(Some(1), 5015, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=0 "));
         assert!(line(Some(1), 5016, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=1 "));
         assert!(line(Some(2), 16, 16).starts_with("frame time: wall=16.0 ab_phase=2 ab_settled=0 "));
+    }
+
+    #[test]
+    fn a_deferred_refresh_is_excluded_from_sync_but_kept_in_the_lock_total() {
+        let counters = Counters::new();
+        counters.record_hold(Metric::HoldSync, 7_000_000, 3_000_000);
+        counters.record_hold(Metric::HoldTimer, 2_000_000, 0);
+        let values = counters.snapshot().values;
+        assert_eq!(values[Metric::LockHeld as usize], 9_000_000);
+        assert_eq!(values[Metric::LockMaxHold as usize], 7_000_000);
+        assert_eq!(values[Metric::HoldSync as usize], 4_000_000);
+        assert_eq!(values[Metric::HoldTimer as usize], 2_000_000);
+        assert_eq!(values[Metric::HoldRefreshDue as usize], 3_000_000);
     }
 
     #[test]
