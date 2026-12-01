@@ -21496,6 +21496,8 @@ impl<'a> Lower<'a> {
                 } else {
                     None
                 };
+                let known = self.x.st.other.get(&arg).copied();
+                let agrees = |m| uniform || !self.mask_differs_on_edge(b, &phi.args, n, m);
                 let x = match (mask, self.vals.get(&arg)) {
                     (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     // Console flow: every lane arrives by the wave's edge, so data on it is the
@@ -21543,8 +21545,8 @@ impl<'a> Lower<'a> {
                     // SCC, a join that resolved): each lane's bit of it, unless another edge's
                     // mask may differ from it in the lanes of this one (`mask_differs_on_edge`).
                     (None, _)
-                        if let Some(&m) = self.x.st.other.get(&arg)
-                            && (uniform || !self.mask_differs_on_edge(b, &phi.args, n, m))
+                        if let Some(m) = known
+                            && agrees(m)
                             && !self.x.st.bools.support(m).iter().any(|a| {
                                 matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Quad(_))
                             }) =>
@@ -21553,7 +21555,9 @@ impl<'a> Lower<'a> {
                     }
                     // A mask spilled to VGPR lanes and read back, or a join of masks (VIctory-macOS
                     // 6f8fe556).
-                    (None, _) if let Some(r) = restored => r.map_err(|w| unsupported(offset, w))?,
+                    (None, _) if let Some(r) = restored && known.is_none_or(agrees) => {
+                        r.map_err(|w| unsupported(offset, w))?
+                    }
                     // As `no_mask_lane_on_edge`, through joins of masks (a region's mask its
                     // inner join made, the saved EXEC of an inner region): every mask they join
                     // is clear in the lanes of this edge.
@@ -21593,6 +21597,11 @@ impl<'a> Lower<'a> {
                         if !self.console_lanes
                             && let Some(all) = self.all_or_none(word, high.map(|h| h.args[n])) =>
                     {
+                        if self.x.native.stage == HwStage::Cs
+                            && !agrees(if all { Bool::TRUE } else { Bool::FALSE })
+                        {
+                            return Err(unsupported(offset, HOST_LANES));
+                        }
                         self.s.m.bool(all)
                     }
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
@@ -24073,7 +24082,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known gap: on the host's lanes a constant 0 or -1 is taken as every lane's bit unchecked"]
     fn a_skip_edge_constant_of_no_lane_is_not_the_bit_either() {
         let Err(crate::ShaderError::Unsupported { what, .. }) =
             lowers(&skip_edge_constant(0xBE86_0380, SAVED_EXEC, false), 1 << 7)
