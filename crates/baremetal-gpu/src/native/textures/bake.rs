@@ -23,7 +23,9 @@
 
 use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
-use crate::native::list::{Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex};
+use crate::native::list::{
+    Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex, TEXTURE_INDEX_SLOTS,
+};
 use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
@@ -132,27 +134,69 @@ fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
 
 fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
+    memory: &PoolTable,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
 ) -> Option<u64> {
+    if source.wide && !super::switch::on(super::switch::TABLE_TEXTURE_INDICES_FROM_VIEWS) {
+        return None;
+    }
     let root = |slot| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
-    let Root::Constants(words) = root(source.constants)? else { return None };
-    let Root::Table(table, start) = root(source.table)? else { return None };
-    if table.kind != HeapKind::Resource {
-        return None;
-    }
-    let entry = start.checked_add(source.entry as usize)?;
-    let view = crate::descriptor::view_record(host.entry_record(table, entry))?;
-    if !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
-        return None;
-    }
-    let (address, size) = host.view_buffer(&view)?;
-    let base = *words.get(source.dword as usize)? & source.mask;
+    // A bound table's buffer view (a constant buffer one only when `constant`, as a stage may
+    // read one as raw words): its title address and size.
+    let raw_view = |slot: u8, entry: u32, constant: bool| {
+        let Root::Table(table, start) = root(slot)? else { return None };
+        if table.kind != HeapKind::Resource {
+            return None;
+        }
+        let entry = start.checked_add(entry as usize)?;
+        match crate::descriptor::view_record(host.entry_record(table, entry))? {
+            View::Constant(address, size) if constant && address != 0 && size != 0 => Some((address, size)),
+            view @ (View::Shader(..) | View::Placed(false, ..)) => host.view_buffer(&view),
+            _ => None,
+        }
+    };
+    let base = match source.base_view {
+        None => {
+            let Root::Constants(words) = root(source.constants)? else { return None };
+            *words.get(source.dword as usize)?
+        }
+        // A dword of another raw view, in title memory (a character's per-figure block, #230).
+        Some((slot, entry)) => {
+            let (address, size) = raw_view(slot, entry, true)?;
+            let at = source.dword.checked_mul(4)?;
+            if at.checked_add(4)? > size {
+                return None;
+            }
+            let mut word = [0; 4];
+            if !read_title_bytes(memory, address.checked_add(u64::from(at))?, &mut word) {
+                return None;
+            }
+            u32::from_le_bytes(word)
+        }
+    } & source.mask;
+    let (address, size) = raw_view(source.table, source.entry, false)?;
     let offset = base.wrapping_add(source.byte_offset);
     if offset.checked_add(4)? > size {
         return None;
     }
     address.checked_add(u64::from(offset))
+}
+
+/// The title addresses of the index dwords `source` names for a draw: one, or one per material
+/// slot inside the view when its offset adds a slot stride (#230).
+fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
+    host: &crate::native::host::NativeHost<B>,
+    memory: &PoolTable,
+    source: StageTextureIndex,
+    roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+) -> impl Iterator<Item = u64> {
+    let slots = if source.stride == 0 { 1 } else { TEXTURE_INDEX_SLOTS };
+    (0..slots).map_while(move |slot| {
+        let byte_offset = source.byte_offset.wrapping_add(slot * source.stride);
+        let source = StageTextureIndex { byte_offset, ..source };
+        texture_index_address(host, memory, source, roots.clone())
+    })
 }
 
 fn texture_index(word: [u8; 4]) -> usize {
@@ -326,20 +370,19 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
             for source in texture_index_sources(b) {
-                let Some(address) = texture_index_address(&title.host, source.1, roots.clone()) else {
-                    continue;
-                };
-                if !seen_texture_words.insert((heap_start, address)) {
-                    continue;
-                }
-                let mut word = [0; 4];
-                if read_title_bytes(memory, address, &mut word) {
-                    let index = texture_index(word);
-                    if trace {
-                        title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
+                for address in texture_index_addresses(&title.host, memory, source.1, roots.clone()) {
+                    if !seen_texture_words.insert((heap_start, address)) {
+                        continue;
                     }
-                    if prepare && index < count && seen_indices.insert((heap_start, index)) {
-                        entry.1.push(index);
+                    let mut word = [0; 4];
+                    if read_title_bytes(memory, address, &mut word) {
+                        let index = texture_index(word);
+                        if trace {
+                            title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
+                        }
+                        if prepare && index < count && seen_indices.insert((heap_start, index)) {
+                            entry.1.push(index);
+                        }
                     }
                 }
             }
@@ -705,7 +748,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     if named && frame.is_multiple_of(17) {
                         let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?)));
                         for source in texture_index_sources(b) {
-                            if let Some(address) = texture_index_address(&self.host, source.1, roots.clone()) {
+                            for address in texture_index_addresses(&self.host, &memory, source.1, roots.clone()) {
                                 let mut word = [0; 4];
                                 if read_title_bytes(&memory, address, &mut word) {
                                     self.trace_table_texture_index(

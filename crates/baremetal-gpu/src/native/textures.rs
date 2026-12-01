@@ -98,13 +98,18 @@ pub(super) mod switch {
     /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose
     /// title textures are looked at once a frame.
     pub const PROBE_ONCE_A_FRAME: u32 = 1024;
-    const NAMES: [(&str, u32); 10] = [
+    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS=1` (experiment, #230): also follow texture
+    /// indices whose raw buffer offset is a dword of another raw table view (a character's
+    /// per-figure block offset), so their textures (metalness among them) are made before the draw.
+    pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 2048;
+    const NAMES: [(&str, u32); 11] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
         ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS", TABLE_TEXTURE_INDICES_FROM_VIEWS),
         ("BAREMETAL_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
