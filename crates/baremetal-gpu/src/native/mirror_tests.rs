@@ -3562,14 +3562,12 @@ fn ready_descriptor_check_matches_ordered_metal_words_across_overlapping_tables(
     heap.records.set(crate::native::list::Records::Owned);
     let handle = start + 32;
     record(handle, View::Constant(backing.alias as u64, 256));
-    assert!(host.mirror(handle).unwrap());
-    let original = host.backend.argument_words(&heap.heap, 1).unwrap();
-    assert_eq!(original[2], 256);
-
     let _clean = host.clean_tables.begin(true);
     let _scope = ready_sync::check_scope(start, [(1, record_at(handle))].into());
     let binding = reading(2);
     host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+    let original = host.backend.argument_words(&heap.heap, 1).unwrap();
+    assert_eq!(original[2], 256);
     host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
     assert_eq!(ready_sync::check_counts(), (1, 0));
     assert_eq!(host.backend.argument_words(&heap.heap, 1), Some(original));

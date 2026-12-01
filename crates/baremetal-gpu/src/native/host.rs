@@ -3687,6 +3687,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
+                if super::ready_sync::active(h.start)
+                    && matches!(kind, Quick::Buffer { constant: true, .. })
+                    && matches!(&quick_done, Some(Ok(true)))
+                    && dependencies == self.batch_dependencies()
+                {
+                    super::ready_sync::completed(h.start, index, record, dependencies);
+                }
+                #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.

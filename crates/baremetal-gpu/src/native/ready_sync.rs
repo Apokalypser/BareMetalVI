@@ -121,7 +121,9 @@ pub(super) fn active(heap: u64) -> bool {
         return false;
     }
     SEGMENT.with_borrow(|segment| {
-        segment.as_ref().is_some_and(|s| s.heap == heap && !s.marked.is_empty())
+        segment
+            .as_ref()
+            .is_some_and(|s| s.heap == heap && !s.marked.is_empty())
     })
 }
 
@@ -163,6 +165,16 @@ pub(super) fn invalidate(heap: u64, first: usize, end: usize) {
                     .synced
                     .retain(|index, _| !(first..end).contains(index));
             }
+        }
+    });
+}
+
+pub(super) fn completed(heap: u64, index: usize, record: Record, dependencies: ReadyDependencies) {
+    SEGMENT.with_borrow_mut(|segment| {
+        if let Some(segment) = segment.as_mut().filter(|s| s.heap == heap)
+            && segment.marked.get(&index) == Some(&record)
+        {
+            segment.synced.insert(index, dependencies);
         }
     });
 }
