@@ -167,6 +167,8 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
+        "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up again per command";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
