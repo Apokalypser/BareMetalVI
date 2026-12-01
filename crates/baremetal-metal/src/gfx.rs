@@ -2897,6 +2897,7 @@ impl GraphicsBackend for Metal {
             std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
+        let texture_readers = self.track_texture_readers();
         let timed = self
             .pass_timing
             .as_ref()
@@ -2905,6 +2906,9 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if let Some(readers) = &texture_readers {
+                readers.completed();
+            }
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     submission,
@@ -3194,12 +3198,16 @@ impl Metal {
             std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
+        let texture_readers = self.track_texture_readers();
         let failed = {
             let owed = std::sync::Arc::clone(&owed);
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if let Some(readers) = &texture_readers {
+                readers.completed();
+            }
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     submission,

@@ -1,4 +1,4 @@
-//! A paged staging ring for first uploads to freshly allocated sampled textures (#745).
+//! A paged staging ring for fresh sampled textures and fenced dirty rows (#745).
 //! Each page belongs to one command buffer until Metal reports completion or error.
 
 use crate::frame_time::{self, Metric};
@@ -6,7 +6,13 @@ use crate::gfx::{Encoding, Texture, mtl_texture_slices, transfer_need};
 use crate::metal::Metal;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::*;
+use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 
 const PAGES: usize = 4;
 const PAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -37,10 +43,46 @@ fn mode() -> Mode {
     })
 }
 
+/// Counts committed graphics work across all queues. Bindless resources can be read through
+/// any heap entry, so an empty count is the proof that a reused texture has no earlier reader.
+#[derive(Clone, Default)]
+pub struct TextureReaders(Arc<AtomicUsize>);
+
+impl TextureReaders {
+    fn start(&self) -> Self {
+        self.0.fetch_add(1, Ordering::Release);
+        self.clone()
+    }
+
+    pub(crate) fn completed(&self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn idle(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+
+    /// Wait once per submission outside TITLE. A reader can depend on future work, so the wait
+    /// is bounded. Staging rechecks the fence under TITLE before it admits any dirty rows.
+    pub fn wait_briefly(&self) {
+        const BUDGET: Duration = Duration::from_millis(1);
+        const INTERVAL: Duration = Duration::from_micros(100);
+        let started = Instant::now();
+        while !self.idle() {
+            let remaining = BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::sleep(remaining.min(INTERVAL));
+        }
+    }
+}
+
 /// The same subresource and host pitches the synchronous upload accepts.
 pub struct TextureUpload<'a> {
     pub mip: usize,
     pub slice: usize,
+    pub rows: Option<Range<usize>>,
     pub bytes: &'a [u8],
     pub row_pitch: usize,
     pub slice_pitch: usize,
@@ -52,6 +94,8 @@ struct Copy {
     mip: usize,
     slice: usize,
     size: MTLSize,
+    y: usize,
+    dirty: bool,
     offset: usize,
     len: usize,
     row: usize,
@@ -61,7 +105,11 @@ struct Copy {
 impl Copy {
     fn region(&self) -> MTLRegion {
         MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            origin: MTLOrigin {
+                x: 0,
+                y: self.y,
+                z: 0,
+            },
             size: self.size,
         }
     }
@@ -100,6 +148,9 @@ impl Copy {
         let expected = self.read(self.reference.as_ref()?);
         let matches = self.read(&self.texture) == expected;
         frame_time::count(Metric::UploadChecked, 1);
+        if self.dirty {
+            frame_time::count(Metric::UploadCheckedRows, 1);
+        }
         if !matches {
             frame_time::count(Metric::UploadDifferences, 1);
             tracing::error!(
@@ -198,6 +249,9 @@ impl Ring {
                 );
             }
             frame_time::count(Metric::UploadStagedBytes, copy.len as u64);
+            if copy.dirty {
+                frame_time::count(Metric::UploadStagedRowBytes, copy.len as u64);
+            }
             open.lease.end = copy.offset + copy.len - open.page * PAGE_BYTES;
             open.lease.copies.push(copy);
         }
@@ -212,6 +266,15 @@ impl Ring {
                     .sum::<usize>()) as u64,
         );
         true
+    }
+
+    fn has_texture(&self, texture: &MetalTexture) -> bool {
+        self.pages
+            .iter()
+            .flatten()
+            .chain(self.open.iter().map(|open| &open.lease))
+            .flat_map(|page| &page.copies)
+            .any(|copy| std::ptr::eq(&*copy.texture, texture))
     }
 
     fn open_page(&mut self, mode: Mode) -> bool {
@@ -318,20 +381,37 @@ fn plan(
     mut end: usize,
 ) -> Option<Vec<Copy>> {
     let tex = &texture.tex;
-    let (_, pixel_bytes) = texture.format.block();
+    let (block, pixel_bytes) = texture.format.block();
     let mut copies = Vec::with_capacity(uploads.len());
     for upload in uploads {
         let mip = upload.mip;
         if mip >= tex.mipmapLevelCount() || upload.slice >= mtl_texture_slices(tex) {
             return None;
         }
-        let [w, h, d] = [tex.width(), tex.height(), tex.depth()].map(|n| (n >> mip).max(1));
+        let [w, height, d] = [tex.width(), tex.height(), tex.depth()].map(|n| (n >> mip).max(1));
+        let (y, h) = if let Some(rows) = &upload.rows {
+            if tex.textureType() == MTLTextureType::Type3D
+                || rows.is_empty()
+                || rows.end > height
+                || !rows.start.is_multiple_of(block)
+                || (rows.end != height && !rows.end.is_multiple_of(block))
+            {
+                return None;
+            }
+            (rows.start, rows.len())
+        } else {
+            (0, height)
+        };
         let row = upload.row_pitch;
         let image = upload.slice_pitch;
-        let len = transfer_need(texture.format, [w, h, d], row, image, upload.bytes.len()).ok()?;
-        if !row.is_multiple_of(pixel_bytes) || !image.is_multiple_of(pixel_bytes) {
+        if row > PAGE_BYTES
+            || image > PAGE_BYTES
+            || !row.is_multiple_of(pixel_bytes)
+            || !image.is_multiple_of(pixel_bytes)
+        {
             return None;
         }
+        let len = transfer_need(texture.format, [w, h, d], row, image, upload.bytes.len()).ok()?;
         let offset = (page * PAGE_BYTES + end).next_multiple_of(pixel_bytes.max(4));
         end = offset.checked_add(len)?.checked_sub(page * PAGE_BYTES)?;
         if end > PAGE_BYTES {
@@ -347,6 +427,8 @@ fn plan(
                 height: h,
                 depth: d,
             },
+            y,
+            dirty: upload.rows.is_some(),
             offset,
             len,
             row,
@@ -391,12 +473,36 @@ impl Metal {
         mode() != Mode::Off
     }
 
-    /// A prior commit on any queue might have sampled an existing allocation through a
-    /// heap. Stage only root allocations made since the last possible GPU consumer.
+    pub fn texture_upload_readers(&self) -> Option<TextureReaders> {
+        self.texture_upload_ring_enabled()
+            .then(|| self.texture_readers.clone())
+    }
+
+    pub(crate) fn track_texture_readers(&self) -> Option<TextureReaders> {
+        self.texture_upload_ring_enabled()
+            .then(|| self.texture_readers.start())
+    }
+
+    /// New allocations have no earlier reader. Reused roots require completed graphics work.
     pub fn stage_texture_upload(&self, texture: &Texture, uploads: &[TextureUpload<'_>]) -> bool {
-        if texture.upload_birth != self.upload_birth(true)
-            || texture.upload_birth.is_none()
-            || uploads.is_empty()
+        self.stage_texture_upload_with_mode(texture, uploads, mode())
+    }
+
+    fn stage_texture_upload_with_mode(
+        &self,
+        texture: &Texture,
+        uploads: &[TextureUpload<'_>],
+        mode: Mode,
+    ) -> bool {
+        let Some(birth) = texture.upload_birth else {
+            return false;
+        };
+        let Some(first) = uploads.first() else {
+            return false;
+        };
+        let dirty = first.rows.is_some();
+        if mode == Mode::Off
+            || uploads.iter().any(|upload| upload.rows.is_some() != dirty)
             || matches!(
                 texture.tex.textureType(),
                 MTLTextureType::Type1D | MTLTextureType::Type1DArray
@@ -404,14 +510,26 @@ impl Metal {
         {
             return false;
         }
+        if dirty {
+            // Completion callbacks are the only writers that can reduce the reader fence.
+            // TITLE prevents another graphics commit until the ring takes ownership.
+            if !self.texture_readers.idle() {
+                return false;
+            }
+        } else if birth != self.texture_use_generation.get() {
+            return false;
+        }
         objc2::rc::autoreleasepool(|_| {
             let mut state = self.texture_upload_ring.borrow_mut();
             if state.is_none() {
                 *state = Ring::new(self);
             }
-            state
-                .as_mut()
-                .is_some_and(|ring| ring.stage(texture, uploads, mode()))
+            state.as_mut().is_some_and(|ring| {
+                // CPU fallback serializes a second update to the same root. This also keeps
+                // the check-mode comparison tied to the bytes written by this batch.
+                ring.retire(false, mode);
+                !ring.has_texture(&texture.tex) && ring.stage(texture, uploads, mode)
+            })
         })
     }
 
@@ -434,15 +552,7 @@ impl Metal {
             while let Some(parent) = root.parentTexture() {
                 root = parent;
             }
-            let copies = ring
-                .pages
-                .iter()
-                .flatten()
-                .chain(ring.open.iter().map(|open| &open.lease));
-            if !copies
-                .flat_map(|page| &page.copies)
-                .any(|copy| Retained::as_ptr(&copy.texture) == Retained::as_ptr(&root))
-            {
+            if !ring.has_texture(&root) {
                 return;
             }
         }
@@ -495,6 +605,96 @@ mod tests {
     }
 
     #[test]
+    fn dirty_rows_wait_for_readers_on_both_queues_and_match_replace_region() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        for (format, rows) in [(Format::Rgba8Unorm, 3..6), (Format::Bc1, 4..9)] {
+            let desc = TextureDesc {
+                dim: TexDim::D2Array,
+                depth_or_layers: 2,
+                ..TextureDesc::d2(format, 13, 9)
+            };
+            let mut texture = metal.create_texture(&desc).expect("texture");
+            let reference = metal.create_texture(&desc).expect("reference");
+            texture.upload_birth = Some(0);
+            // This is a reused texture. The fresh-allocation shortcut cannot admit it.
+            metal.texture_use_generation.set(1);
+            let block = format.block().0;
+            let row = format.row_bytes(desc.width);
+            let image = row * desc.height.div_ceil(block);
+            let original = vec![37; image];
+            for target in [&texture, &reference] {
+                for slice in 0..2 {
+                    metal.upload_texture(target, 0, slice, &original, row, image);
+                }
+            }
+            let len = row * rows.len().div_ceil(block);
+            let bytes: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            let upload = [TextureUpload {
+                mip: 0,
+                slice: 1,
+                rows: Some(rows.clone()),
+                bytes: &bytes,
+                row_pitch: row,
+                slice_pitch: len,
+            }];
+
+            let blocked_reader = || {
+                let queue = metal.dev.newCommandQueue().expect("reader queue");
+                let event = metal.dev.newSharedEvent().expect("reader event");
+                let cb = queue.commandBuffer().expect("reader command buffer");
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+                let readers = metal.texture_readers.start();
+                let completed =
+                    block2::RcBlock::new(move |_: NonNull<CommandBuffer>| readers.completed());
+                // SAFETY: Metal retains the handler and calls it on terminal completion.
+                unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
+                cb.commit();
+                (cb, event)
+            };
+            let (first, first_event) = blocked_reader();
+            let (second, second_event) = blocked_reader();
+            metal.texture_readers.wait_briefly();
+            let blocked_twice =
+                !metal.stage_texture_upload_with_mode(&texture, &upload, Mode::Check);
+            first_event.setSignaledValue(1);
+            first.waitUntilCompleted();
+            let blocked_once =
+                !metal.stage_texture_upload_with_mode(&texture, &upload, Mode::Check);
+            second_event.setSignaledValue(1);
+            second.waitUntilCompleted();
+            assert!(blocked_twice && blocked_once);
+            assert!(metal.stage_texture_upload_with_mode(&texture, &upload, Mode::Check));
+            metal.upload_texture_rows(&reference, (0, 1), rows, &bytes, row);
+            {
+                let mut state = metal.texture_upload_ring.borrow_mut();
+                let ring = state.as_mut().expect("staging ring");
+                let page = ring.open.as_ref().expect("open page").page;
+                ring.commit();
+                let lease = ring.pages[page].as_ref().expect("committed page");
+                lease.cb.waitUntilCompleted();
+                assert_eq!(
+                    lease.cb.status(),
+                    MTLCommandBufferStatus::Completed,
+                    "{:?}",
+                    lease.cb.error()
+                );
+                assert_eq!(lease.copies.len(), 1);
+                assert_eq!(lease.copies[0].check(), Some(true));
+                assert!(ring.retire(false, Mode::On));
+            }
+            for slice in 0..2 {
+                let mut actual = vec![0; image];
+                let mut expected = vec![0; image];
+                metal.read_texture(&texture, 0, slice, &mut actual, row, image);
+                metal.read_texture(&reference, 0, slice, &mut expected, row, image);
+                assert_eq!(actual, expected, "{format:?} slice {slice}");
+            }
+        }
+    }
+
+    #[test]
     fn blit_bytes_match_replace_region_for_mips_slices_and_compressed_blocks() {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
@@ -534,6 +734,7 @@ mod tests {
                 uploads.push(TextureUpload {
                     mip: *mip,
                     slice: *slice,
+                    rows: None,
                     bytes,
                     row_pitch: *row,
                     slice_pitch: *image,

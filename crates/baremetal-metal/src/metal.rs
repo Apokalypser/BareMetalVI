@@ -92,6 +92,7 @@ pub struct Metal {
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
     pub(crate) texture_use_generation: std::cell::Cell<u64>,
+    pub(crate) texture_readers: crate::texture_upload::TextureReaders,
     pub(crate) texture_upload_ring: std::cell::RefCell<Option<crate::texture_upload::Ring>>,
 }
 
@@ -600,6 +601,7 @@ impl Metal {
             default_depth,
             texbuf_window,
             texture_use_generation: Default::default(),
+            texture_readers: Default::default(),
             texture_upload_ring: Default::default(),
         })
     }

@@ -770,6 +770,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
+        let mut texture_readers = None;
         // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
         // a submission applies what the worker finished since the last one and hands it the next
         // round only when it is idle, so the title's submitting thread never waits for the reads.
@@ -777,6 +778,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            texture_readers = t.texture_upload_readers();
             take_dispatch_writes(t);
             if t.names_wanted() {
                 let segs = segments(t);
@@ -837,6 +839,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
+            if let Some(readers) = &texture_readers && prepared.has_dirty_rows() {
+                readers.wait_briefly();
+                texture_readers = None;
+            }
             with_title_kind(Metric::HoldSync, |t| t.sync_apply_ring(prepared));
         }
     }
