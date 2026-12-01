@@ -1115,8 +1115,9 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
     {
         return None;
     }
+    // A refused run goes page by page, which maps the pages before the refused one (#528).
     if !may_map(&physical, base, run * PAGE) {
-        return Some((run, false));
+        return None;
     }
     let first = first.clone();
     let slice_at = |k| Slice {
@@ -1800,6 +1801,53 @@ mod tests {
         assert!(mapped(a) && mapped(at(a, 2)));
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// A batched scatter run refused over host memory keeps the pages before the refused one,
+    /// as the page-by-page path does (#528, was #499).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_scatter_run_keeps_the_successful_prefix() {
+        let pages = allocate(2);
+        // A free 64 KiB page followed directly by a host mapping that is not the title's.
+        // SAFETY: a fresh anonymous mapping of our own.
+        let host = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4 * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(host, libc::MAP_FAILED);
+        let free = (host as usize).next_multiple_of(PAGE) as *mut c_void;
+        // SAFETY: inside the mapping above; the page after it stays mapped.
+        unsafe {
+            assert_eq!(libc::munmap(free, PAGE), 0);
+            at(free, 1).cast::<u8>().write(0x5a);
+        }
+        assert!(view_at(&physical(), free as usize).is_none());
+
+        // Both pages are consecutive slices of one pool at consecutive addresses: one batch.
+        let addresses = [free, at(free, 1)];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages.as_ptr()),
+            0
+        );
+        assert!(mapped(free), "the page before the refused one is mapped");
+        assert!(view_at(&physical(), free as usize).is_some());
+        assert!(view_at(&physical(), at(free, 1) as usize).is_none());
+        // SAFETY: the host mapping is untouched.
+        assert_eq!(unsafe { at(free, 1).cast::<u8>().read() }, 0x5a);
+
+        assert_eq!(XMemMapPhysicalPages(free, 1, std::ptr::null()), free);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        // SAFETY: the whole range is ours again (the cleared view is a no-access mapping).
+        unsafe {
+            assert_eq!(libc::munmap(host, 4 * PAGE), 0);
+        }
     }
 
     #[test]
