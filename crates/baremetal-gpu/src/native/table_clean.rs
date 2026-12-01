@@ -3,7 +3,7 @@
 use std::{cell::{Cell, RefCell}, collections::HashMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Dependencies {
+pub(crate) struct Dependencies {
     pub memory: u64,
     pub resources: u64,
     pub spans: u64,
@@ -63,6 +63,10 @@ impl CleanTables {
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+        #[cfg(target_os = "macos")]
+        if super::super::ready_sync::mode() != super::super::ready_sync::Mode::Off {
+            super::super::ready_sync::invalidate(heap, first, end);
+        }
         if self.active.get() {
             self.entries.borrow_mut().retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
         }

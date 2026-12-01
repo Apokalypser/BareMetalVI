@@ -211,6 +211,8 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[cfg(target_os = "macos")]
+pub(super) use table_clean::Dependencies as ReadyDependencies;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -2974,15 +2976,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let resources = self.resources.borrow();
         let mut views = None;
         let mut stamps = mirrored.cursor();
+        #[cfg(target_os = "macos")]
+        let ready = super::ready_sync::active(heap.start);
         for index in indices {
             let record = record_of(index);
-            let current = match stamps.get(index) {
+            let mut ordered = || match stamps.get(index) {
                 Some(stamp) => {
                     same_record(&stamp.record, &record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
                 None => same_record(&record, &[0; 12]),
             };
+            #[cfg(target_os = "macos")]
+            let current = if ready {
+                super::ready_sync::current(index, record, dependencies, ordered, || {
+                    let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    matches!(views.get(record), Ok(crate::descriptor::View::Constant(..)))
+                })
+            } else {
+                ordered()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let current = ordered();
             if !current
                 && pending.get(&index)
                     != Some(&(record, dependencies.memory, dependencies.resources))
@@ -3600,7 +3615,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            if live && self.clean_tables.contains(table, dependencies) {
+            #[cfg(target_os = "macos")]
+            let full_scan = super::ready_sync::full_scan(h.start);
+            #[cfg(not(target_os = "macos"))]
+            let full_scan = false;
+            if live && !full_scan && self.clean_tables.contains(table, dependencies) {
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -3651,6 +3670,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
             let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
+                #[cfg(target_os = "macos")]
+                if super::ready_sync::active(h.start) {
+                    super::ready_sync::invalidate(h.start, index, index + 1);
+                }
                 let handle = h.start + (index * step) as u64;
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
@@ -5306,7 +5329,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
         #[cfg(target_os = "macos")]
-        let descriptor_ready = super::descriptor_marks::ReadySegment::begin();
+        let descriptor_ready = super::descriptor_marks::ReadySegment::begin(
+            self.descriptor_batch != descriptor_batch::Mode::On,
+        );
         let mut batch_check = self.batch_tables(lists);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.

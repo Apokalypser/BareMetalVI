@@ -239,6 +239,8 @@ super::switches! {
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
         "1 batches raw descriptor writes per submission. check compares ordered sync (#537, expires 2026-12-15)";
+    DESCRIPTOR_READY_SYNC: Enum = "off", Gpu, Experimental, Value,
+        "1 reuses checked raw descriptor sync within a ready piece. check compares ordered sync (#537, expires 2026-12-15)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -406,7 +408,7 @@ super::switches! {
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
     TRACE_DESCRIPTOR_STORE_PROFILE: String = "unset", Gpu, Diagnostic, Value,
-        "Reads a local six-site store signature profile for descriptor coverage checks (#537)", requires TRACE_DESCRIPTOR_WRITE_MARKS;
+        "Reads a local six-site store signature profile for descriptor coverage or ready sync (#537)";
     TRACE_DESCRIPTOR_WRITE_MARKS: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "Checks descriptor API write coverage and ready-segment slot predictions in batch check mode (#537)", requires DESCRIPTOR_BATCH_SYNC;
     TRACE_DESCRIPTORS: Enum = "unset", Gpu, Diagnostic, Value,

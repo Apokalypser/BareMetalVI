@@ -108,6 +108,15 @@ impl Mapping {
     }
 }
 
+pub(super) fn coverage_enabled() -> bool {
+    use baremetal_core::switches::{DESCRIPTOR_BATCH_SYNC, TRACE_DESCRIPTOR_WRITE_MARKS};
+    DESCRIPTOR_BATCH_SYNC.var().as_deref() == Ok("check") && TRACE_DESCRIPTOR_WRITE_MARKS.on()
+}
+
+pub fn profile_enabled() -> bool {
+    coverage_enabled() || super::ready_sync::mode() != super::ready_sync::Mode::Off
+}
+
 #[cfg(target_arch = "x86_64")]
 pub fn marks_cell() -> usize {
     ptr::from_ref(&HEADER) as usize

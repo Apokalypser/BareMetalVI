@@ -3537,3 +3537,49 @@ fn a_dispatch_notes_a_neighbour_view_its_shader_does_not_declare() {
     }
     drop(slots);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ready_descriptor_check_matches_ordered_metal_words_across_overlapping_tables() {
+    use super::super::ready_sync;
+    use crate::descriptor::{View, record};
+    use baremetal_metal::{mem::Alias, metal::Metal};
+
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
+    let host = NativeHost::new(metal);
+    let backing = Alias::new(65536).unwrap();
+    let pool = PoolInfo {
+        id: 1,
+        base: backing.primary as usize,
+        len: backing.len,
+        memory_entry: None,
+    };
+    host.memory().pool_created(&pool);
+    host.memory().mapped(backing.alias as usize, backing.len, &pool, 0);
+    let mut slots = [0u64; 12];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = host.heap(HeapKind::Resource, start, 3).unwrap();
+    heap.records.set(crate::native::list::Records::Owned);
+    let handle = start + 32;
+    record(handle, View::Constant(backing.alias as u64, 256));
+    assert!(host.mirror(handle).unwrap());
+    let original = host.backend.argument_words(&heap.heap, 1).unwrap();
+    assert_eq!(original[2], 256);
+
+    let _clean = host.clean_tables.begin(true);
+    let _scope = ready_sync::check_scope(start, [(1, record_at(handle))].into());
+    let binding = reading(2);
+    host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+    host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
+    assert_eq!(ready_sync::check_counts(), (1, 0));
+    assert_eq!(host.backend.argument_words(&heap.heap, 1), Some(original));
+
+    // A different live record stays ordered after an overlapping slot invalidation.
+    record(handle, View::Constant(backing.alias as u64 + 256, 64));
+    host.clean_tables.invalidate(start, 1, 2);
+    host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding));
+    let updated = host.backend.argument_words(&heap.heap, 1).unwrap();
+    assert_eq!((updated[0], updated[2]), (original[0] + 256, 64));
+    assert_eq!(ready_sync::check_counts(), (1, 0));
+    eprintln!("ready descriptor check compared=1 differences=0");
+}

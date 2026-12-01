@@ -264,14 +264,9 @@ pub fn run(
     // NativeImage is writable until bind() finalizes it. Nothing has run yet.
     #[cfg(target_arch = "x86_64")]
     if execute {
-        use baremetal_core::switches::{
-            DESCRIPTOR_BATCH_SYNC, TRACE_DESCRIPTOR_STORE_PROFILE, TRACE_DESCRIPTOR_WRITE_MARKS,
-        };
-        if DESCRIPTOR_BATCH_SYNC.var().as_deref() == Ok("check")
-            && TRACE_DESCRIPTOR_WRITE_MARKS.on()
-            && let Ok(profile) = TRACE_DESCRIPTOR_STORE_PROFILE.var()
-        {
-            use baremetal_gpu::native::descriptor_stores;
+        use baremetal_core::switches::TRACE_DESCRIPTOR_STORE_PROFILE;
+        use baremetal_gpu::native::descriptor_stores;
+        if descriptor_stores::profile_enabled() && let Ok(profile) = TRACE_DESCRIPTOR_STORE_PROFILE.var() {
             // SAFETY: the main image is writable, no guest thread has started, and
             // the marker cell and its retained generations are process-wide.
             let result = unsafe {

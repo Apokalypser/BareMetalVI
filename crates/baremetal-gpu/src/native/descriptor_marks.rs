@@ -22,8 +22,7 @@ struct Mark {
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        use baremetal_core::switches::{DESCRIPTOR_BATCH_SYNC, TRACE_DESCRIPTOR_WRITE_MARKS};
-        TRACE_DESCRIPTOR_WRITE_MARKS.on() && DESCRIPTOR_BATCH_SYNC.var().as_deref() == Ok("check")
+        super::descriptor_stores::profile_enabled()
     })
 }
 
@@ -165,17 +164,10 @@ impl Audit {
         }
     }
 
-    fn apply_store_marks(&mut self) {
-        let Some((start, dirty)) = super::descriptor_stores::take() else {
-            return;
-        };
-        let Some(heap) = self
-            .heaps
-            .get_mut(&start)
-            .filter(|heap| !heap.ambiguous && heap.step == 32)
-        else {
-            return;
-        };
+    fn apply_store_marks(&mut self) -> Option<(u64, HashMap<usize, Record>)> {
+        let (start, dirty) = super::descriptor_stores::take()?;
+        let heap = self.heaps.get_mut(&start).filter(|heap| !heap.ambiguous && heap.step == 32)?;
+        let mut marked = HashMap::new();
         for (index, source) in dirty.into_iter().filter(|&(index, _)| index < heap.count) {
             let mut record = [0; 12];
             let address = start + index as u64 * heap.step;
@@ -187,9 +179,11 @@ impl Audit {
                         source: Some(source),
                     },
                 );
+                marked.insert(index, record);
                 self.counts.reported_slots += 1;
             }
         }
+        Some((start, marked))
     }
 
     fn observe(&mut self, start: u64, index: usize, record: Option<Record>) {
@@ -275,7 +269,15 @@ impl Segment {
         match (expected, record) {
             (Some(expected), Some(actual)) => {
                 audit.counts.predicted += 1;
-                audit.counts.prediction_diffs += u64::from(*expected != actual);
+                if *expected != actual {
+                    audit.counts.prediction_diffs += 1;
+                    if audit.counts.prediction_diffs == 1 {
+                        eprintln!("DESCRIPTOR_MARK_PREDICTION_MISMATCH heap={start:#x} slot={index}");
+                    }
+                    if super::ready_sync::full_scan(start) {
+                        super::ready_sync::disable();
+                    }
+                }
             }
             (Some(_), None) => audit.counts.predicted_unreadable += 1,
             (None, _) => audit.counts.prediction_fallbacks += 1,
@@ -290,21 +292,25 @@ thread_local! {
 /// Keeps the mark snapshot fixed throughout one ready segment, including repeated table reads.
 pub(super) struct ReadySegment {
     previous: Option<Segment>,
+    _sync: Option<super::ready_sync::Scope>,
     _local: PhantomData<Rc<()>>,
 }
 
 impl ReadySegment {
-    pub(super) fn begin() -> Option<Self> {
+    pub(super) fn begin(allow_reuse: bool) -> Option<Self> {
         if !enabled() {
             return None;
         }
-        let segment = {
-            let mut state = audit();
-            state.apply_store_marks();
-            Segment::capture(&state)
-        };
+        let mut state = audit();
+        let marked = state.apply_store_marks();
+        let sync = marked.filter(|_| allow_reuse).and_then(|(heap, marked)| {
+            super::ready_sync::Scope::begin(heap, marked, crate::frame::current())
+        });
+        let segment = (super::descriptor_stores::coverage_enabled()
+            || super::ready_sync::audit_reads()).then(|| Segment::capture(&state));
         Some(Self {
-            previous: READY.replace(Some(segment)),
+            previous: READY.replace(segment),
+            _sync: sync,
             _local: PhantomData,
         })
     }
@@ -386,7 +392,7 @@ pub(super) struct Scan {
 
 impl Scan {
     pub(super) fn begin(start: u64, step: u64, count: usize) -> Option<Self> {
-        if !enabled() {
+        if !enabled() || !(super::descriptor_stores::coverage_enabled() || READY.with_borrow(Option::is_some)) {
             return None;
         }
         let state = audit();
