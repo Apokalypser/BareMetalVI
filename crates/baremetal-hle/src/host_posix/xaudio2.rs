@@ -1639,7 +1639,12 @@ mod tests {
     /// object (id 1, leaked) has `table`; and what `destroy_own_voice` sends.
     fn engine_with_voice(
         table: [usize; 7],
-    ) -> (*mut Engine, *mut Voice, &'static TestCallback<'static>, Receiver<usize>) {
+    ) -> (
+        *mut Engine,
+        *mut Voice,
+        &'static TestCallback<'static>,
+        Receiver<usize>,
+    ) {
         let (destroyed, done) = channel();
         *lock(&DESTROYED) = Some(destroyed);
         let engine = new_engine(open_held);
@@ -1692,7 +1697,10 @@ mod tests {
             Ok(1),
             "DestroyVoice from its own OnBufferEnd waited for that callback"
         );
-        assert_eq!(*lock(callback.log), [Observed::Notice(Notice::BufferEnd, 0)]);
+        assert_eq!(
+            *lock(callback.log),
+            [Observed::Notice(Notice::BufferEnd, 0)]
+        );
 
         destroy_voice(master);
         assert_eq!(engine_release(engine), 0);
