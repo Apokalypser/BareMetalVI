@@ -146,10 +146,19 @@ final class SettingsStore {
     var data: SettingsData { didSet { save() } }
     var history: [RunRecord] { didSet { saveHistory() } }
 
-    private let file = Shell.supportDirectory.appendingPathComponent("settings.json")
-    private let historyFile = Shell.supportDirectory.appendingPathComponent("runs.json")
+    private let storage: URL?
 
-    init() {
+    init(inMemory: Bool = false) {
+        if inMemory {
+            storage = nil
+            data = SettingsData()
+            history = []
+            return
+        }
+        let directory = Shell.supportDirectory
+        storage = directory
+        let file = directory.appendingPathComponent("settings.json")
+        let historyFile = directory.appendingPathComponent("runs.json")
         var loaded = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(SettingsData.self, from: $0) } ?? SettingsData()
         if loaded.gameFolder == nil,
            let saved = try? String(contentsOf: Shell.runtimeSettingsDirectory.appendingPathComponent("GamePath"), encoding: .utf8) {
@@ -241,15 +250,17 @@ final class SettingsStore {
     }
 
     private func save() {
+        guard let storage else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(data).write(to: file, options: .atomic)
+        try? encoder.encode(data).write(to: storage.appendingPathComponent("settings.json"), options: .atomic)
     }
 
     private func saveHistory() {
+        guard let storage else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted]
-        try? encoder.encode(Array(history.prefix(200))).write(to: historyFile, options: .atomic)
+        try? encoder.encode(Array(history.prefix(200))).write(to: storage.appendingPathComponent("runs.json"), options: .atomic)
     }
 }

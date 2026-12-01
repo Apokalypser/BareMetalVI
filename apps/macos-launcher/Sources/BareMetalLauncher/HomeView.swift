@@ -34,6 +34,8 @@ struct HomeView: View {
                     if quickOpen {
                         QuickPanel()
                             .frame(width: 330)
+                            .disabled(model.needsGameFolder)
+                            .opacity(model.needsGameFolder ? 0.45 : 1)
                             .padding(.trailing, 18).padding(.bottom, 18)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
@@ -55,8 +57,11 @@ struct HomeView: View {
         HStack(spacing: 10) {
             Spacer()
             GlassButton(symbol: "slider.horizontal.3", help: quickOpen ? "Hide quick settings" : "Quick settings", active: quickOpen) { quickOpen.toggle() }
+                .disabled(model.needsGameFolder).opacity(model.needsGameFolder ? 0.45 : 1)
             GlassButton(symbol: "clock.arrow.circlepath", help: "Runs") { model.settingsPage = .runs }
+                .disabled(model.needsGameFolder).opacity(model.needsGameFolder ? 0.45 : 1)
             GlassButton(symbol: "gearshape.fill", help: "Settings") { model.settingsPage = .general }
+                .disabled(model.needsGameFolder).opacity(model.needsGameFolder ? 0.45 : 1)
         }
         .padding(.top, 14).padding(.horizontal, 18)
     }
@@ -72,11 +77,19 @@ struct HomeView: View {
                     .shadow(color: theme.neon.opacity(0.6), radius: 6)
             }
             PresetRow()
+                .disabled(model.needsGameFolder).opacity(model.needsGameFolder ? 0.45 : 1)
             HStack(alignment: .center, spacing: 16) {
                 PlayButton()
                 if runner.isActive || runner.state != .idle { liveChips }
             }
-            buildLine
+            if model.needsGameFolder {
+                if let message = model.gameFolderMessage {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(theme.neon)
+                }
+            } else {
+                buildLine
+            }
         }
     }
 
@@ -250,20 +263,27 @@ struct PlayButton: View {
         let runner = model.runner
         let active = runner.isActive
         let stopping = runner.state == .stopping
-        let blocked = !active && model.launchProblem != nil
+        let selecting = !active && model.needsGameFolder
+        let checking = selecting && (model.isCheckingSelection ||
+            (model.settings.data.gameFolder != nil && model.gameFolderReady == nil))
+        let blocked = checking || (!active && !selecting && model.launchProblem != nil)
         Button {
-            if active { runner.stop() } else { model.launch() }
+            if active { runner.stop() }
+            else if selecting { model.chooseGameFolder() }
+            else { model.launch() }
         } label: {
             HStack(spacing: 12) {
-                if stopping {
+                if stopping || checking {
                     ProgressView().controlSize(.small).tint(.white)
                 } else {
-                    Image(systemName: active ? "stop.fill" : "play.fill").font(.system(size: 20, weight: .black))
+                    Image(systemName: active ? "stop.fill" : (selecting ? "folder.badge.plus" : "play.fill"))
+                        .font(.system(size: 20, weight: .black))
                 }
-                Text(stopping ? "STOPPING" : (active ? "STOP" : "PLAY"))
-                    .font(.system(size: 26, weight: .black).italic().width(.expanded)).tracking(2)
+                Text(selecting ? "Select Game Folder…" : (stopping ? "STOPPING" : (active ? "STOP" : "PLAY")))
+                    .font(.system(size: selecting ? 19 : 26, weight: .black).italic().width(.expanded))
+                    .tracking(selecting ? 0 : 2)
             }
-            .frame(width: 250, height: 64)
+            .frame(width: selecting ? 300 : 250, height: 64)
         }
         .buttonStyle(NeonPillStyle(colors: active ? theme.stop : theme.play, glow: active ? theme.stop[1] : theme.glow,
                                    hovering: hover && !blocked))
@@ -271,7 +291,7 @@ struct PlayButton: View {
         .keyboardShortcut(.return, modifiers: [.command])
         .disabled(stopping || blocked)
         .opacity(blocked ? 0.5 : 1)
-        .help(active ? "Stops the game cleanly: it drains its GPU work and frees the GPU memory first." : "Launch the game")
+        .help(active ? "Stops the game cleanly." : (selecting ? "Choose your game folder" : "Launch the game"))
     }
 }
 

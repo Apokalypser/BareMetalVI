@@ -56,7 +56,7 @@ if [[ $# -eq 0 ]]; then
 fi
 if [[ -d "$target" ]]; then
   exe=$(find "$target" -maxdepth 1 -iname 'game_*master.exe' | head -1)
-  [[ -n "$exe" ]] || { echo "No game_*master.exe found in $target"; exit 2; }
+  [[ -n "$exe" ]] || { echo "No compatible game executable found in $target"; exit 2; }
 else
   exe="$target"
 fi
