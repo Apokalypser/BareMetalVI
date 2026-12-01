@@ -92,17 +92,15 @@ One issue is one task. If an issue covers several pieces of work (a tracker), sa
 `.github/workflows/ci-macos.yml` runs on GitHub-hosted runners for pull requests, pushes to
 `main`, nightly and by hand. A new push to a pull request cancels its older run. Pushes to
 `main`, nightly and manual runs check the full workspace. On a pull request, documentation
-and Swift launcher changes skip the Rust suite. Crate changes check those crates and their
-dependents. Shared tools, fixtures and workspace changes run the full suite.
+and Swift launcher changes skip the Rust suite and native packaging checks. Crate changes check those crates and their dependents. Shared tools, fixtures and workspace changes run the full suite.
 
 | Job | What it checks |
 | --- | --- |
-| Format, policy and scripts | rustfmt on new `.rs` files, `cargo xtask policy`, the advisory switch registry, and Bash 3.2 script tests. Runs for every change. |
-| Clippy (Windows target) | Lints both macOS targets and the Windows target with the existing warning rules. |
-| Compile test targets | Builds the selected test targets without running them. |
-| Run GPU-free unit tests | Runs the selected tests that need neither a GPU nor the Metal Shader Converter. |
-| Unit tests (no GPU, no converter) | Reports the combined compile and unit test results to the ruleset. |
-| Mac tests | Runs separate jobs for the HLE, app and runtime crates. Hosted runners compile the Metal tests and skip execution (#667). |
+| Format, policy and scripts | Runs rustfmt on new `.rs` files, the policy and advisory switch checks, and portable script tests on Ubuntu. |
+| Clippy (Windows target) | Lints the Windows target on Ubuntu. |
+| Run GPU-free unit tests | Runs portable tests on Ubuntu, including core and recomp unit tests. |
+| macOS compilation, Clippy and tests | One Mac runs native packaging tests under Bash 3.2, lints both macOS targets, compiles selected test targets, and runs the selected platform, loader, HLE, app and runtime suites. Hosted runners compile the Metal tests and skip execution (#667). |
+| Unit tests (no GPU, no converter) | Reports Ubuntu tests and the required macOS results to the ruleset. HLE, app and runtime results remain advisory. |
 
 Only `main` writes the shared Rust and Homebrew caches. Pull requests can read them.
 

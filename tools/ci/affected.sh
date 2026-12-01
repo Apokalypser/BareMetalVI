@@ -55,8 +55,8 @@ write_plan() {
         def args: map("-p " + .) | join(" ");
         def selected($crates): if . == null then $crates else [.[] | select(. as $name | $crates | index($name) != null)] end;
         def unit: selected([
-            "baremetal-backend", "baremetal-formats", "baremetal-game", "baremetal-loader",
-            "baremetal-pe", "baremetal-pipeline", "baremetal-platform", "baremetal-shader", "xtask"
+            "baremetal-backend", "baremetal-formats", "baremetal-game",
+            "baremetal-pe", "baremetal-pipeline", "baremetal-shader", "xtask"
         ]);
         if . != null and any(.[]; test("^[A-Za-z0-9_-]+$") | not)
             then error("Unexpected Cargo package name") else . end
@@ -65,7 +65,9 @@ write_plan() {
           "unit_args=" + (unit | args),
           "unit_needed=" + ((unit + selected(["baremetal-core", "baremetal-recomp"]) | length > 0) | tostring),
           "crates=" + ((. // []) | tojson),
-          "mac=" + (selected(["baremetal", "baremetal-hle", "baremetal-rt"]) | tojson)
+          "native_args=" + (selected(["baremetal-loader", "baremetal-platform"]) | args),
+          "cross_needed=" + ((selected(["baremetal", "baremetal-hle", "baremetal-rt"]) | length > 0) | tostring),
+          "rosetta_needed=" + ((selected(["baremetal", "baremetal-hle"]) | length > 0) | tostring)
     ' <<< "$1"
 }
 

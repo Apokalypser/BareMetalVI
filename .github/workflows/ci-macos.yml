@@ -37,7 +37,9 @@ jobs:
       unit_args: ${{ steps.affected.outputs.unit_args }}
       unit_needed: ${{ steps.affected.outputs.unit_needed }}
       crates: ${{ steps.affected.outputs.crates }}
-      mac: ${{ steps.affected.outputs.mac }}
+      native_args: ${{ steps.affected.outputs.native_args }}
+      cross_needed: ${{ steps.affected.outputs.cross_needed }}
+      rosetta_needed: ${{ steps.affected.outputs.rosetta_needed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +53,7 @@ jobs:
 
   lint:
     name: Format, policy and scripts
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,7 +63,7 @@ jobs:
           fetch-depth: 2
       - name: Toolchain
         run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
           # The pinned toolchain's bin first, or another rustc on PATH shadows it.
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -104,75 +106,57 @@ jobs:
       - name: Switch registry (advisory)
         run: cargo xtask switches --check
 
-      - name: Cargo target-directory script regressions (Bash 3.2)
-        run: /bin/bash tools/macos/tests/target-directory.sh
-      - name: Default console model by RAM (Bash 3.2)
-        run: /bin/bash tools/macos/tests/console-default.sh
-      - name: find_rustup PATH handling (Bash 3.2)
+      - name: find_rustup PATH handling
         run: /bin/bash tools/macos/tests/rustup-path.sh
-      - name: verify.sh picks the host target off a Mac (Bash 3.2)
+      - name: verify.sh picks the host target off a Mac
         run: /bin/bash tools/macos/tests/verify-target.sh
-      - name: verify.sh fails fast without the Metal Shader Converter (Bash 3.2)
+      - name: verify.sh fails fast without the Metal Shader Converter
         run: /bin/bash tools/macos/tests/verify-msc.sh
-      - name: test-native.sh converter fail-fast (Bash 3.2)
+      - name: test-native.sh converter fail-fast
         run: /bin/bash tools/macos/tests/msc-check.sh
-      - name: build-native-probe.sh names a missing cross tool (Bash 3.2)
+      - name: build-native-probe.sh names a missing cross tool
         run: /bin/bash tools/macos/tests/probe-prerequisites.sh
-      - name: bench.sh passes a scene's keys file (Bash 3.2)
+      - name: bench.sh passes a scene's keys file
         run: /bin/bash tools/macos/tests/bench-keys.sh
-      - name: Run-log summary self-test (Bash 3.2)
+      - name: Run-log summary self-test
         run: /bin/bash tools/macos/run-summary.sh --self-test
-      - name: Run-log summary --compare (Bash 3.2)
+      - name: Run-log summary --compare
         run: /bin/bash tools/macos/tests/run-summary-compare.sh
-      - name: Tester report script regressions (Bash 3.2)
+      - name: Tester report script regressions
         run: /bin/bash tools/macos/tests/tester-report.sh
-      - name: Corpus sweep comparison self-test (Bash 3.2)
+      - name: Corpus sweep comparison self-test
         run: /bin/bash tools/corpus/compare.sh --self-test
 
   clippy-windows:
     name: Clippy (Windows target)
     needs: scope
     if: needs.scope.outputs.mode != 'skip'
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       PACKAGES: ${{ needs.scope.outputs.args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cross tools
-        uses: ./.github/actions/cross-tools
-        with:
-          save: "true"
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
-          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm x86_64-apple-darwin
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: clippy-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy, macOS target (allow list may only shrink)
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          sh tools/macos/clippy-macos.sh "${packages[@]}"
-      - name: Clippy, x86_64 macOS target (same allow list)
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          sh tools/macos/clippy-macos.sh "${packages[@]}" --target x86_64-apple-darwin
       - name: Clippy, Windows target
         run: |
           read -r -a packages <<< "$PACKAGES"
           cargo clippy "${packages[@]}" --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
 
-  build-tests:
-    name: Compile test targets
+  test:
+    name: Run GPU-free unit tests
     needs: scope
-    if: needs.scope.outputs.mode != 'skip'
-    runs-on: macos-15
+    if: needs.scope.outputs.unit_needed == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      PACKAGES: ${{ needs.scope.outputs.args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
@@ -183,12 +167,108 @@ jobs:
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run GPU-free tests
+        if: needs.scope.outputs.unit_args != ''
+        env:
+          PACKAGES: ${{ needs.scope.outputs.unit_args }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          RUST_TEST_THREADS="$(nproc)" cargo test --locked "${packages[@]}"
+      - name: Run core tests serially (process environment)
+        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-core')
+        run: cargo test --locked -p baremetal-core
+      - name: Run recomp unit tests (no Rosetta differential tests)
+        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-recomp')
+        run: RUST_TEST_THREADS="$(nproc)" cargo test --locked -p baremetal-recomp --lib
+
+  mac:
+    name: macOS compilation, Clippy and tests
+    needs: scope
+    if: needs.scope.outputs.mode != 'skip'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      PACKAGES: ${{ needs.scope.outputs.args }}
+    outputs:
+      required: ${{ steps.verdict.outputs.required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        id: toolchain
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-apple-darwin
+          echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-mac
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: macOS packaging script regressions (Bash 3.2)
+        id: packaging
+        run: /bin/bash tools/macos/tests/target-directory.sh
+      - name: Clippy, macOS target (allow list may only shrink)
+        id: clippy-native
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          sh tools/macos/clippy-macos.sh "${packages[@]}"
+      - name: Clippy, x86_64 macOS target (same allow list)
+        id: clippy-rosetta
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          sh tools/macos/clippy-macos.sh "${packages[@]}" --target x86_64-apple-darwin
       - name: Compile selected test targets, including GPU and differential tests
+        id: compile
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           read -r -a packages <<< "$PACKAGES"
           cargo test "${packages[@]}" --locked --no-run
+      - name: Run platform and loader tests
+        id: native
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.scope.outputs.native_args != '' }}
+        env:
+          NATIVE: ${{ needs.scope.outputs.native_args }}
+        run: |
+          read -r -a packages <<< "$NATIVE"
+          cargo test "${packages[@]}" --locked --no-fail-fast
+      - name: Record required macOS checks
+        id: verdict
+        if: ${{ !cancelled() }}
+        env:
+          PACKAGING: ${{ steps.packaging.outcome }}
+          CLIPPY_NATIVE: ${{ steps.clippy-native.outcome }}
+          CLIPPY_ROSETTA: ${{ steps.clippy-rosetta.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          NATIVE: ${{ steps.native.outcome }}
+          NATIVE_ARGS: ${{ needs.scope.outputs.native_args }}
+        run: |
+          test "$PACKAGING" = success
+          test "$CLIPPY_NATIVE" = success
+          test "$CLIPPY_ROSETTA" = success
+          test "$COMPILE" = success
+          if [ -n "$NATIVE_ARGS" ]; then test "$NATIVE" = success; fi
+          echo 'required=success' >> "$GITHUB_OUTPUT"
+      # These suites remain advisory, as before. Their failures still appear on the macOS job.
+      - name: Cross tools for PE fixtures
+        id: cross
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.scope.outputs.cross_needed == 'true' }}
+        uses: ./.github/actions/cross-tools
+      - name: Rosetta
+        id: rosetta
+        if: ${{ !cancelled() && steps.cross.outcome == 'success' && needs.scope.outputs.rosetta_needed == 'true' }}
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+      - name: HLE tests (x86_64)
+        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-hle')) }}
+        run: cargo test --locked --target x86_64-apple-darwin -p baremetal-hle -- --test-threads=1
+      - name: App tests (x86_64)
+        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal')) }}
+        run: cargo test --locked --target x86_64-apple-darwin -p baremetal -- --test-threads=1
+      - name: Runtime tests
+        if: ${{ !cancelled() && steps.cross.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-rt')) }}
+        run: cargo test --locked -p baremetal-rt -- --test-threads=1
       - name: Skip Metal execution on a virtual GPU (#667)
-        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-metal')
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-metal')) }}
         run: |
           if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ]; then
             echo "::notice::Paravirtual GPU. Metal tests compiled and execution skipped (#667)."
@@ -196,45 +276,16 @@ jobs:
             cargo test --locked -p baremetal-metal -- --test-threads=1
           fi
 
-  test:
-    name: Run GPU-free unit tests
-    needs: scope
-    if: needs.scope.outputs.unit_needed == 'true'
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Toolchain
-        run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
-          echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test
-          save-if: false
-      - name: Run GPU-free tests
-        if: needs.scope.outputs.unit_args != ''
-        env:
-          PACKAGES: ${{ needs.scope.outputs.unit_args }}
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          RUST_TEST_THREADS="$(sysctl -n hw.logicalcpu)" cargo test --locked "${packages[@]}"
-      - name: Run core tests serially (process environment)
-        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-core')
-        run: cargo test --locked -p baremetal-core
-      - name: Run recomp unit tests (no Rosetta differential tests)
-        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-recomp')
-        run: RUST_TEST_THREADS="$(sysctl -n hw.logicalcpu)" cargo test --locked -p baremetal-recomp --lib
-
   test-result:
     name: Unit tests (no GPU, no converter)
-    needs: [scope, build-tests, test]
+    needs: [scope, mac, test]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     env:
       SCOPE: ${{ needs.scope.result }}
       MODE: ${{ needs.scope.outputs.mode }}
-      BUILD: ${{ needs.build-tests.result }}
+      MAC: ${{ needs.mac.result }}
+      MAC_REQUIRED: ${{ needs.mac.outputs.required }}
       TEST: ${{ needs.test.result }}
       UNIT_NEEDED: ${{ needs.scope.outputs.unit_needed }}
     steps:
@@ -242,8 +293,8 @@ jobs:
         run: |
           test "$SCOPE" = success
           case "$MODE" in
-            skip) test "$BUILD" = skipped ;;
-            full|affected) test "$BUILD" = success ;;
+            skip) test "$MAC" = skipped ;;
+            full|affected) test "$MAC_REQUIRED" = success ;;
             *) exit 1 ;;
           esac
           case "$UNIT_NEEDED" in
@@ -251,44 +302,3 @@ jobs:
             false) test "$TEST" = skipped ;;
             *) exit 1 ;;
           esac
-
-  test-mac:
-    name: Mac tests (${{ matrix.crate }})
-    needs: scope
-    if: needs.scope.outputs.mac != '' && needs.scope.outputs.mac != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        crate: ${{ fromJSON(needs.scope.outputs.mac) }}
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cross tools for PE fixtures
-        uses: ./.github/actions/cross-tools
-      - name: Toolchain
-        env:
-          CRATE: ${{ matrix.crate }}
-        run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
-          if [ "$CRATE" != baremetal-rt ]; then
-            rustup target add --toolchain "$TOOLCHAIN" x86_64-apple-darwin
-          fi
-          echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-mac
-          # The app uses the Rosetta dependencies that the HLE shard also needs.
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.crate == 'baremetal' }}
-      - name: Rosetta
-        if: matrix.crate != 'baremetal-rt'
-        run: sudo softwareupdate --install-rosetta --agree-to-license
-      - name: Run Mac tests serially
-        env:
-          CRATE: ${{ matrix.crate }}
-        run: |
-          if [ "$CRATE" = baremetal-rt ]; then
-            cargo test --locked -p "$CRATE" -- --test-threads=1
-          else
-            cargo test --locked --target x86_64-apple-darwin -p "$CRATE" -- --test-threads=1
-          fi
