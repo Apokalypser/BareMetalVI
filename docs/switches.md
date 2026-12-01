@@ -192,6 +192,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MIRROR_DEFER` | bool | on | unless 0 | kill switch | 0 takes the title lock at each device descriptor creation and copy instead of deferring it |
 | `BAREMETAL_NAMES_SKIP_PROTECTED` | bool | on | unless 0 | kill switch | 0 restores the old names-path test that counts every covered copy, heap-read or not |
 | `BAREMETAL_NARROW_WAVES` | enum | auto | value | deprecated | `0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only) |
+| `BAREMETAL_NATIVE_F16` | bool | off | number | experimental | Translates 16-bit float multiply-adds as one native half operation instead of in f32 (#708); part of the shader cache key |
 | `BAREMETAL_NO_COMM_WAVES` | bool | off | number | kill switch | Turns off the communicating multi-wave fallback of the translator; part of the shader cache key |
 | `BAREMETAL_NO_CPU_WARN` | bool | off | set, not empty, not 0 | stable | Turns off the background monitor that warns when other processes compete for the CPU |
 | `BAREMETAL_NO_IF_CONVERT` | bool | off | number | kill switch | Turns off the translator's acyclic if-conversion fallback; part of the shader cache key |
