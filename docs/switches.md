@@ -94,10 +94,10 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | --- | --- | --- | --- | --- | --- |
 | `BAREMETAL_AUDIO_CAPTURE` | string | unset | value | deprecated | WAV file path: a child process records what the title plays, 48 kHz stereo 16-bit (Windows host only) |
 | `BAREMETAL_AUDIO_CAPTURE_OF` | int | unset | value | deprecated | Internal: the pid the audio recorder child records; the parent process sets it (Windows host only) |
-| `BAREMETAL_DSP_CONVOLVE` | bool | off | only 1 | experimental | Uses the title's response for mono DSP convolution on Rosetta (#528, review by 2026-12-15) |
 | `BAREMETAL_DSTORAGE_LOG` | bool | off | set | diagnostic | Logs DirectStorage staging bytes and per-lane queue counts every 3 s |
 | `BAREMETAL_DSTORAGE_REUSE_FILE_INPUT` | bool | off | only 1 | experimental | Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15) |
 | `BAREMETAL_DUMP_BCPACK` | string | unset | value | diagnostic | Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded |
+| `BAREMETAL_DSP_CONVOLVE` | bool | off | only 1 | experimental | Uses the title's response for mono DSP convolution on Rosetta (#528, review by 2026-12-15) |
 | `BAREMETAL_DUMP_DSP` | string | unset | value | diagnostic | Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files |
 | `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent |
 | `BAREMETAL_INPUT_LATCH` | bool | off | value | experimental | Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off |
