@@ -404,3 +404,29 @@ struct Card<Content: View>: View {
 extension Date {
     var shortText: String { formatted(date: .abbreviated, time: .shortened) }
 }
+
+/// A list whose selected row takes the theme's colour instead of the system blue.
+struct ThemedList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
+    @Environment(\.theme) private var theme
+    var items: [Item]
+    @Binding var selection: Item.ID?
+    @ViewBuilder var row: (Item) -> Row
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 2) {
+                ForEach(items) { item in
+                    let selected = item.id == selection
+                    row(item)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(selected ? theme.accent.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? theme.neon.opacity(0.55) : .clear))
+                        .contentShape(Rectangle())
+                        .onTapGesture { selection = item.id }
+                }
+            }
+            .padding(6)
+        }
+    }
+}

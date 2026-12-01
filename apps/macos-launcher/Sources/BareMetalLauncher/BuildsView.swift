@@ -113,22 +113,22 @@ struct BuildsView: View {
         let store = model.builds
         switch sourceKind {
         case .branch:
-            List(store.branches.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
-                 selection: $selection) { branch in
-                SourceRow(title: branch.name, detail: branch.subject, trailing: branch.date).tag(branch.name)
+            ThemedList(items: store.branches.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
+                       selection: $selection) { branch in
+                SourceRow(title: branch.name, detail: branch.subject, trailing: branch.date)
             }
             .overlay { if store.loading && store.branches.isEmpty { ProgressView() } }
         case .pullRequest:
-            List(store.pullRequests.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || "\($0.number)".contains(query) || $0.author.login.localizedCaseInsensitiveContains(query) },
-                 selection: $selection) { pr in
+            ThemedList(items: store.pullRequests.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || "\($0.number)".contains(query) || $0.author.login.localizedCaseInsensitiveContains(query) },
+                       selection: Binding(get: { selection.flatMap(Int.init) }, set: { selection = $0.map(String.init) })) { pr in
                 SourceRow(title: "#\(pr.number) \(pr.title)", detail: "\(pr.author.login) · \(pr.headRefName)\(pr.isDraft ? " · draft" : "")",
-                          trailing: String(pr.updatedAt.prefix(10))).tag(String(pr.number))
+                          trailing: String(pr.updatedAt.prefix(10)))
             }
             .overlay { if store.loading && store.pullRequests.isEmpty { ProgressView() } }
         case .worktree:
-            List(store.builds.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
-                 selection: $selection) { build in
-                SourceRow(title: build.label, detail: "\(build.commit) \(build.subject)", trailing: build.isBuilt ? "built" : "").tag(build.id)
+            ThemedList(items: store.builds.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
+                       selection: $selection) { build in
+                SourceRow(title: build.label, detail: "\(build.commit) \(build.subject)", trailing: build.isBuilt ? "built" : "")
             }
         }
     }

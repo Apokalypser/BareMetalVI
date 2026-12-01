@@ -10,14 +10,14 @@ struct RunsView: View {
     var body: some View {
         let history = model.settings.history
         HSplitView {
-            List(history, selection: $selection) { run in
+            ThemedList(items: history, selection: $selection) { run in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text(run.started.shortText).font(.callout.weight(.medium))
                         Spacer()
-                        if let code = run.exitCode {
-                            Image(systemName: code == 0 ? "checkmark.circle" : "exclamationmark.octagon")
-                                .foregroundStyle(code == 0 ? Color.green : Color.orange)
+                        if run.exitCode != nil {
+                            Image(systemName: run.endedWell ? "checkmark.circle" : "exclamationmark.octagon")
+                                .foregroundStyle(run.endedWell ? Color.green : Color.orange)
                         }
                     }
                     Text("\(run.buildName) · \(run.commit)").font(.caption).lineLimit(1)
@@ -54,7 +54,8 @@ struct RunsView: View {
                                 Text(run.switches.isEmpty ? "none (\(run.preset))" : run.switches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
                                     .font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             }
-                            GridRow { Text("Exit").foregroundStyle(.secondary); Text(run.exitCode.map { "\($0)" } ?? "unknown") }
+                            GridRow { Text("Exit").foregroundStyle(.secondary)
+                                Text(run.exitCode.map { run.stopped == true && $0 == 130 ? "130 (stopped from the launcher)" : "\($0)" } ?? "unknown") }
                         }
                         HStack {
                             if let log = run.logPath.map({ URL(fileURLWithPath: $0) }) {

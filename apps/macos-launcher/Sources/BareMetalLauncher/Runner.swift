@@ -28,6 +28,11 @@ final class GameRunner {
     var reportMessage: String?
 
     var isActive: Bool { state == .starting || state == .running || state == .stopping }
+    /// Stop was pressed: run-native.sh then exits 130 after the game's clean stop, which is no failure.
+    var stoppedByLauncher = false
+
+    /// Whether a finished run ended as intended: on its own with 0, or by Stop with 130.
+    func endedWell(_ code: Int32) -> Bool { code == 0 || (stoppedByLauncher && code == 130) }
 
     private var process: StreamingProcess?
     private var tailTimer: Timer?
@@ -111,11 +116,13 @@ final class GameRunner {
     func stop() {
         guard state == .running || state == .starting else { return }
         state = .stopping
+        stoppedByLauncher = true
         phase = "Stopping: draining the GPU's work"
         process?.signal(SIGTERM)
     }
 
     private func reset() {
+        stoppedByLauncher = false
         logTail = []; output = []; fps = nil; fpsSamples = []; frame = 0; phase = "Starting"
         summary = ""; screenshots = []; logURL = nil; logHandle = nil; partial = Data()
         lastFrame = nil; firstTime = nil; reportMessage = nil
@@ -182,9 +189,10 @@ final class GameRunner {
         tailTimer?.invalidate(); tailTimer = nil
         captureTimer?.invalidate(); captureTimer = nil
         state = .finished(status)
-        phase = status == 0 ? "Ended" : "Ended with exit code \(status)"
+        phase = stoppedByLauncher && status == 130 ? "Stopped" : (status == 0 ? "Ended" : "Ended with exit code \(status)")
         record?.ended = Date()
         record?.exitCode = status
+        record?.stopped = stoppedByLauncher
         if let record { store.history.insert(record, at: 0) }
         Task {
             await loadSummary()

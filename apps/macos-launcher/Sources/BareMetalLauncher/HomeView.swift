@@ -502,9 +502,10 @@ struct ResultsPanel: View {
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 if case .finished(let code) = runner.state {
-                    Label(code == 0 ? "The game ended normally." : "Exit code \(code).",
-                          systemImage: code == 0 ? "checkmark.circle" : "exclamationmark.octagon")
-                        .foregroundStyle(code == 0 ? Color.green : Color.orange)
+                    let good = runner.endedWell(code)
+                    Label(good ? (code == 0 ? "The game ended normally." : "Stopped cleanly: the GPU's work was drained.") : "Exit code \(code).",
+                          systemImage: good ? "checkmark.circle" : "exclamationmark.octagon")
+                        .foregroundStyle(good ? Color.green : Color.orange)
                 } else {
                     Label("Running: the summary comes when the game stops.", systemImage: "hourglass")
                 }

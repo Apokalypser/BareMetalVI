@@ -90,9 +90,13 @@ struct RunRecord: Codable, Identifiable, Hashable {
     var started: Date
     var ended: Date?
     var exitCode: Int32?
+    /// The launcher's Stop ended the run (run-native.sh then exits 130).
+    var stopped: Bool?
     var logPath: String?
     var shotsPath: String
     var switches: [String: String]
+
+    var endedWell: Bool { exitCode == 0 || (stopped == true && exitCode == 130) }
 }
 
 @MainActor @Observable
