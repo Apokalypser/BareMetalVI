@@ -313,7 +313,13 @@ fn hash_bytes(bytes: &[u8], n: usize) -> u64 {
 }
 
 fn hash_records<'a>(records: impl Iterator<Item = &'a [u8; 12]>) -> u64 {
-    records.fold(0, |h, r| r.as_chunks::<4>().0.iter().fold(h, |h, c| fold(h, u64::from(u32::from_le_bytes(*c)))))
+    records.fold(0, fold_record)
+}
+
+/// One record's step of [`hash_records`].
+#[inline]
+fn fold_record(h: u64, r: &[u8; 12]) -> u64 {
+    r.as_chunks::<4>().0.iter().fold(h, |h, c| fold(h, u64::from(u32::from_le_bytes(*c))))
 }
 
 /// Reads a buffer the way a scan does (`max_len` bytes, else the first 256 when `fallback_256`),
@@ -796,9 +802,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let _t = ft::Timer::new(Metric::HeldRevalRecords);
             for (heap, at, end, hash) in &deps.records {
                 let now = *records_hashed.entry((heap.start, *at, *end)).or_insert_with(|| {
-                    let records: Vec<[u8; 12]> = (*at..*end).map(|e| self.host.entry_record(heap, e)).collect();
-                    ft::count(Metric::HeldRevalRecordCount, records.len() as u64);
-                    hash_records(records.iter())
+                    ft::count(Metric::HeldRevalRecordCount, end.saturating_sub(*at) as u64);
+                    self.host.fold_entry_records(heap, *at, *end, 0, fold_record)
                 });
                 if now != *hash {
                     return false;

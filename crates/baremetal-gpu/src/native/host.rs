@@ -2293,6 +2293,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
     /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
     #[cfg(target_os = "macos")]
+    /// Folds the records of entries `at..end` with `f`, each read as [`Self::entry_record`] reads
+    /// it, but with the choice between plain loads and kernel reads made once for the range.
+    pub(crate) fn fold_entry_records<T>(&self, heap: &NativeHeap<B>, at: usize, end: usize, init: T, mut f: impl FnMut(T, &[u8; 12]) -> T) -> T {
+        let step = Self::step(heap.kind);
+        let readable = self.records_readable(heap);
+        let mut acc = init;
+        for index in at..end {
+            let record = if index >= heap.count {
+                [0; 12]
+            } else {
+                let handle = heap.start + index as u64 * step;
+                // SAFETY: the heap's whole range is readable when `readable`, and `index` is inside it.
+                if readable { unsafe { record_loaded(handle) } } else { record_at(handle) }
+            };
+            acc = f(acc, &record);
+        }
+        acc
+    }
+
     pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
         if index >= heap.count {
             return [0; 12];
