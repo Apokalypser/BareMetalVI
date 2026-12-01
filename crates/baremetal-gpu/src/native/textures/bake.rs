@@ -22,9 +22,9 @@
 //! the texture budget gives them up meanwhile.
 //!
 //! Compute dispatches whose shader indexes the heap are scanned the same way from their compute
-//! root parameters (`BAREMETAL_BAKE_DISPATCH_SOURCES`, on unless `0`; #696): with
-//! `BAREMETAL_COLD_HEAP_EVICT` the budget clears entries that only a dispatch may read. Their
-//! indices are made after the draws', so [`BAKE_DISPATCH`] counts the entries no draw named.
+//! root parameters (#696): with `BAREMETAL_COLD_HEAP_EVICT` the budget clears entries that only a
+//! dispatch may read. Their indices are made after the draws', so [`BAKE_DISPATCH`] counts the
+//! entries no draw named.
 
 use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
@@ -353,9 +353,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     ) where
         B: 'a,
     {
-        if super::switch::on(super::switch::BAKE_DISPATCH_SOURCES) {
-            self.visit(title, b, heap, roots, record, Work::Dispatches);
-        }
+        self.visit(title, b, heap, roots, record, Work::Dispatches);
     }
 
     fn visit<'a>(
@@ -696,7 +694,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     made_again = m,
                     still_null = s,
                     ms,
-                    "heap-indexed dispatches and the textures their constants name that no draw named first (BAREMETAL_BAKE_DISPATCH_SOURCES)"
+                    "heap-indexed dispatches and the textures their constants name that no draw named first"
                 );
                 return found;
             }

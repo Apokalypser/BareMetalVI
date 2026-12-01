@@ -68,12 +68,8 @@ pub(super) mod switch {
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = BAKE_SOURCES
-        | REMIRROR
-        | TABLE_TEXTURE_INDICES
-        | LOAD_BEFORE_WRITE
-        | PROBE_ONCE_A_FRAME
-        | BAKE_DISPATCH_SOURCES;
+    const DEFAULT_ON: u32 =
+        BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -102,10 +98,7 @@ pub(super) mod switch {
     /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose
     /// title textures are looked at once a frame.
     pub const PROBE_ONCE_A_FRAME: u32 = 1024;
-    /// `BAREMETAL_BAKE_DISPATCH_SOURCES` (on unless `0`; needs `BAKE_SOURCES`): the same for
-    /// compute dispatches that take textures from the heap (`bake.rs`, #696).
-    pub const BAKE_DISPATCH_SOURCES: u32 = 2048;
-    const NAMES: [(&str, u32); 11] = [
+    const NAMES: [(&str, u32); 10] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
@@ -116,7 +109,6 @@ pub(super) mod switch {
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
         ("BAREMETAL_PROBE_ONCE_A_FRAME", PROBE_ONCE_A_FRAME),
-        ("BAREMETAL_BAKE_DISPATCH_SOURCES", BAKE_DISPATCH_SOURCES),
     ];
 
     #[cfg(test)]

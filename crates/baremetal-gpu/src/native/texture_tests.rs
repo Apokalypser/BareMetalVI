@@ -4745,11 +4745,10 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
 }
 
 /// A compute dispatch that indexes the heap at a word of its root constants gets the texture an
-/// eviction cleared there made and shown again before it runs (#696), as a draw does; with
-/// `BAREMETAL_BAKE_DISPATCH_SOURCES=0` the scan leaves dispatches alone.
+/// eviction cleared there made and shown again before it runs (#696), as a draw does.
 #[test]
 fn submission_sync_makes_again_the_texture_a_heap_indexing_dispatch_names() {
-    use super::super::textures::{bake::HeapDrawScan, switch};
+    use super::super::textures::bake::HeapDrawScan;
     use crate::native::list::{Binding, ComputePso, NativeList};
     use std::rc::Rc;
 
@@ -4782,14 +4781,6 @@ fn submission_sync_makes_again_the_texture_a_heap_indexing_dispatch_names() {
     list.set_compute_root_constants(0, &[40, 0x7fff_ffff]);
     list.dispatch(1, 1, 1).unwrap();
 
-    {
-        let _off = switch::force_off(switch::BAKE_DISPATCH_SOURCES);
-        let mut scan = HeapDrawScan::new(t.host.memory());
-        scan.visit_native_list(&t, &list);
-        assert_eq!(scan.found().0, Vec::<usize>::new(), "switched off: no dispatch is scanned");
-        t.keep_heap_draw_sources(std::iter::once(&list));
-        assert_eq!(heap.shows_at(40), None);
-    }
     let mut scan = HeapDrawScan::new(t.host.memory());
     scan.visit_native_list(&t, &list);
     assert_eq!(scan.found().0, [40], "a word past the heap is not an index");
