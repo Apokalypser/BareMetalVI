@@ -308,6 +308,14 @@ pub struct HeapAllocation {
     pub texture: bool,
 }
 
+/// One resolved raw buffer descriptor in a batch of increasing, distinct slots.
+pub struct BufferEntry<B> {
+    pub index: usize,
+    pub buffer: B,
+    pub address: *const u8,
+    pub size: u32,
+}
+
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
 /// `IRDescriptorTableEntry`; a root descriptor table is the address of its first entry
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
@@ -329,6 +337,12 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// Writes distinct raw buffer slots in increasing index order.
+    fn write_buffer_batch(&self, heap: &Self::Heap, entries: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {
+        for e in entries {
+            self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
+        }
+    }
     /// A buffer SRV or UAV that also carries a typed `texture_buffer` view (`format`) when the
     /// backend supports one, so both raw/structured accesses (`gpuVA`) and typed `bufferLoad` /
     /// `bufferStore` (`textureViewID`) work through the same heap entry. Returns whether a typed
@@ -412,6 +426,16 @@ pub trait ResourceBackend: ComputeBackend {
         row_pitch: usize,
         slice_pitch: usize,
     );
+    /// Whether the backend can replace a subset of rows in a mip.
+    const UPLOAD_TEXTURE_ROWS: bool = false;
+
+    fn upload_texture_rows(
+        &self, _tex: &Self::Texture, _subresource: (usize, usize),
+        _rows: std::ops::Range<usize>, _data: &[u8], _row_pitch: usize,
+    ) {
+        unreachable!("backend must advertise row uploads");
+    }
+
     fn read_texture(
         &self,
         tex: &Self::Texture,
@@ -879,6 +903,7 @@ pub enum AmbientStage {
     Keep,
     Raise,
     Air,
+    Alpha,
     Hold,
 }
 
@@ -893,6 +918,7 @@ impl AmbientStage {
             Self::Keep => "ambient_keep",
             Self::Raise => "ambient_raise",
             Self::Air => "ambient_air",
+            Self::Alpha => "ambient_alpha",
             Self::Hold => "ambient_hold",
         }
     }
@@ -911,6 +937,7 @@ pub struct AmbientPass<T> {
 pub enum AmbientConstants {
     Constant([u32; 17]),
     Estimate([u32; 29]),
+    VolumeScale([u32; 1]),
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {

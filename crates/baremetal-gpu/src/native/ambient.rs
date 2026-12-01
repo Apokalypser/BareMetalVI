@@ -52,6 +52,7 @@ pub(crate) enum Role {
     Sky,
     Radiance,
     Air,
+    Alpha(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -301,7 +302,7 @@ fn settings() -> Option<&'static Settings> {
 
 pub(crate) fn on() -> bool {
     // Unit tests run without the stand-in unless one asks for it: it is on by default in the
-    // environment, and it turns list-local fast recording off (#598).
+    // environment. The ambient list-local switch controls cached recording (#598).
     #[cfg(test)]
     if !TEST_ON.with(std::cell::Cell::get) {
         return false;
@@ -313,6 +314,27 @@ pub(crate) fn on() -> bool {
 thread_local! {
     /// A test that exercises the stand-in through [`on`] sets this on its own thread.
     pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const ALPHA_PROGRAM: &str = "0b922bb75dab88ed";
+
+fn alpha_scale(value: Option<&str>) -> Option<f32> {
+    let scale: f32 = value?.trim().parse().ok()?;
+    (scale.is_finite() && scale >= 0.0 && scale != 1.0).then_some(scale)
+}
+
+pub(super) fn alpha_on() -> bool {
+    alpha().is_some()
+}
+
+fn alpha() -> Option<f32> {
+    static SCALE: OnceLock<Option<f32>> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        if super::shaders::builder_runs() {
+            return None;
+        }
+        alpha_scale(baremetal_core::switches::ALPHA_LIGHT.var().ok().as_deref())
+    })
 }
 
 pub(super) fn list_local() -> bool {
@@ -329,6 +351,9 @@ thread_local! {
 }
 
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
+    if stage == "compute" && hash == ALPHA_PROGRAM && let Some(scale) = alpha() {
+        return Some(Role::Alpha(scale));
+    }
     settings()?.role(stage, bytes, hash)
 }
 
@@ -353,11 +378,26 @@ pub(super) fn after(
     pso: Option<&ComputePso<Metal>>,
     empty_dispatch: bool,
 ) {
-    if settings().is_none() {
+    let Some(role) = crate::pipeline::ambient_role(l.pipeline as crate::object::This) else {
+        return;
+    };
+    if let Role::Alpha(scale) = role {
+        if pso.is_some() && !empty_dispatch {
+            l.list.ambient_after(
+                Request {
+                    stage: AmbientStage::Alpha,
+                    // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
+                    output: Some((1, 3)),
+                    depth: None,
+                    constants: AmbientConstants::VolumeScale([scale.to_bits()]),
+                },
+                previous_len,
+                false,
+            );
+        }
         return;
     }
-    let role = crate::pipeline::ambient_role(l.pipeline as crate::object::This);
-    if let Some(request) = request(role, pso) {
+    if let Some(request) = request(Some(role), pso) {
         l.list.ambient_after(request, previous_len, empty_dispatch);
     }
 }
@@ -391,6 +431,7 @@ pub(super) fn request(role: Option<Role>, pso: Option<&ComputePso<Metal>>) -> Op
             None,
         ),
         Role::Sky => (AmbientStage::Sky, None, None, None),
+        Role::Alpha(_) => return None,
     };
     if stage.is_sky() != pso.is_none() {
         return None;
@@ -430,6 +471,15 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_scale_handles_clear_scale_and_disabled_values() {
+        assert_eq!(alpha_scale(Some("0")), Some(0.0));
+        assert_eq!(alpha_scale(Some("0.25")), Some(0.25));
+        for value in [None, Some("1"), Some("off"), Some("-1"), Some("inf"), Some("nan")] {
+            assert_eq!(alpha_scale(value), None);
+        }
+    }
 
     #[test]
     fn settings_default_on_without_the_builder() {

@@ -50,11 +50,14 @@ struct QuickSettings: Codable, Equatable {
     var windowMode = WindowMode.windowed
 
     /// The switches these settings set (the console and runtime are flags, set elsewhere).
-    func switches() -> [String: String] {
+    func switches(for runtime: Runtime) -> [String: String] {
         var result: [String: String] = [:]
         if let output = quality.output {
             result["BAREMETAL_OUTPUT"] = output
             result["BAREMETAL_RENDER_SCALE"] = "1.0"
+        }
+        if quality == .performance && runtime == .rosetta {
+            result["BAREMETAL_UPSCALER"] = "6"
         }
         if rayTracing { result["BAREMETAL_BVH_BUILDER"] = "1" }
         if warmup == .fast { result["BAREMETAL_PREWARM_FIRST"] = "0" }
@@ -92,7 +95,7 @@ struct QuickRow {
 
 enum QuickHelp {
     static let quality = QuickRow(title: "Graphics", symbol: "photo.on.rectangle",
-        explanation: "Output size, rendered at full scale: the title's own upscale is slower on Metal (#680).",
+        explanation: "Render at full scale (#680). On Rosetta, Performance selects the built-in upscaler because Series S FidelityFX requires 1080p.",
         switchNames: ["BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE"])
     static let rayTracing = QuickRow(title: "Ray tracing", symbol: "rays",
         explanation: "Experimental: runs the title's structure builder. The ambient light turns off and shaders are translated again.",
@@ -107,9 +110,9 @@ enum QuickHelp {
     static let memory = QuickRow(title: "Memory", symbol: "memorychip",
         explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
         switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
-    static let console = QuickRow(title: "Console profile", symbol: "cpu",
-        explanation: "Series S declares less title memory (Automatic picks it on Macs with 24 GB or less).",
-        switchNames: [])
+    static func console(label: String) -> QuickRow {
+        QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
+    }
     static let runtime = QuickRow(title: "Runtime", symbol: "memorychip.fill",
         explanation: "x86_64 under Rosetta, or arm64 on the recompiled title when the build has it.", switchNames: [])
     static let window = QuickRow(title: "Window", symbol: "macwindow",
@@ -156,7 +159,9 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
     }
 
     /// Every switch the preset sets, with the simple settings' own.
-    var allSwitches: [String: String] { quick.switches().merging(switches) { _, own in own } }
+    func allSwitches(for runtime: Runtime) -> [String: String] {
+        quick.switches(for: runtime).merging(switches) { _, own in own }
+    }
 
     /// Reads apps/macos-launcher/presets/*.json of the repository (else of the launcher's own source).
     static func shipped(repository: URL) -> [LauncherPreset] {

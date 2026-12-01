@@ -63,16 +63,11 @@ pub(crate) fn signal_event(event: usize) {
 
 struct TitleGuard {
     guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
-    held: Option<std::time::Instant>,
+    held: Option<frame_time::LockTiming>,
     kind: Metric,
 }
 
 impl TitleGuard {
-    fn kind(mut self, kind: Metric) -> Self {
-        self.kind = kind;
-        self
-    }
-
     fn may_reclaim_memory(&self) -> bool {
         // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
         // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
@@ -107,6 +102,7 @@ impl Drop for TitleGuard {
         super::list_local::drain_retired();
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
+        let mut wake_timer = false;
         if let Some(guard) = self.guard.as_mut() {
             if !std::thread::panicking()
                 && REFRESH_DUE.swap(false, Ordering::AcqRel)
@@ -121,26 +117,33 @@ impl Drop for TitleGuard {
             {
                 ready_memory = t.0.host.take_ready_memory();
             }
-            TIMER_PENDING.store(
-                guard.as_ref().is_some_and(|t| t.0.timer_needed()),
-                Ordering::Release,
-            );
+            let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
+            TIMER_PENDING.store(pending, Ordering::Release);
+            if super::timer_wake::enabled() {
+                wake_timer = super::timer_wake::publish(
+                    pending,
+                    guard.as_ref().is_some_and(|t| t.0.timer_poll_needed()),
+                );
+            }
         }
-        if let Some(held) = self.held {
+        if let Some(held) = self.held.take() {
             frame_time::lock_released(held, self.kind);
         }
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
         drop(self.guard.take());
+        if wake_timer {
+            super::timer_wake::wake();
+        }
         drop(ready_memory);
     }
 }
 
-fn lock() -> TitleGuard {
+fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther };
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
+    let mut guard = TitleGuard { guard: Some(guard), held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
     guard
@@ -229,6 +232,9 @@ fn enqueue_deferred(op: DeferredOp) {
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, 1);
         DEFERRED_ANY.store(true, Ordering::Release);
+        if prev == 0 {
+            super::timer_wake::wake();
+        }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
     if flush {
@@ -248,6 +254,9 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, added);
         DEFERRED_ANY.store(true, Ordering::Release);
+        if prev == 0 {
+            super::timer_wake::wake();
+        }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
     if flush {
@@ -313,7 +322,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    let held = waiting.map(frame_time::lock_acquired);
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
@@ -322,7 +331,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
 
 #[cfg(test)]
 pub(super) fn lock_for_test() -> impl Drop {
-    lock()
+    lock(Metric::HoldOther)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -415,7 +424,7 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
 
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
+    let mut guard = lock(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
             return None;
@@ -466,8 +475,16 @@ fn start_timer() {
         .spawn(|| {
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
             let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
+            let completion_wake = idle_check && super::timer_wake::enabled();
+            if completion_wake {
+                super::timer_wake::install();
+            }
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                if completion_wake {
+                    super::timer_wake::wait();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let pending = TIMER_PENDING.load(Ordering::Acquire);
                 if idle_check && !pending && !DEFERRED_ANY.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
@@ -492,7 +509,7 @@ fn start_timer() {
                     }
                 } else {
                     let asked = std::time::Instant::now();
-                    let mut guard = lock().kind(Metric::HoldTimer);
+                    let mut guard = lock(Metric::HoldTimer);
                     let got = std::time::Instant::now();
                     if let Some(t) = guard.as_mut() {
                         frame_time::count(Metric::TimerTicks, 1);
@@ -508,6 +525,12 @@ fn start_timer() {
 }
 
 fn refresh(t: &mut MetalTitle) {
+    // The 8 ms completion fallback is already slower than the periodic timer.
+    // Keep its retry cadence even when a submit has announced a handoff.
+    if !super::timer_wake::coalesce_pump()
+        || t.timer_should_pump(
+            !super::timer_wake::enabled() && super::timer_wake::SubmitHandoff::imminent(),
+        )
     {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
@@ -515,7 +538,9 @@ fn refresh(t: &mut MetalTitle) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+        if last.is_none_or(|l| l.elapsed().as_secs() >= 5)
+            && super::timer_wake::stuck_scan_due()
+        {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
@@ -735,6 +760,9 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+/// Submission order, also held when an A/B phase changes at a present boundary.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -743,10 +771,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
@@ -786,26 +814,35 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             // first submission of a frame takes a round of probes; the others sync what is already
             // known dirty or not loaded (`Title::take_probe_round`).
             let frame = crate::frame::current();
-            if let Some(w) = worker {
-                let mut jobs = Vec::new();
-                if let Some(results) = finished {
-                    jobs.extend(t.apply_probes(results));
-                }
-                if hand_over && t.take_probe_round(frame) {
+            let jobs = if let Some(w) = worker {
+                let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
+                let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
                     w.hand_over(snapshot);
-                    jobs.extend(initial);
+                    initial
                 } else {
-                    jobs.extend(t.dirty_jobs());
+                    t.dirty_jobs()
+                };
+                // Keep the current write-event snapshot when both rounds name the same copy.
+                use super::textures::write_watch::{Mode, mode};
+                if mode() == Mode::On {
+                    jobs.extend(earlier);
+                    jobs
+                } else {
+                    earlier.extend(jobs);
+                    earlier
                 }
-                jobs
             } else if !t.take_probe_round(frame) {
                 t.dirty_jobs()
             } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
-            } else { t.sync_jobs() }
+            } else { t.sync_jobs() };
+            if jobs.is_empty() && probes.is_none() {
+                handoff.arm();
+            }
+            jobs
         })
         .unwrap_or_default();
         if worker.is_some() {
@@ -828,6 +865,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
         }
     }
+    handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
@@ -1992,6 +2030,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     pipeline_trace::present(frame);
     note_present_gap();
+    super::exposure::presented();
     pass_present(resource);
     let shown = with_title(|t| {
         super::ic_trace::present(t);
@@ -2000,6 +2039,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
     });
+    let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
         Some(Ok(false)) => {
@@ -2009,7 +2049,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     super::textures::maybe_log_watch_trace(false);
-    frame_time::report();
+    super::ab::present(presented, &SUBMIT_ORDER);
 }
 
 /// Nanoseconds since the first present, at the last present.
@@ -2088,7 +2128,7 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
         return;
     }
     let returned = {
-        let mut guard = lock().kind(Metric::HoldResource);
+        let mut guard = lock(Metric::HoldResource);
         match guard.as_mut() {
             Some(t) => t.0.host.defer_or_return_memory(raw),
             None => Some(raw),
@@ -2562,6 +2602,15 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
+/// A title barrier call (`what`) in the pass trace's window, at the command it comes before, so
+/// `PASS ... kind=title-barrier` lines sit between the dispatches around them.
+pub(crate) fn pass_note_barrier(this: This, what: &str) {
+    with_plain_list(this, |l| {
+        let at = l.list.cmds.len();
+        l.list.notes.push((at, format!("kind=title-barrier {what}")));
+    });
+}
+
 pub(crate) fn barrier(this: This) {
     with_plain_list(this, |l| {
         if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
@@ -2700,7 +2749,7 @@ fn a_compiler_crash_spends_the_frame_budget() {
     }
     // The budget is the process's and every other test reads it under `TITLE`: hold it, and start
     // the frame here, so no test of theirs runs while this one has spent the budget.
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     whole_frame();
     let _whole = Whole;
     let before = frame_left_now();
@@ -3902,7 +3951,7 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
     assert!(!shader.native_ready());
 
     {
-        let _title = lock();
+        let _title = lock(Metric::HoldOther);
         *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
     }
     let translated = Cell::new(0);
@@ -5446,9 +5495,9 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 
 /// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
 /// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
-/// first entry, and for a root view its title address, whether a pool maps it and its first
-/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
-/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// first entry, and for a root view its title address, whether a pool maps what was read and its
+/// first 256 bytes (128, 64 or 32 near the end of a mapping: `root_words`) as title memory holds
+/// them when the dispatch is recorded (the GPU reads them later). A program handed title addresses in root views (the ray-tracing structure builder's)
 /// names no view the pass trace can list: this is where its buffers and counts show.
 fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
     static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5465,10 +5514,8 @@ fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
                 tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
             }
             Some(super::list::Root::View(address)) => {
-                let mut bytes = [0u8; 32];
-                let read = super::safe_read(*address as *const u8, &mut bytes);
-                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
-                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+                let (read, head) = super::root_words::view_words(*address);
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, head.len() as u64 * 4).is_some(), read, ?head, "compute root");
             }
             Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
             None => {}
@@ -6509,7 +6556,7 @@ pub(crate) fn with_spent_frame_budget<R>(f: impl FnOnce() -> R) -> R {
             *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
         }
     }
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     let _reset = Reset;
     spend_frame_budget();
     f()
@@ -6710,7 +6757,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // `HoldTimer`: a timer-kind lock must NEVER drop `RawMemory`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        let mut timer_guard = lock().kind(Metric::HoldTimer);
+        let mut timer_guard = lock(Metric::HoldTimer);
         let ready = timer_guard
             .as_mut()
             .is_some_and(|t| !super::host::has_live_own_wraps() || t.0.host.has_ready_memory_for_test());
@@ -6725,7 +6772,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // Now a title-thread lock (`HoldResource`) must reclaim and drop `raw` strictly after
     // releasing `TITLE`.
     {
-        let _title_guard = lock().kind(Metric::HoldResource);
+        let _title_guard = lock(Metric::HoldResource);
     }
     assert_eq!(
         drop_state.load(Ordering::Acquire),
