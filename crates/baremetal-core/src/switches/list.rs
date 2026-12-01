@@ -53,8 +53,6 @@ super::switches! {
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
-    WATCH: List = "unset", App, Deprecated, Value,
-        "<rva>,... (hex): logs the u32 at each title address whenever it changes, polled every 5 ms (Windows host only)";
 
     // Loader
     CRASH_BREAKPOINTS: Bool = "off", Loader, Deprecated, Number,
@@ -541,6 +539,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
+        "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
