@@ -1,0 +1,8 @@
+{
+  "id": "play",
+  "order": 1,
+  "name": "Play",
+  "symbol": "gamecontroller.fill",
+  "summary": "Recommended for playing: 720p at full scale, shaders warmed first, sound on.",
+  "quick": { "quality": "performance", "warmup": "smooth", "mute": false }
+}

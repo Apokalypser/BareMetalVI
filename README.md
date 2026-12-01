@@ -120,6 +120,17 @@ tools/macos/run-summary.sh
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
 
+### The launcher app
+
+Testers who prefer an app to these commands can build the launcher:
+
+```bash
+apps/macos-launcher/build-app.sh
+open "apps/macos-launcher/build/BareMetalVI Launcher.app"
+```
+
+It drives the same scripts. Choose the game folder once, pick a build (it can fetch and build a branch, a pull request or a local worktree), pick a preset or a few simple settings, and press Play. Stop ends the run cleanly, and **Copy tester report** prepares the issue body and the scrubbed log. Every `BAREMETAL_*` switch can be set from its Switches page. Details: [apps/macos-launcher/README.md](apps/macos-launcher/README.md).
+
 ### Controls
 
 | Keys | Pad |
