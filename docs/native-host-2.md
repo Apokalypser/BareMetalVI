@@ -2754,16 +2754,6 @@ Tests (`baremetal-gpu`): `native::memory::tests::read_mapped_with_coalesces_adja
 `native::textures::tests::read_texture_chunk_coalesces_adjacent_readable_regions`, and
 `native::tests::texture_tests::streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads`.
 
-## Zero levels after an `Unmap` of a barrier-owned texture (#489)
-
-A clear `uploaded_mips` bit means the host level is still zero. A GPU-owned texture breaks that:
-the GPU wrote its levels. With `BAREMETAL_BARRIER_OWNERSHIP=1`, an `Unmap` with no `Map` seen first
-(`cpu_wrote_texture(.., true)`) gave a sampled texture back to title memory with `uploaded_mips`
-still 0. The blank-texture shortcut in `Job::read` and the zero-mip skip in `detile_changed` then
-dropped the zeros the CPU wrote, and the old GPU texels stayed. That branch now sets `u32::MAX`, as
-`follow_memory` (the `Map` path) does. The `Recording` backend now records texture uploads. Test:
-`native::textures::barrier_ownership_tests::unmap_of_a_gpu_written_texture_uploads_its_zero_levels`.
-
 ## Exact Wave64 pair lookups for selects and carry-ins (#13, #12)
 
 Six Wave64 programs (five vertex-as-mesh `FSPG` stage 0: `0f2e7d548372d843`, `45e38a97f9068af1`, `a2372791cc7478bc`, `d329c7d2330782db`, `e529840c88de7d46`; one compute: `2e847f25346f9f21`) write a compare mask into a Wave64 SGPR pair (e.g. `v_cmp_* s[10:11]`), read it in `v_cndmask_b32` (and `v_add_co_ci_u32` in `2e847f25346f9f21`), and later overwrite the high dword and re-pair the low dword. `Lanes::finish` dropped every ambiguous low dword from `Structured::masks` and `Structured::other`, and `v_cndmask_b32`, `*_co_ci_u32`, and `selects_by_lane_set` looked up masks only by low dword, refusing all six as `"a select on an untracked mask"` (or `"a carry-in from an untracked mask"`).
