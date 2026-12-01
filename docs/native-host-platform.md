@@ -465,7 +465,7 @@ Guesses: the console's system reports itself as Windows 10.0, and the build is t
 
 ## The recompiled (arm64) path: CPU features and diagnostics (#166)
 
-**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). The GDK reference settles the instruction sets: the Series X|S CPU supports AVX2, BMI and FMA, and not AVX-512 (#40). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` answers yes for AVX and AVX2 (the reference gives the instruction sets, not that function's answers), and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
+**CPU features.** `IsProcessorFeaturePresent` (`host_posix/system.rs`) reports SSE through SSE4.2, RDTSC, NX, CX16, XSAVE and RDRAND on every host, and AVX and AVX2 only on the arm64 path, whose recompiled code lifts them; the Rosetta path keeps the answer it had before that port. The runtime's CPUID (`rt_host.c`, `rt_cpuid`) answers as a retail Zen 2 with the console's core count ([recompiler.md](recompiler.md), "Runtime"). The Series X|S CPU (Zen 2) supports AVX2, BMI and FMA, and not AVX-512 (#40). Guesses, marked in the code: the console's own `IsProcessorFeaturePresent` answers yes for AVX and AVX2, and the CPUID family, model and brand string match a retail part rather than values read from a console (the title's feature checks are the only consumer).
 
 **Diagnostics** (off unless set):
 
@@ -679,13 +679,11 @@ All of it is in `native::pool_trace` and logs numbers and addresses only.
   page it can not read, counting over chunks, descriptors found once through the values that point at
   them).
 
-## Method tables checked against the GDK reference (#40)
+## Method tables (#40)
 
-Every command list, queue and device slot we bind was compared, by a script over the 2026.10
-reference's function tables (each interface's whole table, nested parent tables included), with
-the method the reference has there. All match:
+The methods behind every command list, queue and device slot we bind:
 
-* **List and queue layouts.** The reference's tables are the title's *newer* layouts. The two
+* **List and queue layouts.** The two
   methods the newer layouts have in front of the rest are InsertGpuMarker and InsertTimingMarker:
   after EndEvent, so just before ExecuteIndirect in a list and just before Signal in a queue. That
   is the "every slot from 0x1d8 (list) / 0x70 (queue) on is two later" rule (`list::newer_slot`).
@@ -694,8 +692,7 @@ the method the reference has there. All match:
   CopyPageMappingsBatchX and 0x108 is ExecuteCommandLists2X.
 * **Newer-only list slots.** 0x470, `(u64)` from the state flush, is OMSetSampleMaskX (a quad
   sample mask, ignored). The title calls the enhanced barrier at 0x490 and the upload allocator at
-  0x4a0. The reference has Barrier at 0x488 and AllocateFromCommandAllocatorX at 0x498, so the
-  title's layout has one method more somewhere between 0x478 and 0x488. Guess: its
+  0x4a0. Guess: the title's layout has one method more somewhere between 0x478 and 0x488, and its
   OMSetFrontAndBackStencilRef is then 0x498, which is not bound (a call logs as a missing method).
 * **Device.** Every bound slot matches. 0x1b8 is CreateDerivedGraphicsPipelineStateX, 0x428 is
   CreatePlacedResourceX1, and the two console pipeline methods are DeserializeGraphicsPipelineStateX
@@ -711,23 +708,18 @@ the method the reference has there. All match:
   * Not read yet: ES, HS, LS and FS. A pipeline with HS or LS pieces is tessellated and is drawn
     without its hull and domain work. `BAREMETAL_TRACE_KIT=1` names them (`graphics stages not
     read:`), so a run counts such pipelines before we decide to refuse them.
-* **Derived pipelines (device 0x1b8).** The records are the reference's derived state descriptions:
+* **Derived pipelines (device 0x1b8).** The records are derived state descriptions:
   tags 0 depth-stencil, 1 rasterizer, 2 blend, 3 sample mask, 4 pixel shader options, 5
   depth-stencil options, 6 shader limits, 7 tessellation parameters. Only 0 to 2 are applied; the
   title's tag 5 (seen with depth records) is ignored (shortcut), so back-face stencil masks and the
   pipeline's stencil reference values are not used. What a call leaves out stays the base
   pipeline's state, which is what `variant::create_variant` does.
-* **Shader metadata.** The GDK's precompiled sample shaders come with the compiler's listing of
-  their metadata. Its used-resource entries have the fields our 0x41 records are read as, in the
-  same order (resource type, root type, table offset, descriptor dwords, lower bound, user-data
-  dword, root slot), then a stride and a dynamic-index flag. In it, a 16-dword root constant
-  starts at user-data dword 8 and the vertex program reads it from s8 to s23: a constant's dwords
-  are consecutive user SGPRs from its record's dword (until now a guess, "Compute root
-  constants"). The pixel program there has 25 user SGPRs (`SPI_SHADER_PGM_RSRC2_PS` 50, the
-  field in bits 1-5) and moves s25 into M0: the primitive mask is the SGPR after the user SGPRs,
-  as the guessed path assumes ("Pixel user SGPRs"). Its descriptor table is one user SGPR (s24)
-  that the code pairs with a zero high half. Where these sit in the title's register image is
-  still from observed values, not the reference.
+* **Shader metadata.** The used-resource entries of the 0x41 records are, in order: resource
+  type, root type, table offset, descriptor dwords, lower bound, user-data dword, root slot, then
+  a stride and a dynamic-index flag. A constant's dwords are consecutive user SGPRs from its
+  record's dword (until now a guess, "Compute root constants"). The primitive mask is the SGPR
+  after the user SGPRs, as the guessed path assumes ("Pixel user SGPRs"). Where these sit in the
+  title's register image is from observed values.
 
 ## Host pages are never unmapped or mapped over
 

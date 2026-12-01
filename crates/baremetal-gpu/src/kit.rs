@@ -1,4 +1,4 @@
-//! `BAREMETAL_TRACE_KIT=1`: what the title uses that the console kit defines and we do not handle
+//! `BAREMETAL_TRACE_KIT=1`: what the title uses of the console's API that we do not handle
 //! (yet), so a run says which of those gaps matter. Each distinct line is logged the first time and
 //! again at 10, 100, 1000, ... sightings, with its count: "kit: <what> <detail> (seen N)".
 //! Off by default; costs one load when off.

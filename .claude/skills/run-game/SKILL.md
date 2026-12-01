@@ -37,7 +37,7 @@ A comma-separated list of `<seconds>:<key>` presses. Key names: a letter, a digi
 
 To drive a headless run step by step instead, set `BAREMETAL_KEYS_FILE=<a file outside the repo>` and append one key name per line while it runs (`echo Enter >> <file>`), after checking each screen with an image dump (`BAREMETAL_TRACE_TARGETS=1 BAREMETAL_DUMP_TARGETS=<dir>,30,15`).
 
-The game saves setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once setup has been completed, later runs skip it and go straight to loading the story. Delete that folder to see the setup screens again.
+The game saves setup choices in `~/.cache/baremetal/data/<title id>/storage`. Once setup has been completed, later runs skip it and go straight to loading the story. Delete that folder to see the setup screens again.
 
 ## Reading the log
 

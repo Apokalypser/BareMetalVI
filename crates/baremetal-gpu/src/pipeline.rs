@@ -1097,10 +1097,10 @@ pub(crate) fn console_compute() -> bool {
     *ON.get_or_init(|| console_pipelines() || baremetal_core::env_on("BAREMETAL_CONSOLE_COMPUTE"))
 }
 
-/// Device methods 0x1c8 and 0x218, the GDK reference's DeserializeGraphicsPipelineStateX and
+/// Device methods 0x1c8 and 0x218, DeserializeGraphicsPipelineStateX and
 /// DeserializeComputePipelineStateX (`(desc, iid, out)`, the pipeline state's IID;
 /// title+0x2477578 and +0x24800d5): a pipeline from the pieces a serialized one was made of.
-/// The graphics description, by the reference: the root signature (+0), then (pointer, size)
+/// The graphics description: the root signature (+0), then (pointer, size)
 /// pairs from +8: 0 the packet (the register image), 1 its metadata, then code and metadata of
 /// each hardware stage: 2/3 PS, 4/5 VS, 6/7 GS (where GFX10 runs vertex work as NGG), 8/9 ES,
 /// 10/11 HS, 12/13 LS, 14/15 FS (0x108 bytes in all). With graphics inference enabled on macOS,
@@ -1241,8 +1241,8 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
 /// 0x60-byte record, the pieces an `FSPX` part is made of (observed at run time, as the console
 /// runtime takes them): pointer and size of the pipeline registers (kind 0, 0x1c bytes), of the
 /// hash (kind 1, 0x14), of the GFX10 code (kind 6) and of the metadata (kind 7); more fields
-/// follow that are not read. The GDK reference's DeserializeComputePipelineStateX description
-/// agrees: the root signature, then the packet, its metadata, and the CS stage's code and
+/// follow that are not read. The DeserializeComputePipelineStateX description
+/// is the root signature, then the packet, its metadata, and the CS stage's code and
 /// metadata, and nothing after (0x48 bytes), so what follows is not part of it. The root signature's blob goes into the part too
 /// ([`baremetal_shader::native::FSPX_ROOT_SIGNATURE`]): it sizes the program's root constants.
 pub(crate) extern "system" fn create_compute_pieces(

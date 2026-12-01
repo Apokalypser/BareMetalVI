@@ -112,7 +112,7 @@ struct List {
     graphics_root_headers: [u32; 128],
     compute_root_headers: [u32; 128],
     pipeline_shadow: [u32; 8],
-    /// Room past the console's fields, which end at 0x564 in the kit we read; kept so that a
+    /// Room past the console's fields, which end at 0x564 in the layout we know; kept so that a
     /// later layout's additions do not reach our fields.
     newer: [u32; 256],
     /// Ours, after the console layout: memory handed out by
@@ -1413,10 +1413,10 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` flag `USE_THREAD_DIMENSIONS` (GDK reference, `D3D12XBOX_DISPATCH_FLAGS`): the
+/// `DispatchX` flag `USE_THREAD_DIMENSIONS`: the
 /// counts are threads, not groups, so the last group in a dimension is partial.
 const DISPATCH_THREADS: u32 = 0x20;
-/// `DispatchX` flag `W32` (same reference): the program runs in 32-lane waves, which its own
+/// `DispatchX` flag `W32`: the program runs in 32-lane waves, which its own
 /// header says too.
 const DISPATCH_WAVE32: u32 = 0x8000;
 
@@ -2179,7 +2179,7 @@ extern "system" fn native_mesh(this: This, x: u32, y: u32, z: u32) {
     crate::native::glue::dispatch_mesh(this, [x, y, z], None);
 }
 
-/// What a `DispatchMeshX(x, flags, indirect, payload)` launches. From the GDK reference
+/// What a `DispatchMeshX(x, flags, indirect, payload)` launches
 /// (`docs/native-host.md`, "Indirect mesh dispatches"): every console mesh launch is
 /// one-dimensional, `x` groups; flags 1 launches the bound pipeline's amplification stage
 /// instead of its mesh stage; `indirect` is where an amplification launch WRITES its
@@ -2194,7 +2194,7 @@ pub(crate) enum MeshX {
     MeshWithPayload,
     /// The amplification stage, writing records and payloads for a later `ExecuteIndirect`.
     Amplification,
-    /// Flags the reference does not name, or an argument address without an amplification launch.
+    /// Flags with no known meaning, or an argument address without an amplification launch.
     Malformed,
 }
 
@@ -2620,9 +2620,8 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
-/// on is two later (taken here as starting exactly at 0x1d8). The GDK reference (#40) names the
-/// two: InsertGpuMarker and InsertTimingMarker, after EndEvent; its 2026.10 list table is this
-/// newer layout, and every slot bound here has the method it names there. Inferred first from
+/// on is two later (taken here as starting exactly at 0x1d8). The
+/// two are InsertGpuMarker and InsertTimingMarker, after EndEvent (#40). Inferred from
 /// the title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
 /// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
 /// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
@@ -2638,12 +2637,11 @@ extern "system" fn sample_mask_x(_this: This, _mask: u64) {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused: the GDK reference's
+/// called from the title's state flush with its result unused:
 /// OMSetSampleMaskX, a quad sample mask.
-/// Guess: in the 2026.10 reference Barrier is 0x488 and AllocateFromCommandAllocatorX 0x498, one
-/// slot before where the title calls them (0x490, 0x4a0). So the title's layout has one method
-/// more between OMSetSampleMaskX (0x470) and Barrier, and its OMSetFrontAndBackStencilRef would
-/// be 0x498 (not bound: a call to it logs as a missing method).
+/// Guess: the title's layout has one method more between OMSetSampleMaskX (0x470) and Barrier
+/// (0x490), and its OMSetFrontAndBackStencilRef would be 0x498 (not bound: a call to it logs as
+/// a missing method).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
@@ -2677,7 +2675,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table::new("list", list_table(true));
 
 #[cfg(test)]
 mod layout_tests {
-    /// The offsets the console's inline code uses (the kit's command-list class).
+    /// The offsets the console's inline code uses.
     #[test]
     fn the_inline_state_sits_where_the_console_keeps_it() {
         use std::mem::offset_of;
@@ -2767,10 +2765,10 @@ mod tests {
         assert!(!thread_counts(0x8000));
     }
 
-    /// The GDK reference's `DispatchMeshX` launches (#40): flags 1 is an amplification launch
+    /// `DispatchMeshX` launches (#40): flags 1 is an amplification launch
     /// whose argument address is an output, and a mesh launch has no argument address.
     #[test]
-    fn dispatch_mesh_x_launches_follow_the_reference() {
+    fn dispatch_mesh_x_launches_are_classified() {
         assert_eq!(mesh_x(0, 0, 0), MeshX::Mesh);
         assert_eq!(mesh_x(0, 0, 0x1_0000), MeshX::MeshWithPayload);
         assert_eq!(mesh_x(1, 0x2_0000, 0x3_0000), MeshX::Amplification);

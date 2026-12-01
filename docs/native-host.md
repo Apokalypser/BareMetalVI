@@ -237,9 +237,9 @@ See [switch documentation](switches/) for individual switch entries.
 
 [Text drawn as boxes: blend from the 0x1c8 register image (resolved)](native-host-rendering.md#text-drawn-as-boxes-blend-from-the-0x1c8-register-image-resolved)
 
-<a name="method-tables-checked-against-the-gdk-reference-40"></a>
+<a name="method-tables-40"></a>
 
-[Method tables checked against the GDK reference (#40)](native-host-rendering.md#method-tables-checked-against-the-gdk-reference-40)
+[Method tables (#40)](native-host-rendering.md#method-tables-40)
 
 <a name="kit-gaps-the-title-may-hit-baremetal_trace_kit1"></a>
 

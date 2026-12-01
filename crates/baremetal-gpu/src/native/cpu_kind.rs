@@ -1,7 +1,7 @@
 //! How the title asked the CPU to map each range of its graphics memory, kept while
 //! `BAREMETAL_TEXTURE_BACK` is on (`1`, `water` or `all`; #22). The console gives the CPU cached memory where a title
 //! means to read what the GPU writes, and write-combined memory (uncached, slow to read) for the
-//! GPU's own data (the GDK reference, features/graphics/graphics-memory-overview.md). So a
+//! GPU's own data. So a
 //! GPU-written texture in cached memory looked like one the title may read on the CPU. The copy-back
 //! names the kind of each texture it copies; it does not tell them apart: the ocean's displacement
 //! maps the title reads (#83) are write-combined, as were all 302 an interior run copied.
@@ -15,7 +15,7 @@
 //! `BAREMETAL_TRACE_XMEM_PROTECT=1` keeps them too, with the whole protection the title gave (#23):
 //! besides the host's `PAGE_*` bits (0x1ff), write-combining and uncached, it holds the console's
 //! `PAGE_GRAPHICS_*` bits, the GPU's access (no access, read-only, read-write, execute, coherent,
-//! no-cache; the GDK reference). The host drops them: our GPU side reads through the CPU. The trace
+//! no-cache). The host drops them: our GPU side reads through the CPU. The trace
 //! logs each `XMemVirtualAlloc` and how much of what the texture scanner watches lies in each
 //! protection, to see what knowing them could save: memory the CPU may not write needs no scan or
 //! probe, memory the GPU may only read no copy-back. Values are printed raw; which bit is which
@@ -45,7 +45,7 @@ impl Kind {
     }
 
     /// From the memory type in `XMemAlloc`'s attributes (bits 29-32): the write-combined types
-    /// are 1, 2, 5, 8 and 12, the uncached one 9 (the GDK reference's `XALLOC_MEMTYPE_*`).
+    /// are 1, 2, 5, 8 and 12, the uncached one 9.
     pub fn from_attributes(attributes: u64) -> Kind {
         match attributes >> 29 & 0xf {
             1 | 2 | 5 | 8 | 12 => Kind::WriteCombined,

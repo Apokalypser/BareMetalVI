@@ -237,9 +237,9 @@ These frozen notes are organized by topic. The links in this index preserve the 
 
 [Mesh pipeline preparation outside the recording locks (#202)](native-host-gpu.md#mesh-pipeline-preparation-outside-the-recording-locks-202)
 
-<a name="method-tables-checked-against-the-gdk-reference-40"></a>
+<a name="method-tables-40"></a>
 
-[Method tables checked against the GDK reference (#40)](native-host-platform.md#method-tables-checked-against-the-gdk-reference-40)
+[Method tables (#40)](native-host-platform.md#method-tables-40)
 
 <a name="why-table-entries-are-mirrored-again-15"></a>
 

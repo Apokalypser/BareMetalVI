@@ -210,7 +210,7 @@ type R<T> = Result<T, String>;
 /// Reads of a fixed stack slot (`[rsp + d]`) in a polling loop: a short loop that only reads memory and tests what
 /// it read (loads, compares, branches; no call, no store, no register arithmetic, so nothing of its own changes from
 /// one turn to the next). Only another thread can end it: a waiter spins on a counter it handed out by address
-/// (rva 0x9dd0da: workers `lock inc` it, the waiter does `mov eax, [rsp + 0x48]` / `cmp eax, 8` / `jne` back), and
+/// (workers `lock inc` it, the waiter does `mov r, [rsp + d]` / `cmp r, n` / `jne` back), and
 /// as a plain access clang takes the read as loop-invariant and the loop as endless (`b .`). These are emitted as
 /// shared accesses, which it must repeat (and which order what follows them, as the spin's exit must). (A loop
 /// with `pause` keeps its reads in any case: `pause` is a compiler barrier.)
@@ -1516,26 +1516,26 @@ mod tests {
 
     #[test]
     fn a_stack_slot_a_loop_spins_on_is_read_as_shared() {
-        // rva 0x9dd0da: the workers' counter, handed out by address, on the waiter's stack.
+        // A counter other threads bump, handed out by address, on the waiter's stack.
         let c = lifted(|a| {
             let mut spin = a.create_label();
-            a.mov(dword_ptr(rsp + 0x48), 0)?;
+            a.mov(dword_ptr(rsp + 0x38), 0)?;
             a.set_label(&mut spin)?;
-            a.mov(eax, dword_ptr(rsp + 0x48))?;
-            a.cmp(eax, 8)?;
+            a.mov(eax, dword_ptr(rsp + 0x38))?;
+            a.cmp(eax, 3)?;
             a.jne(spin)?;
-            a.mov(ecx, dword_ptr(rsp + 0x50))?;
+            a.mov(ecx, dword_ptr(rsp + 0x30))?;
             a.ret()
         });
-        assert!(c.contains("r0 = (u32)((u64)sld32((u8*)(r4 + (u64)(s64)72ll)));"), "{c}");
+        assert!(c.contains("r0 = (u32)((u64)sld32((u8*)(r4 + (u64)(s64)56ll)));"), "{c}");
         // Outside the loop, and in one that writes the slot or calls, the stack stays plain.
-        assert!(c.contains("ld32((u8*)(r4 + (u64)(s64)80ll))") && !c.contains("sld32((u8*)(r4 + (u64)(s64)80ll))"), "{c}");
+        assert!(c.contains("ld32((u8*)(r4 + (u64)(s64)48ll))") && !c.contains("sld32((u8*)(r4 + (u64)(s64)48ll))"), "{c}");
         let c = lifted(|a| {
             let mut again = a.create_label();
             a.set_label(&mut again)?;
-            a.mov(eax, dword_ptr(rsp + 0x48))?;
-            a.inc(dword_ptr(rsp + 0x48))?;
-            a.cmp(eax, 8)?;
+            a.mov(eax, dword_ptr(rsp + 0x38))?;
+            a.inc(dword_ptr(rsp + 0x38))?;
+            a.cmp(eax, 3)?;
             a.jne(again)?;
             a.ret()
         });
@@ -1544,8 +1544,8 @@ mod tests {
             let (mut again, mut callee) = (a.create_label(), a.create_label());
             a.set_label(&mut again)?;
             a.call(callee)?;
-            a.mov(eax, dword_ptr(rsp + 0x48))?;
-            a.cmp(eax, 8)?;
+            a.mov(eax, dword_ptr(rsp + 0x38))?;
+            a.cmp(eax, 3)?;
             a.jne(again)?;
             a.set_label(&mut callee)?;
             a.ret()

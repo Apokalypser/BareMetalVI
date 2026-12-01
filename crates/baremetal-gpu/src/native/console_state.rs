@@ -1,9 +1,9 @@
 //! The graphics state of the console's pipelines.
 //!
-//! Device method 0x1b8 is CreateDerivedGraphicsPipelineStateX (the GDK reference), `(this, base,
+//! Device method 0x1b8 is CreateDerivedGraphicsPipelineStateX, `(this, base,
 //! count, records, iid, out)`: `base` is the pipeline 0x1c8 (DeserializeGraphicsPipelineStateX)
 //! made, `records` is `count` records of [`RECORD_WORDS`] dwords, and the result (the pipeline
-//! state's IID) is the pipeline to draw with. A record is the reference's derived state
+//! state's IID) is the pipeline to draw with. A record is a derived state
 //! description: a type and then the structure of that type (a union, the blend description the
 //! largest):
 //!
@@ -23,9 +23,9 @@
 //! then the back faces' stencil read and write masks and four 8-bit stencil reference values (test
 //! front, test back, operation front, operation back).
 //!
-//! A pipeline 0x1c8 makes carries its state in its packet (the register image: the reference lists
-//! blend, rasterizer, depth-stencil and target state there), and a derived pipeline keeps whatever
-//! its records leave out from `base` (the reference: "any state not overridden" is the source
+//! A pipeline 0x1c8 makes carries its state in its packet (the register image: it holds
+//! blend, rasterizer, depth-stencil and target state), and a derived pipeline keeps whatever
+//! its records leave out from `base` (any state a record does not override is the source
 //! pipeline's). That is what `variant::create_variant` does: it starts from a copy of `base`'s
 //! state, which is [`Graphics::default`] unless the guessed path read state from the register
 //! image (`Graphics::guess_from`). Target formats and topology are in no record: a draw has them

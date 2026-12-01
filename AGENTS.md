@@ -2,19 +2,13 @@
 
 A console title running natively on Apple Silicon, named baremetal (the project grew out of the VIctory emulator). The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/baremetal-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/baremetal-gpu`, `crates/baremetal-metal`, `crates/baremetal-shader`). Deep notes: `docs/native-host.md` (frozen: no new entries). Open problems are the repository's issues, ranked `P0` to `P2` and planned by milestone in `docs/ROADMAP.md`.
 
-The rules for merging, evidence, switches and docs are in [CONTRIBUTING.md](CONTRIBUTING.md), "Rules", and apply to you in full. This file adds the rules for agents, the GDK reference, and the commands.
+The rules for merging, evidence, switches and docs are in [CONTRIBUTING.md](CONTRIBUTING.md), "Rules", and apply to you in full. This file adds the rules for agents and the commands.
 
 ## Hard rules
 
 The hard rules are the first section of [CONTRIBUTING.md](CONTRIBUTING.md): nothing from the game is committed, posted or sent to any external service or model; no vendored Apple Metal Shader Converter files; no AI attribution lines. `cargo xtask policy` enforces the file rules. Dumps and traces go to a folder outside the repo. Guesses about undocumented console behaviour are marked in the code with a comment that cites an issue number.
 
-## The GDK reference (GDKX)
-
-A team member who has the GDKX (docs, headers, samples) on their own machine may read it there as a reference to check how the console behaves: D3D12.X/XS function tables and structs, indirect argument types, GameInput, XMem, XGameRuntime. Several guesses were settled this way.
-
-- Handling: it stays on the machine where it is. Never commit, vendor, attach, paste or send its files, headers, samples or passages anywhere: not into the repo, issues, PRs or chats, and not to any external service or model. Don't link its libraries, and don't run its installers or scripts. Treat the confidentiality notices that ship with it as binding on how it is handled.
-- What goes in the repo is our own code plus short facts in our own words, cited as "the GDK reference": for example, "indirect argument type 105 is DISPATCH_L2". When a fact replaces a marked guess, remove the guess marker and say in the issue what the reference settled.
-- Method slots: count every entry of the interface's whole function table in the header, nested parent tables included (IUnknown 3, ID3D12Object 4, then for a command list GetDevice and GetType), times 8. Do it with a small script over the `(D3DAPI* Name)` lines, not by hand. The 2026.10 headers have a newer list and queue layout than the title was built with. The title's layout lacks `InsertGpuMarker` and `InsertTimingMarker` (list: just before ExecuteIndirect; queue: just after EndEvent), so its slots from there on are 0x10 lower. Example: DispatchX is entry 80 (0x280) in the header's list table, 0x270 in the older layout. Don't use a fixed offset from the header's own struct: it holds only right on one side of that gap.
+Console behaviour facts in this repo come from our own measurements and public documentation; don't add notes about non-public SDK material.
 
 ## Build and check
 
@@ -41,7 +35,7 @@ You need your own copy of the game. Windowed, for a person: `tools/macos/run-nat
 
 - Run one game at a time. If several agents share a machine, serialise runs with a lock: `/usr/bin/lockf -k /tmp/baremetal-game.lock nice tools/macos/run-native.sh --headless --seconds 150 <game folder>` (`--seconds` ends the run cleanly).
 - Keep builds polite: `-j6` or fewer, under `nice`.
-- The game saves its setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once setup has been completed, runs skip the setup screens; delete that folder to see them again.
+- The game saves its setup choices in `~/.cache/baremetal/data/<title id>/storage`. Once setup has been completed, runs skip the setup screens; delete that folder to see them again.
 
 ## Checking a translator change on a shader corpus
 

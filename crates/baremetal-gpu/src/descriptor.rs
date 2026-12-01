@@ -791,7 +791,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// `BAREMETAL_TRACE_KIT`: a buffer view with the console's strided-typed flag (2), whose element
-/// count the kit says is a byte offset there; a placed shader-resource view with an image format
+/// count is a byte offset there; a placed shader-resource view with an image format
 /// (word 12) of its own.
 fn kit_view(view: &View) {
     const BUFFER: u32 = 1;

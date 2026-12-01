@@ -647,7 +647,7 @@ pub(crate) fn metadata_resources(
             // after it are the constant's: 1 for graphics (observed: the sampler index, b500)
             // and compute without a root signature, widened by `expand_constants`; compute's
             // root signature count otherwise. The N dwords are consecutive user SGPRs from the
-            // record's dword (the GDK reference; docs/native-host.md, "Compute root constants").
+            // record's dword (docs/native-host.md, "Compute root constants").
             RootType::Constants => {
                 constants(u.slot).map_err(|what| ShaderError::FspxRoot { root: e[5], what })?
             }

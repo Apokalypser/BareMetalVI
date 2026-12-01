@@ -62,7 +62,7 @@ pub fn decode_function_ext(img: &Image, f: &Func, data: &[(u64, u64)]) -> (Vec<I
         let ins_now: Vec<Instruction> = by_ip.values().copied().collect();
         let tables = find_jump_tables(img, f, &ins_now);
         // A table inside the function is data: the junk it decodes as has branches into the middle of real code
-        // (rva 0x1aa24 of a DLL, `jle` into a `lea` of a cold tail), which must not resync the decode there.
+        // (a `jcc` into the middle of an instruction of a cold tail), which must not resync the decode there.
         let data: Vec<(u64, u64)> = data
             .iter()
             .copied()
@@ -180,9 +180,9 @@ pub fn find_jump_tables_ext(
     for (n, j) in ins.iter().enumerate() {
         if j.code() == Code::Jmp_rm64 && j.op0_kind() == OpKind::Memory {
             // `jmp qword ptr [base + 8*idx]`: a table of 64-bit addresses (an interpreter's handlers, each ending in
-            // the same dispatch: rva 0x3de2612, 530 of them), its base an `lea base, [rip + table]` of the function.
+            // the same dispatch), its base an `lea base, [rip + table]` of the function.
             // Every such `lea` of the function is a table: an interpreter can pick one of several tables of handlers
-            // on entry (rva 0x5141259: `lea rdx` of two side-by-side tables on two paths into one dispatch), and only
+            // on entry (an `lea base` of one of two side-by-side tables on each of two paths into one dispatch), and only
             // taking the nearest one left the other's handlers with no entry.
             let b = j.memory_base();
             if j.memory_index_scale() == 8 && j.memory_index() != Register::None && b != Register::None && !j.is_ip_rel_memory_operand() {
@@ -201,7 +201,7 @@ pub fn find_jump_tables_ext(
             continue;
         }
         // The load can be far ahead of the jump in the same block: clang schedules a case's vector set-up between
-        // them (rva 0x4c2b4dd: `movsxd` / `add` 85 instructions before the `jmp rax`), so the window reaches back to
+        // them (the `movsxd` / `add` can be many more than 40 instructions before the `jmp reg`), so the window reaches back to
         // the block's start (`feeds_jump` stops at any join anyway), and at least 40 instructions.
         let blk = (1..n)
             .rev()
@@ -300,12 +300,12 @@ pub fn find_jump_tables_ext(
 /// on the way from the load to the jump nothing writes those registers otherwise, breaks the flow (the code after an
 /// unconditional jump or a return is not reached from the load) or joins another path (a branch target, the jump
 /// included). Else the jump is another one through a register: a virtual call in tail position right after a
-/// switch (rva 0x1ffa572, `mov rax, [rcx]` / `mov rax, [rax + 0x78]` / `jmp rax` behind the switch's own `jmp rax`)
+/// switch (`mov r, [obj]` / `mov r, [r + slot]` / `jmp r` behind the switch's own `jmp r`, the same register)
 /// was taken for the switch, and its target trapped as a case out of the table.
 ///
 /// The added base can also be another register set by `lea r, [rip + x]` (MSVC loads into the base register itself,
-/// `mov edx, [rdx + 4*rcx + table]`, then takes `__ImageBase` again: `lea rcx, [rip - x]` / `add rdx, rcx` /
-/// `jmp rdx`, Bink rva 0x1751d). Returns the address the cases are relative to: `base_va` (the load's base) or that
+/// `mov r1d, [r1 + 4*idx + table]`, then takes `__ImageBase` again: `lea r2, [rip - x]` / `add r1, r2` /
+/// `jmp r1`). Returns the address the cases are relative to: `base_va` (the load's base) or that
 /// `lea`'s.
 fn feeds_jump(
     ins: &[Instruction],
@@ -520,7 +520,7 @@ fn index_bound(
                 }
             }
         }
-        // `and ecx, 0x1f`: the value is below the mask plus one (Bink rva 0x174fe, ahead of a byte table).
+        // `and reg, 2^n - 1`: the value is below the mask plus one (for example ahead of a byte table).
         if i.mnemonic() == M::And && i.op0_kind() == OpKind::Register && matches!(i.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64) {
             let m = i.immediate(1) & 0xffff;
             if i.immediate(1) == m && (m + 1).is_power_of_two() {
@@ -1131,17 +1131,17 @@ mod tests {
 
     #[test]
     fn a_check_of_a_value_changed_after_it_does_not() {
-        // The a3 trap (rva 0x53bf9ef): `cmp r8d, 7` / `jae`, then `add r8d, 2`; the table had 8 entries, the check
-        // gave 7.
+        // The index is checked, then changed before the load: `cmp idx, n` / `jae`, then `add idx, k`; the check
+        // does not bound the table.
         let b = bound(|a, t| {
             let mut out = a.create_label();
-            a.cmp(r8d, 7)?;
+            a.cmp(edx, 5)?;
             a.jae(out)?;
-            a.add(r8d, 2)?;
-            a.lea(r9, ptr(t))?;
-            a.movsxd(r8, dword_ptr(r9 + r8 * 4))?;
-            a.add(r8, r9)?;
-            a.jmp(r8)?;
+            a.add(edx, 3)?;
+            a.lea(r10, ptr(t))?;
+            a.movsxd(rdx, dword_ptr(r10 + rdx * 4))?;
+            a.add(rdx, r10)?;
+            a.jmp(rdx)?;
             a.set_label(&mut out)?;
             a.ret()
         });
@@ -1184,39 +1184,39 @@ mod tests {
 
     #[test]
     fn a_copy_made_ahead_of_the_check_is_checked_with_it() {
-        // `movzx r10d, dl` ... `cmp dl, 7`, the index r10 (rva 0x22e39e3); an outer, looser check first.
+        // `movzx copy, src8` ... `cmp src8, n`, the index the copy; an outer, looser check first.
         let b = bound(|a, t| {
             let (mut def, mut high) = (a.create_label(), a.create_label());
-            a.cmp(dl, 0x28)?;
+            a.cmp(cl, 0x30)?;
             a.ja(def)?;
-            a.movzx(r10d, dl)?;
-            a.cmp(dl, 7)?;
+            a.movzx(r11d, cl)?;
+            a.cmp(cl, 5)?;
             a.ja(high)?;
             a.lea(rax, ptr(t))?;
-            a.movsxd(rdx, dword_ptr(rax + r10 * 4))?;
-            a.add(rdx, rax)?;
-            a.jmp(rdx)?;
+            a.movsxd(rcx, dword_ptr(rax + r11 * 4))?;
+            a.add(rcx, rax)?;
+            a.jmp(rcx)?;
             a.set_label(&mut high)?;
             a.nop()?;
             a.set_label(&mut def)?;
             a.ret()
         });
-        assert_eq!(b, Some(Bound::Entries(8)));
-        // Two copies of one argument, the check on one, the index the other (rva 0xbdc05c).
+        assert_eq!(b, Some(Bound::Entries(6)));
+        // Two copies of one argument, the check on one, the index the other.
         let b = bound(|a, t| {
             let mut def = a.create_label();
-            a.mov(ebp, r9d)?;
-            a.mov(r12d, r9d)?;
-            a.cmp(ebp, 0x10)?;
+            a.mov(ebx, r8d)?;
+            a.mov(r13d, r8d)?;
+            a.cmp(ebx, 0xc)?;
             a.ja(def)?;
             a.lea(rax, ptr(t))?;
-            a.movsxd(rcx, dword_ptr(rax + r12 * 4))?;
+            a.movsxd(rcx, dword_ptr(rax + r13 * 4))?;
             a.add(rcx, rax)?;
             a.jmp(rcx)?;
             a.set_label(&mut def)?;
             a.ret()
         });
-        assert_eq!(b, Some(Bound::Entries(17)));
+        assert_eq!(b, Some(Bound::Entries(13)));
     }
 
     #[test]
@@ -1312,7 +1312,7 @@ mod tests {
         unreachable!()
     }
 
-    /// An interpreter's dispatch (rva 0x3de2612): `jmp qword ptr [r12 + 8*rbx]` through a table of the handlers'
+    /// An interpreter's dispatch: `jmp qword ptr [base + 8*idx]` through a table of the handlers'
     /// addresses, its base set once at the top. (`entries`, the table's 64-bit words, is filled from the code's layout.)
     fn interpreter() -> (Vec<u8>, Func, Vec<u32>) {
         let mut words: Vec<u64> = vec![0; 3];
@@ -1320,11 +1320,11 @@ mod tests {
             let mut a = CodeAssembler::new(64).unwrap();
             let (mut table, mut dispatch, mut h0, mut h1, mut h2) =
                 (a.create_label(), a.create_label(), a.create_label(), a.create_label(), a.create_label());
-            a.lea(r12, ptr(table)).unwrap();
+            a.lea(r13, ptr(table)).unwrap();
             a.set_label(&mut dispatch).unwrap();
-            a.movzx(ebx, byte_ptr(rsi)).unwrap();
-            a.inc(rsi).unwrap();
-            a.jmp(qword_ptr(r12 + rbx * 8)).unwrap();
+            a.movzx(ecx, byte_ptr(rdi)).unwrap();
+            a.inc(rdi).unwrap();
+            a.jmp(qword_ptr(r13 + rcx * 8)).unwrap();
             for (h, n) in [(&mut h0, 1), (&mut h1, 2)] {
                 a.set_label(h).unwrap();
                 a.add(eax, n).unwrap();
@@ -1362,8 +1362,8 @@ mod tests {
         assert!(!tables[0].bounded);
     }
 
-    /// An interpreter that picks one of two side-by-side tables of handlers on entry (rva 0x5141259: `lea rdx` of
-    /// either on two paths into one `jmp [rdx + 8*rax]`). The handlers only the first table names need cases too.
+    /// An interpreter that picks one of two side-by-side tables of handlers on entry (`lea base` of
+    /// either on two paths into one `jmp [base + 8*idx]`). The handlers only the first table names need cases too.
     #[test]
     fn an_interpreter_with_two_tables_gives_the_dispatch_the_handlers_of_both() {
         let mut words: Vec<u64> = vec![0; 4];
@@ -1416,7 +1416,7 @@ mod tests {
 
     #[test]
     fn a_jump_through_a_register_after_a_switch_is_not_the_switch() {
-        // rva 0x1ffa540: the switch's `jmp rax`, then in a case a virtual call in tail position, `jmp rax` again
+        // The switch's `jmp rax`, then in a case a virtual call in tail position, `jmp rax` again
         // within 40 instructions of the switch's load and add.
         let mut words: Vec<u32> = vec![0; 2];
         let (bytes, f, switch, case0) = loop {
@@ -1429,8 +1429,8 @@ mod tests {
             a.add(rax, r8).unwrap();
             a.jmp(rax).unwrap();
             a.set_label(&mut c0).unwrap();
-            a.mov(rax, qword_ptr(rcx)).unwrap();
-            a.mov(rax, qword_ptr(rax + 0x78)).unwrap();
+            a.mov(rax, qword_ptr(rdx)).unwrap();
+            a.mov(rax, qword_ptr(rax + 0x30)).unwrap();
             a.jmp(rax).unwrap();
             a.set_label(&mut c1).unwrap();
             a.nop().unwrap();
@@ -1461,9 +1461,7 @@ mod tests {
         assert_eq!(tables[0].targets[0], case0);
     }
 
-    /// MSVC's switch that loads into its own base register (Bink rva 0x1751d): `and ecx, 3`, `mov edx, [rdx + 4*rcx]`,
-    /// the base again from another `lea`, `add`, `jmp` (in either operand order). Entries are offsets from the base.
-    /// A switch whose case set-up is scheduled between the `add` and the `jmp` (rva 0x4c2b4dd: 85 vector instructions):
+    /// A switch whose case set-up is scheduled between the `add` and the `jmp` (many vector instructions):
     /// the load is far more than 40 instructions ahead of the jump, in the same block.
     #[test]
     fn a_switch_with_its_load_far_ahead_of_the_jump_is_a_table() {
@@ -1509,6 +1507,8 @@ mod tests {
         assert_eq!(tables[0].targets, cases);
     }
 
+    /// MSVC's switch that loads into its own base register: `and idx, 3`, `mov base32, [base + 4*idx]`,
+    /// the base again from another `lea`, `add`, `jmp` (in either operand order). Entries are offsets from the base.
     #[test]
     fn a_switch_that_reloads_its_base_into_another_register_is_a_table() {
         for swapped in [false, true] {
@@ -1517,16 +1517,16 @@ mod tests {
                 let mut a = CodeAssembler::new(64).unwrap();
                 let mut table = a.create_label();
                 let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
-                a.lea(rdx, ptr(table)).unwrap();
-                a.and(ecx, 3).unwrap();
-                a.mov(edx, dword_ptr(rdx + rcx * 4)).unwrap();
-                a.lea(rcx, ptr(table)).unwrap();
+                a.lea(r8, ptr(table)).unwrap();
+                a.and(eax, 3).unwrap();
+                a.mov(r8d, dword_ptr(r8 + rax * 4)).unwrap();
+                a.lea(rax, ptr(table)).unwrap();
                 if swapped {
-                    a.add(rcx, rdx).unwrap();
-                    a.jmp(rcx).unwrap();
+                    a.add(rax, r8).unwrap();
+                    a.jmp(rax).unwrap();
                 } else {
-                    a.add(rdx, rcx).unwrap();
-                    a.jmp(rdx).unwrap();
+                    a.add(r8, rax).unwrap();
+                    a.jmp(r8).unwrap();
                 }
                 for (k, c) in labs.iter_mut().enumerate() {
                     a.set_label(c).unwrap();

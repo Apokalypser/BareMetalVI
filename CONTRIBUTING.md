@@ -4,7 +4,7 @@ The goal: the title running natively on an Apple Silicon Mac, from a copy the pl
 
 ## The one rule
 
-**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not. How the GDK reference may be used is in AGENTS.md, "The GDK reference".
+**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
 
 Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commits or pull requests, and keep the Mac safe: one game run at a time, never force-kill a run, and never attach a debugger or sampler to one (a stopped run can strand GPU memory until a reboot).
 

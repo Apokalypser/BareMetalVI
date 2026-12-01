@@ -2476,7 +2476,7 @@ fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
 }
 
 /// `DispatchMeshX` with an argument address but no amplification launch (flags 0), or an
-/// amplification launch (flags 1): the GDK reference makes the address where the console's
+/// amplification launch (flags 1): the address is where the console's
 /// amplification stage writes its records, not records to read (#40). Both are refused and
 /// counted; neither draws, even over a record that would colour the target.
 #[test]

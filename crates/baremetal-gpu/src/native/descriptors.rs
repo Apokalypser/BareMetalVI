@@ -115,14 +115,14 @@ fn buffer_dword3(raw: bool) -> u32 {
     DST_SEL | FORMAT_32_FLOAT | RESOURCE_LEVEL | if raw { 3 << 28 } else { 0 }
 }
 
-/// The words of a constant buffer view of `size` bytes at `addr`, as the GDK reference's inline
+/// The words of a constant buffer view of `size` bytes at `addr`, as the console's
 /// `CreateConstantBufferView` writes them: a stride of 16 (dword 1 bits 16-29), `NUM_RECORDS` in
 /// 16-byte units, rounded up (dword 2), and a fixed dword 3 ([`CONSTANT_DWORD3`]).
 fn constant_words(addr: u64, size: u32) -> [u32; 4] {
     [addr as u32, (addr >> 32) as u32 & 0xFFFF | 16 << 16, size.div_ceil(16), CONSTANT_DWORD3]
 }
 
-/// Dword 3 of a constant buffer view, from the GDK reference.
+/// Dword 3 of a constant buffer view.
 const CONSTANT_DWORD3: u32 = 0x0002_403C;
 
 /// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
@@ -1216,7 +1216,7 @@ mod tests {
         // A view of the whole buffer is raw; a texture view has none.
         assert_eq!(buffer_words(&View::Shader(7, None), &base), Some([0x3456_7000, 0x12, 0x1_0000, raw]));
         // A constant buffer view: stride 16 and its size in 16-byte units, rounded up, as the
-        // console's driver writes them (the GDK reference).
+        // console's driver writes them.
         assert_eq!(buffer_words(&View::Constant(0x12_0000_2000, 256), &base), Some([0x2000, 0x12 | 16 << 16, 16, 0x0002_403C]));
         assert_eq!(buffer_words(&View::Constant(0x2000, 260), &base), Some([0x2000, 16 << 16, 17, 0x0002_403C]));
         assert_eq!(buffer_words(&View::Shader(8, None), &base), None);
