@@ -4,21 +4,30 @@
 //! R9G9B9E5 output, which post-processing then reads. The mapping is the one `9-check` fitted
 //! in world runs (#745): the title's jitter as it is, motion vectors in render pixels (scale 1).
 //! If anything fails, FidelityFX's output is left as it was and the host's encoder order is
-//! still kept.
+//! still kept. Every 64 frames a line compares the colour going in, FidelityFX's output and the
+//! output after the copy.
 
 use super::*;
 use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
 
 type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
+type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 #[derive(Default)]
 pub(crate) struct Upscale {
-    /// The scaler, what it was made for and its output; command buffers it encoded into that
-    /// have not run; sizes and formats MetalFX made no scaler for (not tried again).
-    scaler: Option<(TemporalScaler, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    /// The scaler and its output and exposure textures; FidelityFX's output seen as RGB9E5Float
+    /// (by its address); command buffers the scaler encoded into that have not run; sizes and
+    /// formats MetalFX made no scaler for (not tried again).
+    scaler: Option<(TemporalScaler, RawTexture, RawTexture)>,
+    view: Option<(usize, RawTexture)>,
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
     refused: bool,
+    /// Every 64 frames, centre crops of the colour, FidelityFX's output before the copy,
+    /// MetalFX's output and the title's output after it, read once their command buffer has run.
+    frame: u64,
+    probe: Option<(Cb, [RawBuffer; 4])>,
 }
 
 impl Metal {
@@ -41,6 +50,41 @@ impl Metal {
     }
 }
 
+/// A 1x1 R16Float exposure of 1. MetalFX's auto exposure wrote an all-zero output on a frame
+/// whose colour held any +Inf texel, which the title's colour does at times (#745); an exposure
+/// texture does not. 1 leaves the colour as it is; FidelityFX's own exposure is not read yet.
+pub(super) fn unit_exposure(m: &Metal) -> Result<RawTexture, String> {
+    // SAFETY: a plain 1x1 descriptor; Metal validates it at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::R16Float,
+            1,
+            1,
+            false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Shared);
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    let t = m
+        .dev
+        .newTextureWithDescriptor(&td)
+        .ok_or("no exposure texture")?;
+    let one = 0x3c00u16;
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+    };
+    // SAFETY: two bytes, one R16Float texel, into a shared 1x1 texture.
+    unsafe {
+        t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&one).cast(), 2);
+    }
+    Ok(t)
+}
+
 impl Upscale {
     fn encode(
         &mut self,
@@ -58,18 +102,15 @@ impl Upscale {
             depth: depth.pixelFormat(),
             motion: motion.pixelFormat(),
             output_format: MTLPixelFormat::RGB9E5Float,
-            // FidelityFX measures its own exposure here, so MetalFX does too (#745).
-            auto_exposure: true,
+            // An exposure texture of 1, not auto exposure (#745, `unit_exposure`).
+            auto_exposure: false,
         };
-        // FidelityFX's output through a view of MetalFX's format (the host binds it as R32Uint
-        // over the same memory), for the copy.
-        let target = match fsr.pixelFormat() {
-            MTLPixelFormat::RGB9E5Float => fsr.clone(),
-            MTLPixelFormat::R32Uint => fsr
-                .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
-                .ok_or("no R9G9B9E5 view of FidelityFX's output")?,
-            other => return Err(format!("FidelityFX's output is {other:?}, not R9G9B9E5")),
-        };
+        self.frame += 1;
+        if let Some((cb, crops)) = self.probe.take_if(|p| p.0.status().0 >= 4)
+            && cb.status() == MTLCommandBufferStatus::Completed
+        {
+            report(self.frame, &crops);
+        }
         self.flight.retain(|cb| cb.status().0 < 4);
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
         if made != Some(desc) {
@@ -81,7 +122,7 @@ impl Upscale {
             self.scaler = None;
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
                 let output = output(m, desc.output, scaler.usage()[3])?;
-                Ok((scaler, output))
+                Ok((scaler, output, unit_exposure(m)?))
             });
             self.scaler = Some(made.inspect_err(|_| self.refused_desc = Some(desc))?);
             tracing::info!(
@@ -90,10 +131,25 @@ impl Upscale {
             );
         }
         let fresh = made != Some(desc);
-        let (scaler, output) = self.scaler.as_ref().expect("made above");
-        // The output is untracked: MetalFX's fence alone orders the copy after it (#745). The
-        // gate waits for the encoders before (`Order`) and opens that fence; the closing blit
-        // waits for it, copies, and updates `Order`, whose next wave then waits for it.
+        // FidelityFX's output seen in MetalFX's format (the host binds it as R32Uint over the same
+        // memory), for the copy; made once per output texture.
+        let key = Retained::as_ptr(fsr) as usize;
+        if self.view.as_ref().is_none_or(|v| v.0 != key) {
+            let view = match fsr.pixelFormat() {
+                MTLPixelFormat::RGB9E5Float => fsr.clone(),
+                MTLPixelFormat::R32Uint => fsr
+                    .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
+                    .ok_or("no R9G9B9E5 view of FidelityFX's output")?,
+                other => return Err(format!("FidelityFX's output is {other:?}, not R9G9B9E5")),
+            };
+            self.view = Some((key, view));
+        }
+        let target = &self.view.as_ref().expect("made above").1;
+        let (scaler, output, exposure) = self.scaler.as_ref().expect("made above");
+        // Metal orders MetalFX's write of the (tracked) output before the copy's read. The fence
+        // covers what Metal does not track: the gate waits for the encoders before (`Order`) and
+        // opens it; the closing blit waits for it, copies, and updates `Order`, whose next wave
+        // then waits for it.
         let fence = m.dev.newFence().ok_or("no fence")?;
         let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
         if let Some(order) = order {
@@ -106,7 +162,7 @@ impl Upscale {
             depth,
             motion,
             output,
-            exposure: None,
+            exposure: Some(exposure),
             jitter: pass.jitter,
             motion_scale: [1.0, 1.0],
             // The title clears depth to 0, the far plane (#745, E1.1).
@@ -116,11 +172,23 @@ impl Upscale {
         };
         let encoded = scaler.encode(cb, &frame);
         self.flight.push(cb.retain());
-        let blit = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
+        let Some(blit) = cb.blitCommandEncoder().map(Encoding::new) else {
+            // Without a blit, a compute encoder still orders what follows after MetalFX.
+            if let (Some(order), Some(e)) = (order, cb.computeCommandEncoder()) {
+                e.waitForFence(&fence);
+                order.update_compute(&e);
+                order.barrier();
+                e.endEncoding();
+            }
+            return encoded.and(Err("no blit encoder for the copy".into()));
+        };
         blit.waitForFence(&fence);
         if let Some(order) = order {
             order.wait_blit(&blit);
         }
+        let probe = encoded.is_ok() && self.frame.is_multiple_of(64) && self.probe.is_none();
+        let crops = |t: &RawTexture| probe.then(|| super::metalfx_check::crop(m, &blit, t));
+        let before = [crops(color), crops(target), crops(output)];
         if encoded.is_ok() {
             let size = MTLSize {
                 width: desc.output[0],
@@ -131,9 +199,12 @@ impl Upscale {
             unsafe {
                 blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                     output, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size,
-                    &target, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                    target, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
                 );
             }
+        }
+        if let ([Some(Ok(c)), Some(Ok(f)), Some(Ok(o))], Some(Ok(a))) = (before, crops(target)) {
+            self.probe = Some((cb.retain(), [c, f, o, a]));
         }
         if let Some(order) = order {
             order.update_blit(&blit);
@@ -144,12 +215,39 @@ impl Upscale {
     }
 }
 
-/// MetalFX's output: private, untracked (ordered by the fence), RGB9E5Float, `usage`.
-fn output(
-    m: &Metal,
-    [w, h]: [usize; 2],
-    usage: MTLTextureUsage,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+/// Logs the colour's non-finite texels, and the mean colour and black share of FidelityFX's
+/// output, MetalFX's and the title's after the copy: what `9` gives post-processing against what
+/// FidelityFX did.
+fn report(frame: u64, crops: &[RawBuffer; 4]) {
+    let colour = super::metalfx_check::words::<u16>(&crops[0]);
+    let non_finite = colour
+        .chunks_exact(4)
+        .filter(|p| p[..3].iter().any(|&h| h & 0x7c00 == 0x7c00));
+    let non_finite = non_finite.count();
+    let summary = |b: &RawBuffer| {
+        let texels = super::metalfx_check::words::<u32>(b);
+        let (mut sum, mut black) = ([0f64; 3], 0usize);
+        for &t in texels {
+            let c = super::metalfx_check::rgb9e5(t);
+            (0..3).for_each(|i| sum[i] += f64::from(c[i]));
+            black += usize::from(c == [0.0; 3]);
+        }
+        let n = texels.len().max(1) as f64;
+        (sum.map(|s| (s / n) as f32), (black as f64 / n) as f32)
+    };
+    let [fsr, metalfx, after] = [&crops[1], &crops[2], &crops[3]].map(summary);
+    tracing::info!(
+        frame,
+        non_finite,
+        ?fsr,
+        ?metalfx,
+        ?after,
+        "metalfx: colour's non-finite texels; mean RGB and black share of the outputs"
+    );
+}
+
+/// MetalFX's output: private, RGB9E5Float, `usage`.
+fn output(m: &Metal, [w, h]: [usize; 2], usage: MTLTextureUsage) -> Result<RawTexture, String> {
     let format = MTLPixelFormat::RGB9E5Float;
     // SAFETY: a plain 2D descriptor; Metal validates it at creation.
     let td = unsafe {
@@ -158,7 +256,6 @@ fn output(
         )
     };
     td.setStorageMode(MTLStorageMode::Private);
-    td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
     td.setUsage(usage);
     m.dev
         .newTextureWithDescriptor(&td)

@@ -54,6 +54,7 @@ pub(crate) struct Check {
     /// Each candidate's scaler and output, the command buffers they encoded into that have not
     /// run, and sizes and formats MetalFX made no scalers for (not tried again).
     pool: Vec<(TemporalScaler, RawTexture)>,
+    exposure: Option<RawTexture>,
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
     /// The candidates' mappings, each with its mean differences summed and their count.
@@ -104,8 +105,8 @@ impl Check {
             depth: depth.pixelFormat(),
             motion: motion.pixelFormat(),
             output_format: MTLPixelFormat::RGBA16Float,
-            // FidelityFX measures its own exposure here (#745), so MetalFX does too.
-            auto_exposure: true,
+            // An exposure texture of 1, not auto exposure (#745, `metalfx_upscale::unit_exposure`).
+            auto_exposure: false,
         };
         self.frame += 1;
         if let Some((done, made, copies)) = self.pending.take_if(|p| p.0.status().0 >= 4)
@@ -123,6 +124,7 @@ impl Check {
             }
             (self.pool, self.desc) = (Vec::new(), None);
             self.mappings.clear();
+            self.exposure = Some(super::metalfx_upscale::unit_exposure(m)?);
             let made = (0..POOL).map(|_| {
                 let scaler = TemporalScaler::new(&m.dev, desc)?;
                 let output = private(m, desc.output, scaler.usage()[3])?;
@@ -162,7 +164,7 @@ impl Check {
                 depth,
                 motion,
                 output,
-                exposure: None,
+                exposure: self.exposure.as_deref(),
                 jitter: [jx * pass.jitter[0], jy * pass.jitter[1]],
                 motion_scale,
                 // The title clears depth to 0, the far plane (#745, E1.1).
@@ -261,7 +263,7 @@ fn private(m: &Metal, [w, h]: [usize; 2], usage: MTLTextureUsage) -> Result<RawT
 
 /// Copies the centre half of `t` (both ways) into a new shared buffer. Its texels are 4 bytes
 /// (R9G9B9E5 or R32Uint, RG16Float) or 8 (RGBA16Float).
-fn crop(
+pub(super) fn crop(
     m: &Metal,
     blit: &Encoding<ProtocolObject<dyn MTLBlitCommandEncoder>>,
     t: &RawTexture,
@@ -289,7 +291,7 @@ fn crop(
 }
 
 /// A finished shared buffer's contents as `T`s.
-fn words<T>(b: &RawBuffer) -> &[T] {
+pub(super) fn words<T>(b: &RawBuffer) -> &[T] {
     let n = b.length() / size_of::<T>();
     // SAFETY: a shared buffer the GPU has finished writing, `T` a plain integer.
     unsafe { std::slice::from_raw_parts(b.contents().as_ptr().cast(), n) }
@@ -308,7 +310,7 @@ fn half(h: u16) -> f32 {
 }
 
 /// The colour of a shared-exponent R9G9B9E5 texel.
-fn rgb9e5(w: u32) -> [f32; 3] {
+pub(super) fn rgb9e5(w: u32) -> [f32; 3] {
     let scale = 2f32.powi((w >> 27) as i32 - 15 - 9);
     [0, 9, 18].map(|shift| ((w >> shift) & 0x1ff) as f32 * scale)
 }

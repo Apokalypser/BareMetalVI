@@ -28,11 +28,22 @@ fn texture(m: &Metal, format: Format, [w, h]: [usize; 2], bytes: &[u8]) -> Rc<Te
 /// A frame like the title's at FidelityFX: grey colour 0.5 (RGBA16Float), depth at the far plane,
 /// no motion, and FidelityFX's output (R32Uint, as the host binds it) grey 0.125.
 fn pass(m: &Metal, depth: [usize; 2]) -> UpscalePass<Rc<Texture>> {
-    let colour = [0x3800u16, 0x3800, 0x3800, 0x3c00]
+    pass_with(m, depth, 0)
+}
+
+/// [`pass`] with `infinite` colour texels set to +Inf, spread over the picture, as the title's
+/// colour has at times (#745).
+fn pass_with(m: &Metal, depth: [usize; 2], infinite: usize) -> UpscalePass<Rc<Texture>> {
+    let grey = [0x3800u16, 0x3800, 0x3800, 0x3c00]
         .map(u16::to_le_bytes)
         .concat();
+    let mut colour = grey.repeat(IN[0] * IN[1]);
+    for k in 0..infinite {
+        let at = (k * 7919 * 8) % colour.len();
+        colour[at..at + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+    }
     UpscalePass {
-        color: texture(m, Format::Rgba16Float, IN, &colour.repeat(IN[0] * IN[1])),
+        color: texture(m, Format::Rgba16Float, IN, &colour),
         depth: texture(
             m,
             Format::R32Float,
@@ -47,7 +58,8 @@ fn pass(m: &Metal, depth: [usize; 2]) -> UpscalePass<Rc<Texture>> {
             &grey9e5(0.125).to_le_bytes().repeat(OUT[0] * OUT[1]),
         ),
         jitter: [0.25, -0.25],
-        reset: true,
+        // The scaler's first frame resets its history itself.
+        reset: false,
         replace: true,
     }
 }
@@ -99,6 +111,15 @@ fn metalfx_replaces_fidelityfx_output() {
         upscale
             .encode(&m, &cb, &pass, Some(&order))
             .expect("MetalFX runs");
+        // The copy ends its wave: every encoder after it waits for it, even one the title put
+        // no barrier before (after reading what MetalFX reads, or before reading the output).
+        if order.single.is_none() {
+            let waves = (
+                order.prev_wave.borrow().len(),
+                order.curr_wave.borrow().len(),
+            );
+            assert_eq!(waves, (1, 0), "round {round}");
+        }
         cb.commit();
         cb.waitUntilCompleted();
         assert_eq!(
@@ -226,4 +247,27 @@ fn the_titles_jitter_builds_up_the_detail() {
     }
     let error = (sum / count).sqrt();
     assert!(error < 0.07, "detail error {error}");
+}
+
+/// The title's colour has +Inf texels at times (#745). MetalFX's auto exposure turned a whole
+/// frame black on them; with the exposure texture the output is the picture, Inf texels aside.
+#[test]
+fn infinite_colour_texels_do_not_black_out_the_picture() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let mut upscale = Upscale::default();
+    let pass = pass_with(&m, IN, 93);
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    upscale.encode(&m, &cb, &pass, None).expect("MetalFX runs");
+    cb.commit();
+    cb.waitUntilCompleted();
+    let out = reds(&m, &queue, &pass.output);
+    let grey = out.iter().filter(|&&r| (r - 0.5).abs() <= 0.01).count();
+    assert!(
+        grey * 100 > out.len() * 99,
+        "{grey} of {} texels are the picture",
+        out.len()
+    );
 }
