@@ -387,6 +387,8 @@ super::switches! {
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Skips empty timer pumps, yields one periodic refresh to an imminent submit, limits stall scans, and leaves short polls on their timer when completion wakes are enabled (#23, expires 14 days after merge)";
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
