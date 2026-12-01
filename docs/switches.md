@@ -123,7 +123,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | --- | --- | --- | --- | --- | --- |
 | `BAREMETAL_ATOMIC_LOCKS` | enum | auto | value | experimental | 0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them |
 | `BAREMETAL_BAKE_SOURCES` | bool | on | number | kill switch | Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off |
-| `BAREMETAL_BAKE_RESCAN_AGE` | string | off | value | experimental | N: the bake-sources scan skips a held segment scanned within the last N submissions (under 64); verify: scans all, counts bake_skip_missed |
+| `BAREMETAL_BAKE_RESCAN_AGE` | string | off | value | experimental | N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses |
 | `BAREMETAL_BARRIER_FENCE` | enum | unset | value | experimental | Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own |
 | `BAREMETAL_BARRIER_OWNERSHIP` | bool | off | number | experimental | Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload |
 | `BAREMETAL_BIAS_AS_GRADIENTS` | enum | auto | value | deprecated | 0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only) |
