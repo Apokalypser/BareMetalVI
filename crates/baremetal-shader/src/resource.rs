@@ -2842,7 +2842,7 @@ impl Tracer<'_> {
     /// root parameter holds it: the heap address a waterfall loop adds the first lane's byte
     /// offset to (`s_add_u32 lo, heap, off` then `s_add_u32 hi, 0, src_scc`), as the title's
     /// compute and mesh programs load per-lane descriptors (#11). Only for flag-placed SGPRs: an
-    /// undeclared SGPR is not a heap by its use alone (`docs/native-host-2.md`).
+    /// undeclared SGPR is not a heap by its use alone (#11).
     fn heap_carry(
         &self,
         lo: Term,
