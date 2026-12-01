@@ -71,8 +71,7 @@ final class GameRunner {
         environment = env
         checkout = launch.build.path
 
-        var arguments = ["tools/macos/run-native.sh"]
-        if launch.console != .automatic { arguments += ["--console", launch.console.rawValue] }
+        var arguments = ["tools/macos/run-native.sh", "--console", launch.console.resolved().rawValue]
         if launch.runtime == .arm64 { arguments += ["--lifted", launch.build.liftDirectory.path] }
         arguments.append(launch.gameFolder.path)
         var executable = "/bin/bash"

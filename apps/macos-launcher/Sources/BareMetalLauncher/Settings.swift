@@ -15,6 +15,13 @@ enum Runtime: String, Codable, CaseIterable, Identifiable {
 enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
     case automatic, seriesS = "series-s", seriesX = "series-x"
     var id: String { rawValue }
+    func resolved(physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> ConsoleModel {
+        guard self == .automatic else { return self }
+        // Match tools/macos/native-binary.sh::default_console and pass a concrete
+        // model so older launch scripts also bypass the saved runtime profile.
+        return (physicalMemory >> 30) <= 24 ? .seriesS : .seriesX
+    }
+
     var title: String {
         switch self {
         case .automatic: "Automatic"
@@ -52,6 +59,13 @@ struct SettingsData: Codable {
     var backgroundImage: String?
 
     init() {}
+
+    var launchSwitches: [String: String] {
+        var values = quick.switches(for: runtime)
+        // An omitted switch lets the runtime use its saved HUD preference.
+        values["BAREMETAL_STATS_HUD"] = quick.hud ? "1" : "0"
+        return values.merging(switchValues) { _, own in own }
+    }
 
     // Settings files from older launcher builds lack the newer keys: take the defaults for them.
     init(from decoder: Decoder) throws {
@@ -153,7 +167,7 @@ final class SettingsStore {
 
     /// What the run gets: the simple settings' switches, then the further ones on top.
     var effectiveSwitches: [String: String] {
-        data.quick.switches(for: data.runtime).merging(data.switchValues) { _, own in own }
+        data.launchSwitches
     }
 
     func apply(_ preset: LauncherPreset) {

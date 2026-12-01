@@ -296,7 +296,7 @@ struct QuickPanel: View {
             Divider().opacity(0.5)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    QuickLine(row: QuickHelp.console, sets: settings.data.console == .automatic ? [] : ["--console \(settings.data.console.rawValue)"]) {
+                    QuickLine(row: QuickHelp.console, sets: ["--console \(settings.data.console.resolved().rawValue)"]) {
                         Picker("", selection: Binding(get: { settings.data.console }, set: { settings.data.console = $0 })) {
                             ForEach(ConsoleModel.allCases) { Text($0.title).tag($0) }
                         }
@@ -337,7 +337,7 @@ struct QuickPanel: View {
                             Text("Muted").tag(true)
                         }
                     }
-                    QuickLine(row: QuickHelp.hud, sets: pairs(onlyKeys(QuickHelp.hud, quick))) {
+                    QuickLine(row: QuickHelp.hud, sets: pairs(model.effectiveSwitches.filter { QuickHelp.hud.switchNames.contains($0.key) })) {
                         Picker("", selection: binding(\.hud)) {
                             Text("Off").tag(false)
                             Text("On").tag(true)
