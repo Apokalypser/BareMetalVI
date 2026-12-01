@@ -12,6 +12,8 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 mod buffer_batch;
+#[cfg(test)]
+mod gate_barrier_tests;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -4795,7 +4797,25 @@ struct GateRecord<'a> {
 /// record runs at most, then as many for what it asked for.
 const GATE_STRIDE: usize = 40;
 
+fn gate_output_barrier(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    output: &ProtocolObject<dyn MTLBuffer>,
+    scoped: bool,
+) {
+    if scoped {
+        let resource = NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(output));
+        // SAFETY: the encoder consumes one pointer to a live buffer from this array.
+        unsafe { e.memoryBarrierWithResources_count(NonNull::from(&resource), 1) };
+    } else {
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+}
+
 impl Metal {
+    fn scoped_gate_output_barrier(&self) -> bool {
+        self.gate_stats.is_none()
+            && baremetal_core::switch_on!(baremetal_core::switches::COMPUTE_GATE_OUTPUT_BARRIER)
+    }
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
         self.gate_kernel(&self.gate, "gate")
     }
@@ -4899,7 +4919,7 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        gate_output_barrier(e, out, self.scoped_gate_output_barrier());
         Ok(())
     }
 
@@ -4991,7 +5011,9 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        // The compute gate only writes its private argument buffer. The input dependency
+        // remains the full wave barrier before this batch. Render gates keep their scope.
+        gate_output_barrier(e, out, pre_scope.is_none() && self.scoped_gate_output_barrier());
         Ok(())
     }
 
