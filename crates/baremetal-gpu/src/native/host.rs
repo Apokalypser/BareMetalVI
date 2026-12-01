@@ -13,7 +13,6 @@ use super::list::{
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2306,7 +2305,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             used: Default::default(),
-            typed_pending: Default::default(),
+            typed_pending: RefCell::new(super::list::PendingTyped::new(
+                self.descriptor_batch != descriptor_batch::Mode::Off,
+            )),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
         });
@@ -2947,7 +2948,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn classify_changes(
         &self,
         heap: &NativeHeap<B>,
-        span: Range<usize>,
+        indices: impl IntoIterator<Item = usize>,
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         record_of: impl Fn(usize) -> [u8; 12],
@@ -2957,7 +2958,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let resources = self.resources.borrow();
         let mut views = None;
         let mut stamps = mirrored.cursor();
-        for index in span {
+        for index in indices {
             let record = record_of(index);
             let current = match stamps.get(index) {
                 Some(stamp) => {
@@ -3503,6 +3504,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
     fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        self.remirror_tables_with_batch(root, binding, None);
+    }
+
+    fn remirror_tables_with_batch(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        batch: Option<&descriptor_batch::Check>,
+    ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -3647,7 +3657,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
-                self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
+                if let Some(batch) = batch
+                    && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
+                {
+                    let indices = batch.ordered_slots(table.1, ordered);
+                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
+                } else {
+                    self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
+                }
                 exact_from = end;
                 for &(index, record, kind) in &quick {
                     mirror_entry(index, record, true, kind, classified);

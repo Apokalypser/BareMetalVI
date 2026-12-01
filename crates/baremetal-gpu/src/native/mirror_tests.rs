@@ -85,6 +85,11 @@ impl DescriptorBackend for Recording {
     type Descriptor = RecordedEntry;
     fn argument_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
         let (address, size) = heap.borrow().get(&index).copied().unwrap_or_default();
+        if let Some(EntryDetail::Buffer(Some(_))) =
+            self.details.borrow().get(&(heap as *const Heap as usize, index))
+        {
+            return Some([address as u64, 1, u64::from(size) | (1 << 32)]);
+        }
         Some([address as u64, 0, u64::from(size)])
     }
 
@@ -2342,6 +2347,65 @@ fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     check.sync_tables(&host, root, None);
     assert_eq!(check.results(), (64, 2), "both tables observe the changed slot");
     assert_eq!(heap.heap.borrow()[&12].1, 16, "legacy words remain live");
+}
+
+#[test]
+fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
+    use crate::descriptor::{View, record};
+
+    for mode in [descriptor_batch::Mode::On, descriptor_batch::Mode::Check] {
+        let mut host = NativeHost::new(Recording::default());
+        host.descriptor_batch = mode;
+        host.backend.capture_details.set(true);
+        let mut slots = [0u32; 8 * 32];
+        let heap = constant_views(&host, &mut slots);
+        let typed = 12;
+        let address = 0x7000_0C04;
+        let handle = heap.start + typed as u64 * 32;
+        let key = heap.start as usize;
+        host.register_buffer(key, address, 64);
+        let mut srv = [0; 10];
+        (srv[0], srv[1], srv[6]) = (41, 1, 4);
+        record(handle, View::Shader(key, Some(srv)));
+        assert!(host.mirror(handle).unwrap());
+        host.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 8))], None, None);
+        assert_eq!(
+            host.backend.argument_words(&heap.heap, typed),
+            Some([0x3000_0C04, 1, (1 << 32) | 16])
+        );
+
+        let mut list = NativeList::default();
+        list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None }));
+        for start in [16, 8] {
+            list.set_compute_root_table(0, &heap, start);
+            list.dispatch(1, 1, 1).unwrap();
+        }
+
+        let _scope = host.clean_tables.begin(true);
+        let before = host.backend.writes.get();
+        let mut check = host.batch_tables(&[&list]);
+        let Cmd::Dispatch { root, .. } = &list.cmds[0] else { unreachable!() };
+        if mode == descriptor_batch::Mode::On {
+            let table = (heap.start, Rc::as_ptr(&heap).cast(), 8, 24);
+            let ordered = host.clean_tables.ordered_slots(table, host.batch_dependencies()).unwrap();
+            assert_eq!(check.ordered_slots(table.1, ordered), &[typed]);
+            assert_eq!(host.backend.writes.get() - before, 23, "the rest of the union is batched");
+        }
+        check.sync_tables(&host, root, None);
+        // A plain store into a later table does not notify the host. The backing bytes and
+        // size stay the same, but the ordered scan must remove the texture-buffer view.
+        record(handle, View::Constant(address, 16));
+        let Cmd::Dispatch { root, .. } = &list.cmds[1] else { unreachable!() };
+        check.sync_tables(&host, root, None);
+        assert_eq!(
+            host.backend.argument_words(&heap.heap, typed),
+            Some([0x3000_0C04, 0, 16])
+        );
+        if mode == descriptor_batch::Mode::Check {
+            assert_eq!(check.results(), (31, 0), "both tables still check the ordinary slots");
+        }
+        crate::descriptor::forget(key);
+    }
 }
 
 #[test]

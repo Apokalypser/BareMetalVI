@@ -1,7 +1,6 @@
 //! A submission snapshot of the records its root tables can reach. Batch only mirrors
 //! that need neither new views nor changes to texture or span dependencies.
 use super::*;
-use std::collections::HashSet;
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,14 +29,29 @@ type Words = [u64; 3];
 #[derive(Default)]
 pub(super) struct Check {
     dependencies: Option<table_clean::Dependencies>,
-    covered: HashSet<table_clean::Table>,
+    // Each certified table points into its heap's sorted list of ordered typed slots.
+    covered: HashMap<table_clean::Table, Range<usize>>,
+    ordered: HashMap<*const (), Vec<usize>>,
     writes: HashMap<Slot, Words>,
     compared: usize,
     differences: usize,
     invalidated: usize,
+    ordered_slots: usize,
 }
 
 impl Check {
+    fn covered_slots(&self, table: table_clean::Table) -> Option<&[usize]> {
+        let range = self.covered.get(&table)?;
+        if range.is_empty() {
+            return Some(&[]);
+        }
+        Some(self.ordered_slots(table.1, range.clone()))
+    }
+
+    pub(super) fn ordered_slots(&self, heap: *const (), range: Range<usize>) -> &[usize] {
+        &self.ordered[&heap][range]
+    }
+
     pub(super) fn sync_tables<B: DescriptorBackend>(
         &mut self,
         host: &NativeHost<B>,
@@ -48,13 +62,18 @@ impl Check {
             .dependencies
             .is_none_or(|deps| deps != host.batch_dependencies())
         {
-            host.remirror_tables(root, binding);
+            host.remirror_tables_with_batch(
+                root,
+                binding,
+                (!self.ordered.is_empty()).then_some(self),
+            );
             return;
         }
         // A batched slot starts with its predicted words until the legacy pass first reaches
         // it. For subsequent draws retain the words left by prior ordered operations such as
         // typed-view promotion. Capture untouched words before the legacy scan can change them.
         let mut expected = Vec::new();
+        let mut ordered_slots = 0;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(heap, start)) = r else {
                 continue;
@@ -64,21 +83,23 @@ impl Check {
             }
             let identity = Rc::as_ptr(heap).cast();
             let span = NativeHost::table_span(heap, slot, *start, binding);
-            let covered = self
-                .covered
-                .contains(&(heap.start, identity, span.start, span.end));
+            let covered = self.covered_slots((heap.start, identity, span.start, span.end));
+            let mut ordered = covered.unwrap_or_default().iter().copied().peekable();
+            ordered_slots += ordered.len();
             for index in span {
+                if ordered.next_if_eq(&index).is_some() {
+                    continue;
+                }
                 let key = (identity, index);
                 let words = self.writes.get(&key).copied().or_else(|| {
-                    covered
-                        .then(|| host.backend.argument_words(&heap.heap, index))
-                        .flatten()
+                    covered.and_then(|_| host.backend.argument_words(&heap.heap, index))
                 });
                 if let Some(words) = words {
                     expected.push((heap, index, words));
                 }
             }
         }
+        self.ordered_slots += ordered_slots;
         host.remirror_tables(root, binding);
         // The ordered scan can change dependencies itself, and a title thread can remap pool
         // memory while this lock is held. In either case the batch's clean marks no longer
@@ -126,6 +147,7 @@ impl Check {
                 compared = self.compared,
                 differences = self.differences,
                 invalidated = self.invalidated,
+                ordered_slots = self.ordered_slots,
                 "descriptor batch check"
             );
         }
@@ -150,7 +172,7 @@ fn union(spans: &mut Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    fn batch_dependencies(&self) -> table_clean::Dependencies {
+    pub(super) fn batch_dependencies(&self) -> table_clean::Dependencies {
         table_clean::Dependencies {
             memory: self.memory.generation(),
             resources: self.resources_epoch.get(),
@@ -171,6 +193,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _remirror = Timer::new(Metric::Remirror);
         let dependencies = self.batch_dependencies();
         let checking = self.descriptor_batch == Mode::Check;
+        check.dependencies = checking.then_some(dependencies);
         let mut heaps = HashMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::new();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
@@ -222,9 +245,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let step = Self::step(heap.kind);
             let mut blocked = Vec::new();
+            let mut ordered = Vec::new();
             let mut writes = Vec::new();
             let mut quick = self.quick.take();
             for span in union(&mut spans) {
+                let first = ordered.len();
+                ordered.extend(heap.typed_pending.borrow().batch_ordered(span.clone()));
+                let typed = &ordered[first..];
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableScan, 1);
@@ -236,6 +263,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     unsafe { record_loaded(heap.start + index as u64 * step) }
                 });
                 for &(index, record, kind) in &quick {
+                    // This slot may still hold a promoted Metal view when its table is used.
+                    // Read the record then, so a late rewrite can remove the view in order.
+                    if typed.binary_search(&index).is_ok() {
+                        continue;
+                    }
                     if !self.stage_batch_entry(
                         heap,
                         index,
@@ -262,15 +294,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 }
                 let table = (heap.start, identity, span.start, span.end);
+                let typed = ordered.partition_point(|&i| i < span.start)
+                    ..ordered.partition_point(|&i| i < span.end);
                 if checking {
-                    check.covered.insert(table);
-                } else {
+                    check.covered.insert(table, typed);
+                } else if typed.is_empty() {
                     self.clean_tables.mark(table, dependencies);
+                } else {
+                    self.clean_tables.mark_partial(table, dependencies, typed);
                 }
             }
-        }
-        if checking {
-            check.dependencies = Some(dependencies);
+            if !ordered.is_empty() {
+                check.ordered.insert(identity, ordered);
+            }
         }
         check
     }
