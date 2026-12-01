@@ -77,8 +77,8 @@ super::switches! {
         "Comma list of hex qwords (@<hex>: the qword at that address) searched in memory at each thread dump", requires DUMP_THREADS;
     HOLD_BYTE: String = "unset", Loader, Diagnostic, Value,
         "<hex address>:<hex byte>: rewrites that title memory byte to the value every 250 ms";
-    OUTPUT: Enum = "unset", Loader, Stable, Value,
-        "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
+    OUTPUT: Enum = "1920x1080 (Rosetta)", Loader, Stable, Value,
+        "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, or native to use saved settings. Invalid values warn and use the runtime default";
     PATCH_ROSETTA_LOOPS: Bool = "on", Loader, KillSwitch, UnlessZero,
         "0 stops load-time patching of clwb, clflushopt and clzero loops; signal handlers take each trap";
     PEEK: List = "unset", Loader, Diagnostic, Value,
@@ -86,7 +86,7 @@ super::switches! {
     PROFILE: Int = "unset", Loader, Diagnostic, Value,
         "Seconds between logs of the 40 title-to-host calls with the longest total time; junk is off";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
-        "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
+        "Render scale 0.5 to 1.0 for the built-in renderer. Defaults to 1.0 at Rosetta 1080p, 2/3 otherwise; out of range warns";
     SKIP_TITLE_INT3: List = "unset", Loader, Deprecated, Value,
         "Comma list of hex RVAs of title int3 asserts to step over (Windows host only)";
     STACKS: List = "unset", Loader, Deprecated, Value,
@@ -112,7 +112,7 @@ super::switches! {
     TRAP_WRITES: List = "unset", Loader, Diagnostic, Value,
         "<hex page>,<hex address>,...: keeps the page read-only and logs title writes to the listed addresses";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
-        "Upscaler the title picks: 6 its own, 7 FidelityFX; other values warn and are ignored";
+        "Upscaler: 6 built-in, 7 FidelityFX. Rosetta 1080p defaults to 6; other modes use the title's choice. Invalid values warn";
     WATCH_MEM: Int = "unset", Loader, Diagnostic, Value,
         "Hex address; every second logs the qwords of its 4 KiB page that changed";
     WATCH_POOL: String = "unset", Loader, Diagnostic, Value,
