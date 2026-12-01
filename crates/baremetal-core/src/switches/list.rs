@@ -255,6 +255,8 @@ super::switches! {
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
+    HEAP_VIEW_INDEX: Enum = "off", Gpu, Experimental, Value,
+        "#280, expires 14 days after merge: on publishes one heap entry per view; check also compares it with each bound slot's";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,

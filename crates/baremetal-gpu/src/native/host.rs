@@ -207,6 +207,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod mirror_cache;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[path = "view_heap.rs"]
+pub(crate) mod view_heap;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -277,6 +279,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<HashMap<usize, (usize, usize)>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
+    view_heap: view_heap::ViewHeap<B>,
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
@@ -736,6 +739,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
+            view_heap: Default::default(),
             contract: RefCell::default(),
             spans: RefCell::default(),
             retired_spans: RefCell::default(),
@@ -2368,6 +2372,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.views_changed(key);
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         let mut versions = self.resource_versions.borrow_mut();
@@ -4866,6 +4871,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 self.remirror_tables(root, pso.binding.as_ref());
+                self.check_views(root, pso.binding.as_ref());
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
@@ -4923,6 +4929,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
                 self.remirror_tables(root, binding.as_deref());
+                self.check_views(root, binding.as_deref());
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
@@ -5071,6 +5078,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
+        self.publish_views();
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console

@@ -518,7 +518,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 impl View {
     /// The resource objects the view names.
@@ -580,6 +580,7 @@ pub(crate) fn record(handle: u64, view: View) {
                 views.by_resource.entry(r).or_default().push(i);
             }
             views.index.insert(view, i);
+            crate::native::host::view_heap::dirtied(i, views.list[i as usize].1);
             i
         }
     };
@@ -623,6 +624,7 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        crate::native::host::view_heap::dirtied(i, 0);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);

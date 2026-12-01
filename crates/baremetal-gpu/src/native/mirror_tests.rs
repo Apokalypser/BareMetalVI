@@ -87,6 +87,7 @@ impl DescriptorBackend for Recording {
         self.replace_slot_buf(heap, index, None);
         if let Some(detail) = &entry.2 { self.detail(heap, index, **detail); }
     }
+    fn same_descriptor(&self, a: &Self::Descriptor, b: &Self::Descriptor) -> bool { a == b }
 }
 
 impl ComputeBackend for Recording {
