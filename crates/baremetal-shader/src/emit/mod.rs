@@ -337,11 +337,11 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_DEBUG_VS_PARAM",
     "BAREMETAL_DEBUG_VS_POS",
     "BAREMETAL_DEBUG_VS_TRI",
-    "BAREMETAL_NO_LOCKSTEP",
     "BAREMETAL_NO_CONSOLE_FLOW",
     "BAREMETAL_NO_ORDERED_ATOMICS",
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
+    "BAREMETAL_SHADER_OPT",
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
@@ -1348,13 +1348,13 @@ mod tests {
         assert_eq!(switches_from(|_| None), "");
         let set = |name: &str| match name {
             "BAREMETAL_DEBUG_PS_RED" => Some("1".into()),
-            "BAREMETAL_NO_LOCKSTEP" => Some("".into()),
+            "BAREMETAL_NO_ORDERED_ATOMICS" => Some("".into()),
             "BAREMETAL_DEBUG_ELSEWHERE" => Some("1".into()),
             _ => None,
         };
         assert_eq!(
             switches_from(set),
-            "BAREMETAL_DEBUG_PS_RED=1\nBAREMETAL_NO_LOCKSTEP=\n"
+            "BAREMETAL_DEBUG_PS_RED=1\nBAREMETAL_NO_ORDERED_ATOMICS=\n"
         );
     }
 

@@ -4133,47 +4133,40 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
 
 /// `BAREMETAL_TEXTURE_DROP_TOP_MIP` makes a large sampled texture without its top level, and a GPU
 /// encoder's result copied into that level (`CopyTextureRegion` of RGBA32_UINT into BC7, the
-/// title's compressors write level 0 only) went nowhere. With `BAREMETAL_COPY_FULL` (the default) the
-/// texture is made again with every level and the copy arrives; with `=0` the copy is skipped.
+/// title's compressors write level 0 only) went nowhere. Remake the texture with every level
+/// so the copy arrives.
 #[test]
 fn an_encoder_copy_into_a_level_left_off_gives_the_texture_every_level() {
-    use super::super::textures::{force_drop_top_mip, switch};
+    use super::super::textures::force_drop_top_mip;
     let _drop = force_drop_top_mip();
-    let run = |full: bool, at: usize| {
-        let _full = if full { switch::force(switch::COPY_FULL) } else { switch::force_off(switch::COPY_FULL) };
-        let pool = pool(9330 + at, 192)?;
-        // DXGI 3 (R32G32B32A32_UINT) 256x256 for unordered access; DXGI 98 (BC7) 1024x1024, two levels.
-        let src = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 3, Swizzle::LINEAR.0, 4);
-        let dst = crate::resource::test_texture_at(pool.va(0x10_0000), (1024, 1024), 2, 98, Swizzle::LINEAR.0, 0);
-        let blocks: Vec<u8> = (0..256 * 256 * 16u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        with_title(|t| {
-            assert!(t.realize(src as usize) && t.realize(dst as usize));
-            assert_eq!(t.host.dropped_count(dst as usize), 1, "made without its top level");
-            t.sync_textures();
-            let tex = t.texture_of(src as usize).unwrap();
-            t.host.backend.upload_texture(&tex, 0, 0, &blocks, 256 * 16, 0);
-            t.gpu_written(src as usize);
-        });
-        let list = crate::list::test_list(false, std::ptr::null());
-        slot::<CopyRegion>(list, 0x80)(list, &crate::list::CopyLocation::whole(dst), 0, 0, 0, &crate::list::CopyLocation::whole(src), std::ptr::null());
-        run_title_list(list);
-        let out = with_title(|t| {
-            let dropped = t.host.dropped_count(dst as usize);
-            let tex = t.texture_of(dst as usize).unwrap();
-            let mut out = vec![0u8; 256 * 256 * 16];
-            t.host.backend.read_texture(&tex, 0, 0, &mut out, 256 * 16, 0);
-            (dropped, out == blocks)
-        });
-        glue::resource_released(src);
-        glue::resource_released(dst);
-        out
-    };
-    let Some((dropped, arrived)) = run(true, 0) else { return };
+    let Some(pool) = pool(9330, 192) else { return };
+    // DXGI 3 (R32G32B32A32_UINT) 256x256 for unordered access; DXGI 98 (BC7) 1024x1024, two levels.
+    let src = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 3, Swizzle::LINEAR.0, 4);
+    let dst = crate::resource::test_texture_at(pool.va(0x10_0000), (1024, 1024), 2, 98, Swizzle::LINEAR.0, 0);
+    let blocks: Vec<u8> = (0..256 * 256 * 16u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    with_title(|t| {
+        assert!(t.realize(src as usize) && t.realize(dst as usize));
+        assert_eq!(t.host.dropped_count(dst as usize), 1, "made without its top level");
+        t.sync_textures();
+        let tex = t.texture_of(src as usize).unwrap();
+        t.host.backend.upload_texture(&tex, 0, 0, &blocks, 256 * 16, 0);
+        t.gpu_written(src as usize);
+    });
+    let list = crate::list::test_list(false, std::ptr::null());
+    slot::<CopyRegion>(list, 0x80)(list, &crate::list::CopyLocation::whole(dst), 0, 0, 0, &crate::list::CopyLocation::whole(src), std::ptr::null());
+    run_title_list(list);
+    let copied = with_title(|t| {
+        let dropped = t.host.dropped_count(dst as usize);
+        let tex = t.texture_of(dst as usize).unwrap();
+        let mut out = vec![0u8; 256 * 256 * 16];
+        t.host.backend.read_texture(&tex, 0, 0, &mut out, 256 * 16, 0);
+        (dropped, out == blocks)
+    });
+    glue::resource_released(src);
+    glue::resource_released(dst);
+    let Some((dropped, arrived)) = copied else { return };
     assert_eq!(dropped, 0, "every level now");
     assert!(arrived, "the encoder's blocks are in level 0");
-    let (dropped, arrived) = run(false, 1).unwrap();
-    assert_eq!(dropped, 1);
-    assert!(!arrived, "skipped without the switch");
 }
 
 fn setup_placed_compressed_view(

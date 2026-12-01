@@ -45,6 +45,7 @@ mod staging;
 pub(super) mod write_watch;
 #[cfg(target_os = "macos")]
 pub use write_watch::{note_texture_copy, note_texture_write};
+pub(crate) mod helpers;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -57,10 +58,6 @@ pub(super) mod switch {
     /// that texture whenever one host texture can show both ([`super::Title::alias_placed`]).
     /// Off: run T2 (2026-11-27) crashed the title with it.
     pub const SHARE: u32 = 1;
-    /// `BAREMETAL_COPY_FULL` (on unless `0`): a GPU copy to or from a level the host texture was
-    /// made without gives the texture all its levels ([`super::Title::full_levels`]). Run T1
-    /// (2026-11-27): faces with eyes and hair, the best picture so far.
-    pub const COPY_FULL: u32 = 2;
     /// `BAREMETAL_BAKE_SOURCES` (on unless `0`): before a submission's draws that take textures
     /// from the heap at indices in their constants or material buffers, those textures are made,
     /// shown and read (`bake.rs`, #230).
@@ -70,7 +67,7 @@ pub(super) mod switch {
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
     const DEFAULT_ON: u32 =
-        COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
+        BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -99,9 +96,8 @@ pub(super) mod switch {
     /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose
     /// title textures are looked at once a frame.
     pub const PROBE_ONCE_A_FRAME: u32 = 1024;
-    const NAMES: [(&str, u32); 11] = [
+    const NAMES: [(&str, u32); 10] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
-        ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
@@ -1927,6 +1923,7 @@ fn probe_round<B: ResourceBackend>(
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum ProbeSample {
     Hot(crate::native::content_hash::Hash),
     Whole(crate::native::content_hash::Hash),
@@ -2675,14 +2672,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let n = LEVEL_COPIES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let bytes = LEVEL_COPIES[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
         if n <= 32 || n.is_power_of_two() {
-            tracing::info!(key = format!("{key:#x}"), format = ?desc.format, w = desc.width, h = desc.height, mips = desc.mips, textures = n, mib = bytes >> 20, "a GPU copy names a level its host texture was made without: made again with every level (BAREMETAL_COPY_FULL)");
+            tracing::info!(key = format!("{key:#x}"), format = ?desc.format, w = desc.width, h = desc.height, mips = desc.mips, textures = n, mib = bytes >> 20, "a GPU copy names a level its host texture was made without: made again with every level");
         }
         true
     }
 
     /// The host texture's level for title level `mip` of `key` in a GPU copy: `None` for a level
     /// the host texture was made without, which the copy then skips (counted, and logged for
-    /// the first few). With `BAREMETAL_COPY_FULL` the texture is given every level instead
+    /// the first few). When possible, the host texture is remade with every level
     /// ([`Self::full_levels`]).
     #[cfg(target_os = "macos")]
     pub(super) fn copy_level(&mut self, key: usize, mip: usize) -> Option<usize> {
@@ -2691,14 +2688,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(level) = mip.checked_sub(dropped) {
             return Some(level);
         }
-        if switch::on(switch::COPY_FULL) && self.full_levels(key) {
+        if self.full_levels(key) {
             return Some(mip);
         }
         let n = LEVEL_COPIES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 16 || n.is_power_of_two() {
             let owner = self.owner_of(key);
             let described = self.textures.get(&owner).map(|t| (t.info.format, t.info.width, t.info.height, t.info.layout.mips.len(), t.gpu_written));
-            tracing::warn!(key = format!("{key:#x}"), mip, dropped, ?described, skipped = n + 1, "a GPU copy names a level the host texture was made without (BAREMETAL_TEXTURE_DROP_TOP_MIP): skipped, the texture keeps what it had (BAREMETAL_COPY_FULL=0 is set)");
+            tracing::warn!(key = format!("{key:#x}"), mip, dropped, ?described, skipped = n + 1, "skipped a GPU copy into a missing mip level: the host texture could not be remade with every level");
         }
         None
     }
@@ -3340,7 +3337,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// runs.
     #[cfg(target_os = "macos")]
     pub(super) fn take_probe_round(&mut self, frame: u64) -> bool {
-        if !switch::on(switch::PROBE_ONCE_A_FRAME) || frame == 0 {
+        let once = super::ab::Switch::ProbeOnce.enabled(switch::on(switch::PROBE_ONCE_A_FRAME));
+        if !once || frame == 0 {
             return true;
         }
         if self.probe_round_frame == frame {
@@ -4032,6 +4030,27 @@ impl ProbeResults {
 
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
+    read_probes_with(jobs, helpers::on())
+}
+
+/// Hot and blank rounds at least this long are spread over the kept helpers
+/// (`BAREMETAL_TEXTURE_HELPERS`); shorter ones are not worth waking them.
+#[cfg(target_os = "macos")]
+const SPREAD_PROBES: usize = 64;
+
+/// One probe of a hot (`round` 0) or blank (`round` 1) texture.
+#[cfg(target_os = "macos")]
+fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec<u8>) -> ProbeSample {
+    if round == 0 {
+        ProbeSample::Hot(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), false, job.partial, scratch))
+    } else {
+        ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, scratch))
+    }
+}
+
+/// [`read_probes`], its rounds spread over the kept helpers or not.
+#[cfg(target_os = "macos")]
+fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut scratch = Vec::new();
     let mut glyphs = Vec::with_capacity(jobs.glyphs.len());
     let mut elapsed = [std::time::Duration::ZERO; 2];
@@ -4057,14 +4076,19 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     let mut rounds = [Vec::new(), Vec::new()];
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         let started = std::time::Instant::now();
+        if spread
+            && entries.len() >= SPREAD_PROBES
+            && let Some(samples) = helpers::spread_round(&jobs.memory, round, &entries, jobs.budget)
+        {
+            rounds[round] = entries.into_iter().zip(samples).collect();
+            elapsed[round] += started.elapsed();
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
+            continue;
+        }
         let until = started + jobs.budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
-            let sample = if round == 0 {
-                ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch))
-            } else {
-                ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch))
-            };
+            let sample = probe_one(&jobs.memory, round, &job, &mut scratch);
             rounds[round].push((job, sample));
         }
         elapsed[round] += started.elapsed();
@@ -4159,6 +4183,12 @@ pub(super) fn batches(jobs: Vec<Job>) -> Vec<Vec<Job>> {
 /// Reads, hashes and detiles the textures of `jobs`, in their order. This is the bulk of a texture
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
+    prepare_with(jobs, helpers::on())
+}
+
+/// [`prepare`] on the kept helpers (`pooled`, `BAREMETAL_TEXTURE_HELPERS`) or on threads made for
+/// this batch.
+fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     let started = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
@@ -4171,13 +4201,15 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
         }
     };
-    std::thread::scope(|s| {
-        for _ in 1..SYNC_THREADS.min(jobs.len()) {
-            // Without the thread, the others (this one at least) read its share.
-            let _ = std::thread::Builder::new().name("baremetal texture read".into()).spawn_scoped(s, work);
-        }
-        work();
-    });
+    if !(pooled && jobs.len() > 1 && helpers::run(&work)) {
+        std::thread::scope(|s| {
+            for _ in 1..SYNC_THREADS.min(jobs.len()) {
+                // Without the thread, the others (this one at least) read its share.
+                let _ = std::thread::Builder::new().name("baremetal texture read".into()).spawn_scoped(s, work);
+            }
+            work();
+        });
+    }
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|&(i, _)| i);
     Prepared { ready: done.into_iter().map(|(_, r)| r).collect(), took: started.elapsed() }
