@@ -1,4 +1,4 @@
-//! Full clears that can be expressed as load actions on the very next render pass.
+//! Consecutive full clears that can become load actions on the next drawing pass.
 
 use super::*;
 use objc2_foundation::NSObjectProtocol;
@@ -10,44 +10,75 @@ pub(super) struct ClearLoads {
     pub stencil: Option<u8>,
 }
 
-/// `clear` and `draw` must be adjacent in the same command buffer. The caller uses serial
-/// encoder ordering. All clears and stores still cover the same subresources and extents.
-pub(super) fn loads(
-    clear: &RenderPass<'_, Metal>,
+/// Only consume a consecutive run in one serial command buffer. Limit each probe to the
+/// number of color and depth attachments a drawing pass can load.
+pub(super) fn next_draw<'passes, 'textures>(
+    passes: &'passes [Pass<'textures, Metal>],
+) -> Option<(usize, &'passes RenderPass<'textures, Metal>, ClearLoads)> {
+    const MAX_CLEARS: usize = 9;
+    for (index, pass) in passes.iter().enumerate().take(MAX_CLEARS + 1) {
+        let Pass::Render(render) = pass else { return None };
+        if index > 0 && render.barrier_before {
+            return None;
+        }
+        if !render.draws.is_empty() {
+            let clears = passes[..index].iter().map(|pass| {
+                let Pass::Render(clear) = pass else { unreachable!("the preceding passes were checked") };
+                clear
+            });
+            return loads(clears, render).map(|loads| (index, render, loads));
+        }
+    }
+    None
+}
+
+/// The caller uses serial ordering and checks barriers between the clear passes.
+pub(super) fn loads<'pass, 'textures: 'pass>(
+    clears: impl IntoIterator<Item = &'pass RenderPass<'textures, Metal>>,
     draw: &RenderPass<'_, Metal>,
 ) -> Option<ClearLoads> {
-    if !clear.draws.is_empty()
-        || draw.draws.is_empty()
+    if draw.draws.is_empty()
         || draw.barrier_before
         || draw.color.len() > 8
     {
         return None;
     }
     let mut loads = ClearLoads::default();
-    for c in &clear.color {
-        let value = c.clear?;
-        let slot = draw
-            .color
-            .iter()
-            .position(|d| Retained::as_ptr(&d.texture.tex) == Retained::as_ptr(&c.texture.tex))?;
-        if draw.color[slot].clear.is_some() || loads.color[slot].replace(value).is_some() {
+    let mut any_clear = false;
+    for clear in clears {
+        let depth_clear = clear.depth.as_ref().is_some_and(|d| d.clear.is_some() || d.clear_stencil.is_some());
+        if !clear.draws.is_empty() || (clear.color.is_empty() && !depth_clear) {
             return None;
         }
-    }
-    if let Some(c) = &clear.depth {
-        let d = draw.depth.as_ref()?;
-        if Retained::as_ptr(&d.texture.tex) != Retained::as_ptr(&c.texture.tex)
-            || d.clear.is_some()
-            || d.clear_stencil.is_some()
-            || (c.clear_stencil.is_some()
-                && c.texture.tex.pixelFormat() != MTLPixelFormat::Depth32Float_Stencil8)
-        {
-            return None;
+        any_clear = true;
+        let mut seen = [false; 8];
+        for c in &clear.color {
+            let value = c.clear?;
+            let slot = draw
+                .color
+                .iter()
+                .position(|d| Retained::as_ptr(&d.texture.tex) == Retained::as_ptr(&c.texture.tex))?;
+            if draw.color[slot].clear.is_some() || std::mem::replace(&mut seen[slot], true) {
+                return None;
+            }
+            loads.color[slot] = Some(value);
         }
-        loads.depth = c.clear;
-        loads.stencil = c.clear_stencil;
+        if let Some(c) = &clear.depth {
+            let d = draw.depth.as_ref()?;
+            if Retained::as_ptr(&d.texture.tex) != Retained::as_ptr(&c.texture.tex)
+                || d.clear.is_some()
+                || d.clear_stencil.is_some()
+                || (c.clear_stencil.is_some()
+                    && c.texture.tex.pixelFormat() != MTLPixelFormat::Depth32Float_Stencil8)
+            {
+                return None;
+            }
+            // Each aspect keeps its most recent value. A stencil-only clear preserves depth.
+            loads.depth = c.clear.or(loads.depth);
+            loads.stencil = c.clear_stencil.or(loads.stencil);
+        }
     }
-    if clear.color.is_empty() && loads.depth.is_none() && loads.stencil.is_none() {
+    if !any_clear {
         return None;
     }
     // Gate encoders have their own ordering. Keep them and draws that can be refused after
