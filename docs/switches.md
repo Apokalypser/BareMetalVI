@@ -263,7 +263,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_MESH_COUNTS` | bool | off | set | diagnostic | Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally |
 | `BAREMETAL_TRACE_MISSING` | int | unset | value | diagnostic | Logs the first calls of unimplemented object methods; value: bytes shown behind argument 3 (0x40) |
 | `BAREMETAL_TRACE_MISSING_CALLS` | int | 12 | value | diagnostic | Calls logged per unimplemented method slot; a non-number means 12 (needs `BAREMETAL_TRACE_MISSING`) |
-| `BAREMETAL_TRACE_PASSES` | list | unset | value | diagnostic | &lt;dir&gt;,&lt;skip&gt;,&lt;presents&gt;: after skip world presents (100), traces N presents' passes (4) into dir (.) |
+| [`BAREMETAL_TRACE_PASSES`](#baremetal_trace_passes) | list | unset | value | diagnostic | &lt;dir&gt;,&lt;skip&gt;,&lt;presents&gt;: after skip world presents (100), traces N presents' passes (4) into dir (.) |
 | `BAREMETAL_TRACE_PASSES_DUMP_EACH` | bool | off | set | diagnostic | Dumps the pass trace's named textures at every present of the window, not only at its last (needs `BAREMETAL_TRACE_PASSES`) |
 | `BAREMETAL_TRACE_PASSES_EVERY` | int | unset | value | diagnostic | Seconds between pass-trace windows, the first after &lt;skip&gt;; a non-number means no timer (needs `BAREMETAL_TRACE_PASSES`) |
 | `BAREMETAL_TRACE_PASSES_KEY` | bool | off | number | diagnostic | F9 in the game window opens the pass trace window; trace entries mark stale GPU mirrors (needs `BAREMETAL_TRACE_PASSES`) |
@@ -794,3 +794,39 @@ Done for #496 when a few world loads show no `overflow` line.
 ## Origin
 
 #496, from the #227 world-load crash. Another port traced a similar crash to compaction: the title read a compacted size one or two frames late, and the copy ran past its destination. The technique is described in our own words.
+
+### BAREMETAL_TRACE_PASSES
+
+Trace the passes of a few presents: each draw, dispatch, copy and title barrier as a `PASS` line.
+
+## Default
+
+Unset: off.
+
+## Values
+
+`<dir>,<skip>,<presents>`: after `<skip>` world presents (100), trace `<presents>` presents (4) into `<dir>` (`.`).
+
+## Title barriers
+
+Inside the window, each barrier the title records is a `PASS` line of its own, `kind=title-barrier`,
+in recording order between the draws and dispatches around it. Its `ci` is the command it comes
+before.
+
+- `api=ResourceBarrier b=[..]` lists each barrier as `t<before>><after>` (a transition), `uav` or
+  `alias`, then `:f<flags>` (1 begin only, 2 end only) and the resource (0 for all).
+- `api=Barrier g=[..]` lists each group (`global`, `texture`, `buffer`) with each barrier's
+  `s<sync before>><after>`, `a<access before>><after>` (a texture's `l<layout before>><after>` too)
+  and resource.
+- `api=Sync` is a console pipeline sync.
+- `kept=` says whether the host records an ordering barrier for it. A begin-only transition, a
+  texture barrier that waits for nothing, and (with `BAREMETAL_BARRIER_LEGACY_READ_ONLY`) a
+  read-only to read-only transition do not.
+
+Two dispatches with no `title-barrier` line between them have no title barrier between them. Test:
+`list::tests::the_pass_trace_describes_each_title_barrier_and_whether_it_is_kept`.
+
+## Origin
+
+Title barrier lines: #329 (is there a title barrier between the exposure histogram's clear and its
+atomic adds? No), roadmap item B1.2 (#745).
