@@ -237,6 +237,8 @@ super::switches! {
         "Drops every non-indexed draw, so targets hold only the indexed (content) draws";
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
+    DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
+        "1 batches bound table sync once per submission, parallelizing raw Metal entry writes. check compares against per-draw sync (#537, expires 2026-12-15)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
