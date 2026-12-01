@@ -12,6 +12,7 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 mod buffer_batch;
+pub(crate) mod command_buffer_cuts;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -2545,6 +2546,10 @@ impl GraphicsBackend for Metal {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         self.let_go_of_done();
+        if command_buffer_cuts::signal_after_completed(self, queue, work)? {
+            return Ok(());
+        }
+        let signal_tail = queue.4.begin();
         self.log_gate_stats();
         if self.trace_fails {
             report_in_flight();
@@ -2556,8 +2561,8 @@ impl GraphicsBackend for Metal {
         // (the title queues a signal again; the host pays the fills). Made after the queue's order
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
-        let per = self.passes_per_buffer;
-        let pieces = if per > 0 && work.passes.len() > per {
+        let mut cuts = command_buffer_cuts::Cuts::new(work.passes, self.passes_per_buffer);
+        let pieces = if cuts.splits() {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
             #[cfg(not(test))]
@@ -2717,10 +2722,8 @@ impl GraphicsBackend for Metal {
                 }
             }
             if let Some(event) = &pieces
-                && (n + 1) % per == 0
-                && n + 1 < work.passes.len()
+                && let Some(piece) = cuts.after(n)
             {
-                let piece = ((n + 1) / per) as u64;
                 // This piece's refused fills first, then its piece event (#80, GPU order); fills
                 // Metal will not re-encode hold it for the piece's completion (#478).
                 let held = !refused_fills.is_empty()
@@ -2950,10 +2953,14 @@ impl GraphicsBackend for Metal {
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            if !held && done.status() == MTLCommandBufferStatus::Completed {
+                command_buffer_cuts::Tail::complete(&signal_tail);
+            }
             notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        frame_time::count(Metric::GraphicsCbs, 1);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
@@ -3238,6 +3245,7 @@ impl Metal {
         };
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        frame_time::count(Metric::GraphicsCbs, 1);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));

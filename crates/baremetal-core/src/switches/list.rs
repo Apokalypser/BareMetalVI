@@ -531,6 +531,8 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
+    METAL_COALESCE_CBS: Bool = "off", Metal, Experimental, OnlyOne,
+        "Coalesces settled signals and clear-only Metal pieces (#745, expires 2026-12-16)";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
