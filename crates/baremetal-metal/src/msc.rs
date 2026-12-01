@@ -529,12 +529,16 @@ impl Msc {
     /// converter has the switch, and `BAREMETAL_MSC_UNALIGNED_TYPED` is not `0` (the A/B: the
     /// shader then ignores the element offset, as before 27 November).
     fn unaligned_typed(&self, dxil: &[u8]) -> bool {
+        self.converts_unaligned_typed() && baremetal_backend::dxil::dxil_uses_typed_buffers(dxil)
+    }
+
+    /// Whether typed-buffer modules are converted with [`UNALIGNED_TYPED`] on: the converter
+    /// has the switch and `BAREMETAL_MSC_UNALIGNED_TYPED` is not `0`.
+    pub(crate) fn converts_unaligned_typed(&self) -> bool {
         static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let wanted = *WANTED.get_or_init(|| std::env::var_os("BAREMETAL_MSC_UNALIGNED_TYPED").is_none_or(|v| v != "0"));
         // SAFETY: `h` is a live dlopen handle.
-        wanted
-            && !unsafe { libc::dlsym(self.h, UNALIGNED_TYPED.as_ptr()) }.is_null()
-            && baremetal_backend::dxil::dxil_uses_typed_buffers(dxil)
+        wanted && !unsafe { libc::dlsym(self.h, UNALIGNED_TYPED.as_ptr()) }.is_null()
     }
 
     /// The cache key of [`Self::convert_with`]'s library (`layout`: the root layout's `Debug`
