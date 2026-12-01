@@ -490,6 +490,32 @@ mod tests {
     }
 
     #[test]
+    fn line_labels_delayed_clocks_with_their_own_ab_phase() {
+        let now = Instant::now();
+        let snapshot = Counters::new().snapshot();
+        let unions = Totals {
+            tag: Some((1, true)),
+            wall: 10_000_000,
+            cpu: 8_000_000,
+            gpu: 5_000_000,
+            overlap: 4_000_000,
+            gpu_complete: true,
+        };
+        let line = FrameLine {
+            phase: Some(Phase { number: 2, started: now }),
+            now,
+            wall: Duration::from_millis(11),
+            snapshot: &snapshot,
+            unions: Some(&unions),
+        }
+        .to_string();
+        assert!(line.starts_with("frame time: wall=11.0 ab_phase=2 ab_settled=0 "));
+        assert!(line.ends_with(
+            " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 union_phase=1 union_settled=1"
+        ));
+    }
+
+    #[test]
     fn metal_execution_timestamps_use_the_present_clock() {
         use objc2_foundation::NSRange;
         use objc2_metal::*;
