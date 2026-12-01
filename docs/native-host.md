@@ -1460,15 +1460,7 @@ shader still read and wrote the elements from the aligned start). `Msc` turns it
 modules that use typed buffers (`baremetal_backend::dxil::dxil_uses_typed_buffers`, which finds
 the same typed buffer use as `Binding`; `heap_tests` checks they agree) when the converter has it; those get a library cache key of their own
 (`unaligned typed buffers`), so their cached libraries convert again once, and the others keep
-theirs. `BAREMETAL_MSC_UNALIGNED_TYPED=0` leaves it off (the A/B). Mesh and amplification
-libraries are cached with their reflection under a key of their own, which until #476 had
-neither this part nor `min-lod-clamp lod-bias`: on a warm cache a mesh program with typed buffers
-kept a conversion made without the switch, and the A/B did nothing for it. That key is
-`mesh-reflection-v2` now, with the same parts (`msc::mesh_key`, `msc::library_key`; test
-`msc::tests::the_mesh_key_follows_the_converter_setup`). Both keys are made only by
-`Msc::mesh_cache_key` and `Msc::library_cache_key`, which take the switch from
-`Msc::unaligned_typed` of the same DXIL, so a call site cannot key on another value
-(`msc::tests::the_cache_keys_hold_the_switch_the_conversion_uses`, with the installed converter). Only a view that starts inside an element (or more than 255 elements in) still
+theirs. `BAREMETAL_MSC_UNALIGNED_TYPED=0` leaves it off (the A/B). Only a view that starts inside an element (or more than 255 elements in) still
 falls back to `write_buffer`. Both are counted by format and byte past the aligned start and
 logged with the running count at the 1st, 2nd, 4th, ... and every 4096th view of each (info when
 taken, warn when it falls back; the message starts `typed buffer view offset is not aligned`).
@@ -2192,8 +2184,7 @@ and sampler heaps at slots 0/1, and dispatch arguments at slot 4. Page-table buf
 made resident for the mesh stage. Optional converted amplification DXIL creates an object
 function and may supply a separate root block. The converter's version-1 mesh and
 amplification reflection supplies the entry name, threadgroup dimensions, output maxima,
-topology and payload size; reflection is stored with the metallib in its own cache format,
-whose key has the same converter setup parts as a vertex or pixel library's (#476).
+topology and payload size; reflection is stored with the metallib in its own cache format.
 The ABI follows [Apple's reflection model](https://github.com/apple/game-porting-toolkit/blob/main/docs/metal-shader-converter/reflection.md).
 
 Direct `DispatchMesh(x,y,z)` preserves all three dimensions. `DispatchMeshX` uses `(x,1,1)`;
