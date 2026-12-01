@@ -343,7 +343,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_PROVE_DESCRIPTOR_RELAYS`](#baremetal_prove_descriptor_relays) | bool | on | number | kill switch | Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value |
 | `BAREMETAL_PROVE_MESH_SPILL_COPIES` | bool | on | number | kill switch | Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08) |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
-| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | Bit 64 groups raw loads. Bit 128 folds exact quad swaps. Bit 512 runs one split LDS wave in lockstep first (#627, #745, review by 2026-12-15) |
+| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | 64: raw loads, 128: quad swaps, 512: one LDS wave in lockstep first (#627, #745, review by 2026-12-15) |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
 | `BAREMETAL_WARP` | bool | off | number | deprecated | Uses the D3D12 WARP software adapter instead of hardware (Windows host only) |
