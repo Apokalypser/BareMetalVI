@@ -105,19 +105,6 @@ fn app_display_name() -> &'static str {
     })
 }
 
-/// Header prefix for the window title (`baremetal  |  Series S (41d6563)`).
-fn window_prefix(console: baremetal_hle::console::Console, commit: &str) -> String {
-    let app_name = app_display_name();
-    let model = match console {
-        baremetal_hle::console::Console::SeriesX => "Series X",
-        baremetal_hle::console::Console::SeriesS => "Series S",
-    };
-    match commit {
-        "" | "unknown" => format!("{app_name}  |  {model}"),
-        short => format!("{app_name}  |  {model} ({short})"),
-    }
-}
-
 const GAME_WINDOW_FRAME: &str = "BareMetalVI Game Window";
 
 fn set_frame_autosave(window: &AnyObject, remember: bool) {
@@ -191,7 +178,7 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             backing: 2usize,
             defer: Bool::NO
         ];
-        let title = window_prefix(baremetal_hle::console::current(), env!("BAREMETAL_GIT_COMMIT"));
+        let title = live_title(None, &HostStats::UNAVAILABLE, None);
         let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
         // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen Spaces so
         // macOS Game Mode engages when the bundled host enters full screen (#29).
@@ -536,6 +523,7 @@ unsafe fn poll_controller() {
 }
 
 const FPS_REFRESH_SECONDS: f64 = 0.5;
+const HOST_STATS_REFRESH: Duration = Duration::from_secs(1);
 
 /// One sample of game presents for both the window title and the HUD.
 struct FrameSample {
@@ -562,21 +550,73 @@ impl FrameStats {
     }
 }
 
-/// "baremetal  |  Series S (41d6563)  |  2.9 fps  |  345.0 ms avg  |  610.0 ms worst"
-/// (no frame times before the first frame).
+/// Keep this layout in sync with BMHostStats in stats_hud.m.
+#[repr(C)]
+struct HostStats {
+    ram_gb: f64,
+    vram_gb: f64,
+    cpu_percent: f64,
+    gpu_percent: f64,
+}
+
+impl HostStats {
+    const UNAVAILABLE: Self = Self {
+        ram_gb: f64::NAN,
+        vram_gb: f64::NAN,
+        cpu_percent: f64::NAN,
+        gpu_percent: f64::NAN,
+    };
+}
+
+fn live_title(frame: Option<&FrameSample>, host: &HostStats, prewarm: Option<&str>) -> String {
+    title_text_for(
+        app_display_name(),
+        env!("BAREMETAL_GIT_COMMIT"),
+        env!("BAREMETAL_GIT_BRANCH"),
+        baremetal_hle::console::current(),
+        frame,
+        host,
+        prewarm,
+    )
+}
+
 fn title_text_for(
-    console: baremetal_hle::console::Console,
+    name: &str,
     commit: &str,
-    fps: f64,
-    worst_ms: f64,
+    branch: &str,
+    console: baremetal_hle::console::Console,
+    frame: Option<&FrameSample>,
+    host: &HostStats,
+    prewarm: Option<&str>,
 ) -> String {
-    let prefix = window_prefix(console, commit);
-    if fps == 0.0 {
-        return format!("{prefix}  |  0 fps");
-    }
+    use baremetal_hle::console::Console;
+    let model = match console {
+        Console::SeriesX => "Series X",
+        Console::SeriesS => "Series S",
+    };
+    let fps = frame.and_then(|sample| sample.fps).unwrap_or(f64::NAN);
+    let avg_ms = if fps > 0.0 { 1000.0 / fps } else { f64::NAN };
+    let worst_ms = frame
+        .filter(|sample| sample.worst_ms > 0.0)
+        .map_or(f64::NAN, |sample| sample.worst_ms);
+    let metric = |value: f64, precision: usize, suffix: &str| {
+        if value.is_finite() {
+            format!("{value:.precision$}{suffix}")
+        } else {
+            "—".to_owned()
+        }
+    };
+    let activity = prewarm
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
     format!(
-        "{prefix}  |  {fps:.1} fps  |  {:.1} ms avg  |  {worst_ms:.1} ms worst",
-        1000.0 / fps
+        "{name} | {commit}({branch}) | {model} | {activity} | {} avg / {} worst | RAM {} / VRAM {} | CPU {} / GPU {}",
+        metric(avg_ms, 1, " ms"),
+        metric(worst_ms, 1, " ms"),
+        metric(host.ram_gb, 1, " GB"),
+        metric(host.vram_gb, 1, " GB"),
+        metric(host.cpu_percent, 0, "%"),
+        metric(host.gpu_percent, 0, "%"),
     )
 }
 
@@ -709,7 +749,8 @@ unsafe extern "C" {
     fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;
     fn bm_settings_set_hud_state(visible: std::ffi::c_int);
     fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
-    fn bm_stats_update(view: *mut AnyObject, fps: f64);
+    fn bm_stats_sample_host(layer: *mut AnyObject, stats: *mut HostStats);
+    fn bm_stats_update(view: *mut AnyObject, fps: f64, host: *const HostStats);
     fn bm_stats_set_minimal(view: *mut AnyObject, minimal: std::ffi::c_int);
     fn bm_stats_set_position(view: *mut AnyObject, corner: std::ffi::c_int);
     fn bm_startup_loading_attach(window: *const AnyObject) -> *mut AnyObject;
@@ -761,6 +802,8 @@ unsafe fn event_loop(
         (view, msg_send![view, layer])
     };
     let now = Instant::now();
+    let mut host_stats = HostStats::UNAVAILABLE;
+    let mut next_host_sample = now;
     let mut next_menu_check = now;
     let hud_path = std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from);
     let mut minimal_preference = SavedPreference::new(
@@ -817,9 +860,20 @@ unsafe fn event_loop(
                     hud_corner = corner;
                     set_hud_visible(window, &mut hud, visible, minimal, corner);
                 }
-                let sample = stats.sample(now, baremetal_gpu::native::frame_stats);
-                if let (true, Some(view), Some(sample)) = (hud_visible, hud, &sample) {
-                    bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0));
+                let prewarm = crate::warm::PROGRESS.shown();
+                if let Some(sample) = stats.sample(now, baremetal_gpu::native::frame_stats) {
+                    let host_update = if now >= next_host_sample {
+                        bm_stats_sample_host(layer, &mut host_stats);
+                        next_host_sample = now + HOST_STATS_REFRESH;
+                        &raw const host_stats
+                    } else {
+                        std::ptr::null()
+                    };
+                    if let (true, Some(view)) = (hud_visible, hud) {
+                        bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0), host_update);
+                    }
+                    let title = live_title(Some(&sample), &host_stats, prewarm.as_ref().map(|(text, _)| text.as_str()));
+                    let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
                 if !key.as_bool() {
@@ -835,7 +889,6 @@ unsafe fn event_loop(
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
                 baremetal_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
-                let prewarm = crate::warm::PROGRESS.shown();
                 if let Some(indicator) = startup_loading {
                     if now >= next_menu_check
                         && prewarm.is_none()
@@ -869,22 +922,12 @@ unsafe fn event_loop(
                             let b = bar.take().map_or_else(|| Bar::new(layer), |b| b.0);
                             let appearance: Retained<AnyObject> = msg_send![view, effectiveAppearance];
                             b.show(layer, &appearance, &text, fraction);
-                            let _: () = msg_send![window, setTitle: &*NSString::from_str(&format!("{}  |  {text}", app_display_name()))];
                             bar = Some((b, std::time::Instant::now()));
                         }
                     }
                     _ => {
                         if let Some((b, _)) = bar.take() {
                             b.remove();
-                        }
-                        if let Some(sample) = sample {
-                            let title = title_text_for(
-                                baremetal_hle::console::current(),
-                                env!("BAREMETAL_GIT_COMMIT"),
-                                sample.fps.unwrap_or(0.0),
-                                sample.worst_ms,
-                            );
-                            let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
                         }
                     }
                 }
@@ -954,20 +997,38 @@ mod tests {
     }
 
     #[test]
-    fn title_shows_console_commit_fps_and_frame_times() {
+    fn title_shows_build_console_and_live_stats() {
         use baremetal_hle::console::Console;
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let host = HostStats { ram_gb: 12.3, vram_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
         assert_eq!(
-            super::title_text_for(Console::SeriesS, "41d6563", 30.0, 50.0),
-            "baremetal  |  Series S (41d6563)  |  30.0 fps  |  33.3 ms avg  |  50.0 ms worst"
+            title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame), &host, None),
+            "baremetal | 41d6563(feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
         );
         assert_eq!(
-            super::title_text_for(Console::SeriesX, "41d6563", 0.0, 0.0),
-            "baremetal  |  Series X (41d6563)  |  0 fps"
+            title_text_for("baremetal", "unknown", "detached", Console::SeriesX, None, &HostStats::UNAVAILABLE, None),
+            "baremetal | unknown(detached) | Series X | — fps | — avg / — worst | RAM — / VRAM — | CPU — / GPU —"
         );
+        let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0 };
         assert_eq!(
-            super::title_text_for(Console::SeriesS, "unknown", 0.0, 0.0),
-            "baremetal  |  Series S  |  0 fps"
+            title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
+            "baremetal | 41d6563(feat/hud) | Series S | 0.0 fps | — avg / — worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
         );
+    }
+
+    #[test]
+    fn title_replaces_fps_with_prewarm_progress() {
+        use baremetal_hle::console::Console;
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        for progress in ["Preparing shaders: 1 / 4", "Compiling compute pipelines: 1 / 2"] {
+            let title = title_text_for(
+                "baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame),
+                &HostStats::UNAVAILABLE, Some(progress),
+            );
+            assert_eq!(title.split(" | ").nth(3), Some(progress));
+            assert!(title.contains("33.3 ms avg / 50.0 ms worst"));
+            assert!(title.contains("RAM — / VRAM — | CPU — / GPU —"));
+        }
     }
 
     use super::*;
