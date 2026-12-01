@@ -517,6 +517,8 @@ super::switches! {
         "Emits each pixel export store right after its value (the old order) to compare pictures";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
+    NO_DEAD_EDGE_MEMO: Bool = "off", Shader, KillSwitch, Number,
+        "Searches a join edge's dead-value proof again each time a lowering pass asks, instead of once a lowering";
     NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,
         "Turns off the lockstep fallback, so programs it would run are refused as before";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,
@@ -529,6 +531,8 @@ super::switches! {
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,
         "Prints one stderr line per program lowered with console flow and why, plus flow details";
+    TRACE_TRANSLATE_STEPS: Bool = "off", Shader, Diagnostic, Number,
+        "Prints each step of a translation (structure, every lowering and retry) with its time and outcome on stderr";
     WARP: Bool = "off", Shader, Deprecated, Number,
         "Uses the D3D12 WARP software adapter instead of hardware (Windows host only)";
 
