@@ -5224,9 +5224,6 @@ impl Metal {
             order,
             attached_heaps,
         )?;
-        if let Some(order) = order {
-            order.barrier();
-        }
         let copies: Vec<_> = regions
             .into_iter()
             .map(|(dst_origin, size)| BlitOp::CopyTexture {
