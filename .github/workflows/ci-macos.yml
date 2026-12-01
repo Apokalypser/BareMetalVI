@@ -17,7 +17,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -186,6 +186,10 @@ jobs:
   # the others.
   test-mac:
     name: Tests that need a Mac (hle, app, rt, metal)
+    # Hosted macOS runs at most 5 jobs at once on this plan, and this job is about half of a run's
+    # macOS minutes (7 of ~13). Draft pull requests skip it; it runs once they are marked ready
+    # (the ready_for_review trigger above), on every push to main, and on demand.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
