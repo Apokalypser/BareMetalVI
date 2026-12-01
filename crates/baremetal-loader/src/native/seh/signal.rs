@@ -809,10 +809,13 @@ mod watch_tests {
 
     /// Title code that runs its thread's stack into the guard page, with no handler to take it
     /// (#541): the process ends with the fault line on stderr and an abort, not a silent
-    /// exit 139 or a hang. The overflow ends the process, so it runs in a child.
+    /// exit 139 or a hang. The overflow ends the process, so it runs in a child: the test binary
+    /// run again on this test alone, with `CHILD` on its command line.
     #[test]
     fn an_unhandled_stack_overflow_prints_the_fault_line() {
-        if baremetal_core::switches::STACK_OVERFLOW_CHILD.on() {
+        // An extra test-name filter that, with `--exact`, matches no test: it only marks the child.
+        const CHILD: &str = "stack-overflow-child";
+        if std::env::args().any(|arg| arg == CHILD) {
             super::install();
             let page = mem::page_size();
             // again: sub rsp, 0x1000; mov qword ptr [rsp], 0; jmp again
@@ -843,10 +846,10 @@ mod watch_tests {
             .args([
                 "--exact",
                 "native::seh::signal::watch_tests::an_unhandled_stack_overflow_prints_the_fault_line",
+                CHILD,
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(baremetal_core::switches::STACK_OVERFLOW_CHILD.name, "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
