@@ -9,12 +9,13 @@ use crate::descriptor::VIEW_TAG;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 
-/// View indices the heap holds. Past it the switch turns itself off for the run.
-/// shortcut: a fixed length, about 4.6x the ~19.6k views a world frame names (#280, Step 0);
-/// size it from the live maximum if a run hits it.
-const CAPACITY: usize = 1 << 18;
+/// View indices the heap holds at first; it doubles when a view index reaches its length.
+const FIRST_CAPACITY: usize = 1 << 18;
+/// The most it grows to: within the `HEAP_VIEWS` entries every resource heap already has in Metal
+/// (`NativeHost::resource_entries`). Past it the switch turns itself off for the run.
+const MAX_CAPACITY: usize = 1 << 20;
 /// Executes between two `check` reports.
-const REPORT_EVERY: u32 = 1024;
+const REPORT_EVERY: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -99,6 +100,8 @@ pub(crate) struct ViewHeap<B: DescriptorBackend> {
     state: RefCell<Option<State<B>>>,
     /// Resources changed since the last publish: their views are published again.
     keys: RefCell<Vec<usize>>,
+    /// The length the heap is made with ([`FIRST_CAPACITY`]; tests make it short).
+    first_capacity: Cell<usize>,
 }
 
 impl<B: DescriptorBackend> Default for ViewHeap<B> {
@@ -106,6 +109,7 @@ impl<B: DescriptorBackend> Default for ViewHeap<B> {
         ViewHeap {
             state: RefCell::default(),
             keys: RefCell::default(),
+            first_capacity: Cell::new(FIRST_CAPACITY),
         }
     }
 }
@@ -115,6 +119,8 @@ struct State<B: DescriptorBackend> {
     heap: Rc<NativeHeap<B>>,
     /// Entry `i`'s record `[VIEW_TAG, i, generation]`, or zeros: what `mirror_expected` reads.
     records: Box<[[u32; 8]]>,
+    /// View indices the heap holds.
+    capacity: usize,
     /// One u32 a view: the generation entry `i` holds, 0 for none. The shader's check (#280 PR 3).
     generations: (B::Buffer, *mut u32),
     /// The views of each resource key, to publish again when it changes.
@@ -128,7 +134,7 @@ struct State<B: DescriptorBackend> {
 
 impl<B: DescriptorBackend> State<B> {
     fn generation(&self, i: usize) -> u32 {
-        // SAFETY: `generations` is `CAPACITY` u32s, and callers check `i`.
+        // SAFETY: `generations` is `capacity` u32s, and callers check `i`.
         unsafe { self.generations.1.add(i).read() }
     }
 
@@ -137,7 +143,10 @@ impl<B: DescriptorBackend> State<B> {
     fn resolves(&self, record: [u8; 12]) -> Option<usize> {
         let [tag, i, generation] = words(record);
         let i = i as usize;
-        (tag == VIEW_TAG && generation != 0 && i < CAPACITY && self.generation(i) == generation)
+        (tag == VIEW_TAG
+            && generation != 0
+            && i < self.capacity
+            && self.generation(i) == generation)
             .then_some(i)
     }
 
@@ -156,16 +165,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn view_state(&self) -> Result<State<B>, String> {
-        let records = vec![[0u32; 8]; CAPACITY].into_boxed_slice();
-        let heap = self.heap(HeapKind::Resource, records.as_ptr() as u64, CAPACITY)?;
+    fn view_state(&self, capacity: usize) -> Result<State<B>, String> {
+        let records = vec![[0u32; 8]; capacity].into_boxed_slice();
+        let heap = self.heap(HeapKind::Resource, records.as_ptr() as u64, capacity)?;
         heap.records.set(super::super::list::Records::Owned);
-        let (buffer, at) = self.backend.host_buffer(CAPACITY * 4)?;
-        // SAFETY: `host_buffer` gave `CAPACITY * 4` writable bytes.
-        unsafe { std::ptr::write_bytes(at, 0, CAPACITY * 4) };
+        let (buffer, at) = self.backend.host_buffer(capacity * 4)?;
+        // SAFETY: `host_buffer` gave `capacity * 4` writable bytes.
+        unsafe { std::ptr::write_bytes(at, 0, capacity * 4) };
         Ok(State {
             heap,
             records,
+            capacity,
             generations: (buffer, at.cast()),
             by_key: HashMap::new(),
             put_off: Vec::new(),
@@ -184,7 +194,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut dirty = std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
         let mut state = self.view_heap.state.borrow_mut();
         if state.is_none() {
-            match self.view_state() {
+            match self.view_state(self.view_heap.first_capacity.get()) {
                 Ok(made) => *state = Some(made),
                 Err(e) => {
                     tracing::warn!(
@@ -208,18 +218,52 @@ impl<B: DescriptorBackend> NativeHost<B> {
             s.put_off_at = now;
         }
         let step = Self::step(HeapKind::Resource);
-        for (i, generation) in dirty {
+        let mut next = 0;
+        while let Some(&(i, generation)) = dirty.get(next) {
+            next += 1;
             let index = i as usize;
-            if index >= CAPACITY {
-                tracing::warn!(
-                    index,
-                    CAPACITY,
-                    "the view heap (#280) is full: BAREMETAL_HEAP_VIEW_INDEX is off for the run"
-                );
-                set_mode(Mode::Off);
-                self.drop_heap(s.heap.start);
-                *state = None;
-                return;
+            if index >= s.capacity {
+                let capacity = (index + 1).next_power_of_two().max(s.capacity * 2);
+                let grown = if capacity <= MAX_CAPACITY {
+                    self.view_state(capacity)
+                } else {
+                    Err(format!("{capacity} views is past {MAX_CAPACITY}"))
+                };
+                let (views, no_resource, free) = crate::descriptor::view_counts();
+                match grown {
+                    Ok(mut grown) => {
+                        tracing::info!(
+                            capacity,
+                            views,
+                            no_resource,
+                            free,
+                            "the view heap (#280) grew"
+                        );
+                        // Published again, not copied: the host's state of each entry (stamps,
+                        // spans, twins, typed views) goes with the mirror that writes it.
+                        dirty.extend((0..s.capacity).filter_map(|i| {
+                            let generation = s.generation(i);
+                            (generation != 0).then_some((i as u32, generation))
+                        }));
+                        grown.counts.set(s.counts.get());
+                        grown.executes = s.executes;
+                        self.drop_heap(s.heap.start);
+                        *s = grown;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            index,
+                            views,
+                            no_resource,
+                            free,
+                            "the view heap (#280) is full ({e}): BAREMETAL_HEAP_VIEW_INDEX is off for the run"
+                        );
+                        set_mode(Mode::Off);
+                        self.drop_heap(s.heap.start);
+                        *state = None;
+                        return;
+                    }
+                }
             }
             let record = record_of(i, generation);
             // Samplers share the view table's indices but not a resource heap (#280: out of scope).
@@ -236,14 +280,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let handle = s.heap.start + index as u64 * step;
             if !live {
                 s.records[index] = [0; 8];
-                // SAFETY: `index < CAPACITY`.
+                // SAFETY: `index < capacity`.
                 unsafe { s.generations.1.add(index).write(0) };
                 Self::forget_entry(&s.heap, index);
                 self.backend.clear_entry(&s.heap.heap, index);
                 continue;
             }
             s.records[index][..3].copy_from_slice(&[VIEW_TAG, i, generation]);
-            // SAFETY: `index < CAPACITY`.
+            // SAFETY: `index < capacity`.
             unsafe { s.generations.1.add(index).write(generation) };
             if self.mirror_expected(handle, Some(record)) == Ok(true) {
                 s.count(|c| c.published += 1);
@@ -272,7 +316,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let c = s.counts.take();
             s.executes = 0;
             if mode() == Mode::Check {
+                let (views, no_resource, free) = crate::descriptor::view_counts();
                 tracing::info!(
+                    views,
+                    no_resource,
+                    free,
+                    capacity = s.capacity,
                     compared = c.compared,
                     same = c.same,
                     differs = c.differs,
@@ -439,6 +488,30 @@ mod tests {
         h.publish_views();
         assert_eq!(entry(&h, i), Some((22, u32::MAX)));
         assert_eq!(resolves(&h, record_at(handle)), Some(i));
+        crate::descriptor::forget(key);
+    }
+
+    #[test]
+    fn views_published_before_the_heap_grows_read_the_same_after() {
+        let _check = Checking::start();
+        let mut slot = [0u32; 8];
+        let (h, _heap, key, handle) = one_view(&mut slot);
+        let record = record_at(handle);
+        let i = words(record)[1] as usize;
+        h.view_heap.first_capacity.set(i + 1);
+        h.publish_views();
+        let before = entry(&h, i);
+        assert_eq!(before, Some((11, u32::MAX)));
+        let heaps = h.heaps.borrow().len();
+
+        // A view index past the end (freed: generation 0) grows the heap.
+        dirtied(i as u32 + 1, 0);
+        h.publish_views();
+        assert!(h.view_heap.state.borrow().as_ref().unwrap().capacity >= 2 * (i + 1));
+        assert_eq!(mode(), Mode::Check, "grown, not turned off");
+        assert_eq!(entry(&h, i), before);
+        assert_eq!(resolves(&h, record), Some(i));
+        assert_eq!(h.heaps.borrow().len(), heaps, "the old heap is let go");
         crate::descriptor::forget(key);
     }
 

@@ -631,6 +631,14 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// The view table's length, the entries of views without a resource object (kept for the run),
+/// and the freed entries waiting for reuse (#280's report).
+pub(crate) fn view_counts() -> (usize, usize, usize) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let no_resource = views.list.iter().filter(|(v, _)| v.resources() == [0, 0]).count();
+    (views.list.len(), no_resource, views.free.len())
+}
+
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
