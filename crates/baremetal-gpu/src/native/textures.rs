@@ -3535,6 +3535,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     fn begin_sync(&mut self) -> std::collections::HashSet<usize> {
+        #[cfg(target_os = "macos")]
+        let _begin = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBegin);
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
         self.refresh_pool_aliases();

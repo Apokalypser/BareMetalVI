@@ -113,6 +113,7 @@ impl Drop for TitleGuard {
                 && let Some(t) = guard.as_mut()
             {
                 frame_time::count(Metric::TimerTicks, 1);
+                let _sync = matches!(self.kind, Metric::HoldSync).then(|| Timer::new(Metric::SyncRefresh));
                 refresh(&mut t.0);
             }
             if !std::thread::panicking()
@@ -137,10 +138,15 @@ impl Drop for TitleGuard {
 }
 
 fn lock() -> TitleGuard {
+    lock_kind(Metric::HoldOther)
+}
+
+/// [`lock`], held as `kind` from the start (so the drain below is charged to it).
+fn lock_kind(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther };
+    let mut guard = TitleGuard { guard: Some(guard), held, kind };
     super::list_local::drain_retired();
     drain_deferred(&mut guard);
     guard
@@ -300,6 +306,7 @@ fn drain_deferred(guard: &mut TitleGuard) {
     if queued.is_empty() {
         return;
     }
+    let _sync = matches!(guard.kind, Metric::HoldSync).then(|| Timer::new(Metric::SyncDrain));
     if let Some(t) = guard.as_mut() {
         apply_deferred(&mut t.0, queued);
     }
@@ -415,7 +422,7 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
 
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
+    let mut guard = lock_kind(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
             return None;
@@ -713,6 +720,7 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
+    let _wall = Timer::new(Metric::SubmitWall);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
@@ -755,6 +763,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     t.gpu_written(key);
                 }
             }
+            let keep = Timer::new(Metric::SyncKeep);
             if t.names_wanted() {
                 let segs = segments(t);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
@@ -762,9 +771,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             } else {
                 super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
+            drop(keep);
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
                 if let Some(results) = finished {
+                    let _t = Timer::new(Metric::SyncApplyProbes);
                     jobs.extend(t.apply_probes(results));
                 }
                 if hand_over {
@@ -790,7 +801,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
             drop(timer);
-            let extra = with_title_kind(Metric::HoldSync, |t| t.apply_probes(results)).unwrap_or_default();
+            let extra = with_title_kind(Metric::HoldSync, |t| {
+                let _t = Timer::new(Metric::SyncApplyProbes);
+                t.apply_probes(results)
+            }).unwrap_or_default();
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
@@ -799,7 +813,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            with_title_kind(Metric::HoldSync, |t| {
+                let _t = Timer::new(Metric::SyncUpload);
+                t.sync_apply(prepared)
+            });
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
