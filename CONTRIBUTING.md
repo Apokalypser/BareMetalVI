@@ -10,7 +10,7 @@ Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commit
 
 ## Set up
 
-Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. The Windows target is no longer supported (the last Windows host is at the git tag `last-windows-host`), so no cross tools are needed.
+Follow [Get it running](README.md#get-it-running) in the README. Put the toolchain pinned in `rust-toolchain.toml` first on `PATH` to avoid mixing it with Homebrew's compiler. The runtime ships for native macOS. Cross tools are still needed for the PE test fixtures and the legacy Windows checks in `tools/macos/verify.sh`.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
