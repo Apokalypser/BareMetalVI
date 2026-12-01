@@ -5333,7 +5333,8 @@ impl<'a> Lower<'a> {
             return result;
         }
         let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let result = self.max_min_flushed(max, a, b);
+        self.mark_flushed(result)
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -5350,8 +5351,7 @@ impl<'a> Lower<'a> {
         let op = if max { Bin::And } else { Bin::Or };
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
-        let result = self.s.m.select(c, zeros, signed, r);
-        self.mark_flushed(result)
+        self.s.m.select(c, zeros, signed, r)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
