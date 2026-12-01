@@ -3747,7 +3747,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if b.dwords > 0 {
             let block = args.zeroed_dwords(b.dwords);
             // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
-            let mut last_view: Option<(u64, (u32, u32))> = None;
+            // Keyed on the heap too, since the pair index depends on it (`heap.count`).
+            let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
                     args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
@@ -3784,10 +3785,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         p.heap = Some(heap.clone());
                         let (view, offset) = match last_view {
-                            Some((at, found)) if at == *a => found,
+                            Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
                             _ => {
                                 let found = self.root_view(&heap, *a);
-                                last_view = Some((*a, found));
+                                last_view = Some((Rc::as_ptr(&heap), *a, found));
                                 found
                             }
                         };
