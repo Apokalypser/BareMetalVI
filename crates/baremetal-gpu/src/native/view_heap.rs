@@ -1,6 +1,8 @@
 //! A view-indexed resource heap (#280): entry `i` holds view `i` of the view table
 //! (`descriptor::record`), written when the view is made, freed or its resource changes, never per
-//! copy of a record into a slot. A translated shader will resolve slot to view on the GPU with the
+//! copy of a record into a slot. It covers only views of a resource object (shader and unordered
+//! views), which are freed with it; views without one (constant buffers, memory views, samplers)
+//! sit at indices from `descriptor::PLAIN`, are never published here and stay on remirror. A translated shader will resolve slot to view on the GPU with the
 //! record it reads and [`ViewHeap`]'s generations; until then nothing binds this heap, so
 //! `BAREMETAL_HEAP_VIEW_INDEX` changes no GPU work. `check` also compares every bound table slot's
 //! entry with its view's entry here, after remirror wrote the slot, and logs the counts.
@@ -10,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 
 /// View indices the heap holds at first; it doubles when a view index reaches its length.
-const FIRST_CAPACITY: usize = 1 << 18;
+const FIRST_CAPACITY: usize = 1 << 16;
 /// The most it grows to: within the `HEAP_VIEWS` entries every resource heap already has in Metal
 /// (`NativeHost::resource_entries`). Past it the switch turns itself off for the run.
 const MAX_CAPACITY: usize = 1 << 20;
@@ -78,12 +80,17 @@ fn record_of(i: u32, generation: u32) -> [u8; 12] {
 /// What `check` found, since the last report.
 #[derive(Clone, Copy, Debug, Default)]
 struct Counts {
-    /// Bound table slots holding a view record.
+    /// Bound table slots holding a record of a covered view.
     compared: u64,
+    /// Bound table slots holding a record of a view without a resource object (not covered).
+    uncovered: u64,
     /// Their entry is the view's entry here.
     same: u64,
-    /// Their entry is not (a twin, a typed promotion, a missed invalidation: #230's class).
+    /// Their entry is not (a twin, a texture view made again, a missed invalidation: #230's class).
     differs: u64,
+    /// Their entry is not, and the view is a typed buffer: remirror promoted the slot's entry for
+    /// a shader's typed loads (`materialize_typed_buffers`), which the view heap does not do.
+    typed: u64,
     /// The record is current but its view is not here (not published, or put off).
     unpublished: u64,
     /// The record is stale (its view was freed): the slot keeps its old view, the view heap null.
@@ -266,17 +273,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             let record = record_of(i, generation);
-            // Samplers share the view table's indices but not a resource heap (#280: out of scope).
-            let live = generation != 0
-                && crate::descriptor::view_records()
-                    .get(record)
-                    .is_ok_and(|v| {
-                        !matches!(
-                            v,
-                            crate::descriptor::View::Sampler(_)
-                                | crate::descriptor::View::ConsoleSampler(_)
-                        )
-                    });
+            let live = generation != 0 && crate::descriptor::view_records().get(record).is_ok();
             let handle = s.heap.start + index as u64 * step;
             if !live {
                 s.records[index] = [0; 8];
@@ -318,11 +315,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if mode() == Mode::Check {
                 let (views, no_resource, free) = crate::descriptor::view_counts();
                 tracing::info!(
+                    resource_views = views - free,
                     views,
                     no_resource,
                     free,
                     capacity = s.capacity,
                     compared = c.compared,
+                    uncovered = c.uncovered,
+                    typed = c.typed,
                     same = c.same,
                     differs = c.differs,
                     unpublished = c.unpublished,
@@ -359,7 +359,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let mirrored = h.mirrored.borrow();
             for ((index, record), current) in span.zip(records).zip(current) {
-                if words(record)[0] != VIEW_TAG {
+                let [tag, i, _] = words(record);
+                if tag != VIEW_TAG {
+                    continue;
+                }
+                if i & crate::descriptor::PLAIN != 0 {
+                    s.count(|c| c.uncovered += 1);
                     continue;
                 }
                 s.count(|c| c.compared += 1);
@@ -381,7 +386,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &self.backend.capture_descriptor(&h.heap, index),
                         &self.backend.capture_descriptor(&s.heap.heap, i),
                     );
-                    s.count(|c| if same { c.same += 1 } else { c.differs += 1 });
+                    let typed = !same
+                        && crate::descriptor::view_record(record)
+                            .is_some_and(|v| typed_buffer(&v, &self.resources.borrow()).is_some());
+                    s.count(|c| match (same, typed) {
+                        (true, _) => c.same += 1,
+                        (false, true) => c.typed += 1,
+                        (false, false) => c.differs += 1,
+                    });
                 } else {
                     s.count(|c| c.unpublished += 1);
                 }
@@ -512,6 +524,70 @@ mod tests {
         assert_eq!(entry(&h, i), before);
         assert_eq!(resolves(&h, record), Some(i));
         assert_eq!(h.heaps.borrow().len(), heaps, "the old heap is let go");
+        crate::descriptor::forget(key);
+    }
+
+    #[test]
+    fn views_without_a_resource_are_not_published_and_their_slots_count_as_uncovered() {
+        let _check = Checking::start();
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let h = NativeHost::new(Recording::default());
+        let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+        crate::descriptor::record(handle, crate::descriptor::View::Constant(0, 256));
+        let record = record_at(handle);
+        assert_ne!(
+            words(record)[1] & crate::descriptor::PLAIN,
+            0,
+            "outside the covered range"
+        );
+        let roots = [Some(Root::Table(heap, 0))];
+        h.publish_views();
+        h.remirror_tables(&roots, None);
+        h.check_views(&roots, None);
+        let counts = h.view_heap.state.borrow().as_ref().unwrap().counts.get();
+        assert_eq!(
+            (counts.uncovered, counts.compared, counts.published),
+            (1, 0, 0)
+        );
+        assert_eq!(resolves(&h, record), None);
+    }
+
+    #[test]
+    fn a_slot_promoted_to_a_typed_buffer_counts_as_typed_not_as_a_mismatch() {
+        use super::super::super::memory::{PoolInfo, PoolObserver};
+        let _check = Checking::start();
+        let h = NativeHost::new(Recording::default());
+        h.backend.capture_details.set(true);
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+        let buffer = Box::new(1u8);
+        let key = &*buffer as *const u8 as usize;
+        h.register_buffer(key, 0x7000_0000, 65536);
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+        // An R32 float buffer view: typed loads read it through a texture-buffer view.
+        let view = crate::descriptor::View::Shader(key, Some([41, 1, 0, 0, 4, 0, 16, 0, 0, 0]));
+        crate::descriptor::record(handle, view);
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        h.publish_views();
+        h.remirror_tables(&roots, None);
+        h.check_views(&roots, None);
+        let counts = || h.view_heap.state.borrow().as_ref().unwrap().counts.get();
+        assert_eq!(
+            (counts().same, counts().typed),
+            (1, 0),
+            "untyped on both sides"
+        );
+        h.materialize_typed_buffers(&roots, None, Some(&heap));
+        h.check_views(&roots, None);
+        assert_eq!((counts().same, counts().typed, counts().differs), (1, 1, 0));
         crate::descriptor::forget(key);
     }
 

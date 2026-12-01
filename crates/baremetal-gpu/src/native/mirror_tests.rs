@@ -11,7 +11,7 @@ pub(in crate::native) struct Recording {
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
-    capture_details: Cell<bool>,
+    pub(in crate::native) capture_details: Cell<bool>,
     wraps: RefCell<Vec<(usize, usize)>>,
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which

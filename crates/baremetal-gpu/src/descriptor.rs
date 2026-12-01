@@ -504,8 +504,11 @@ pub(crate) enum View {
 /// views, samplers) are kept for the run; they are bounded by the title's
 /// memory and sampler states.
 struct Views {
-    /// Each entry's view and generation.
+    /// Each entry's view and generation: views of a resource object, whose entries are reused.
     list: Vec<(View, u32)>,
+    /// Views without one, kept for the run, at indices from [`PLAIN`]: a separate range, so the
+    /// view-indexed heap (#280) holds only `list`, sized by live resource views.
+    plain: Vec<(View, u32)>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -514,11 +517,21 @@ struct Views {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
+    plain: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+/// The first index of a view without a resource object (`Views::plain`).
+pub(crate) const PLAIN: u32 = 1 << 31;
+
+impl Views {
+    /// Entry `i`, of either range.
+    fn entry(&self, i: u32) -> Option<&(View, u32)> {
+        if i & PLAIN != 0 { self.plain.get((i & !PLAIN) as usize) } else { self.list.get(i as usize) }
+    }
+}
 
 impl View {
     /// The resource objects the view names.
@@ -565,6 +578,12 @@ pub(crate) fn record(handle: u64, view: View) {
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match views.index.get(&view) {
         Some(&i) => i,
+        None if view.resources() == [0, 0] => {
+            views.plain.push((view.clone(), 1));
+            let i = PLAIN | (views.plain.len() as u32 - 1);
+            views.index.insert(view, i);
+            i
+        }
         None => {
             let i = match views.free.pop() {
                 Some(i) => {
@@ -584,7 +603,7 @@ pub(crate) fn record(handle: u64, view: View) {
             i
         }
     };
-    let generation = views.list[i as usize].1;
+    let generation = views.entry(i).expect("a recorded view").1;
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -631,19 +650,18 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
-/// The view table's length, the entries of views without a resource object (kept for the run),
-/// and the freed entries waiting for reuse (#280's report).
+/// The entries of views of a resource object, of views without one (kept for the run), and the
+/// freed entries of the first waiting for reuse (#280's report).
 pub(crate) fn view_counts() -> (usize, usize, usize) {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let no_resource = views.list.iter().filter(|(v, _)| v.resources() == [0, 0]).count();
-    (views.list.len(), no_resource, views.free.len())
+    (views.list.len(), views.plain.len(), views.free.len())
 }
 
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
+    let (view, current) = views.entry(i)?;
     (*current == generation).then(|| view.clone())
 }
 
@@ -654,7 +672,7 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     records
         .iter()
         .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+            tag == VIEW_TAG && views.entry(i).is_some_and(|(_, current)| *current == generation)
         })
         .collect()
 }
@@ -666,7 +684,7 @@ pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
     records
         .iter()
         .map(|&[tag, i, generation]| {
-            let (view, current) = views.list.get(i as usize)?;
+            let (view, current) = views.entry(i)?;
             (tag == VIEW_TAG && *current == generation).then(|| view.clone())
         })
         .collect()
@@ -730,7 +748,7 @@ impl ViewRecords {
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
+        let (view, current) = self.0.entry(i).ok_or(RecordError::Stale)?;
         if *current != generation {
             return Err(RecordError::Stale);
         }
