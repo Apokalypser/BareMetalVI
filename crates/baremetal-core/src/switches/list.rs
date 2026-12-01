@@ -376,7 +376,7 @@ super::switches! {
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
-        "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 14 days after merge)", requires TABLE_TEXTURE_INDICES;
+        "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16)", requires TABLE_TEXTURE_INDICES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
