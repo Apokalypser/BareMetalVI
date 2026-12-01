@@ -944,10 +944,16 @@ fn emit_fast(
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
     if pixel {
-        for e in outputs.iter_mut().filter(|e| {
-            e.kind == 16 && e.comp == 9 && e.index < 8 && options.integer_targets >> e.index & 1 != 0
-        }) {
-            e.comp = 5;
+        for e in outputs.iter_mut().filter(|e| e.kind == 16) {
+            // Metal Shader Converter maps a target's output from red onward, whatever column
+            // the element starts at: start every target at red, so that an export of only blue
+            // and alpha (or alpha alone) stays in those channels. The stores' columns and the
+            // written mask follow the element.
+            e.cols += e.col;
+            e.col = 0;
+            if e.comp == 9 && e.index < 8 && options.integer_targets >> e.index & 1 != 0 {
+                e.comp = 5;
+            }
         }
     }
     if let (false, Some((texcoords, halves))) = (pixel, options.pixel_reads) {
