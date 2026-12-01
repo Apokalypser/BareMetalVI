@@ -13464,6 +13464,8 @@ impl<'a> Lower<'a> {
         let [Some(a), Some(b), Some(acc)] = halves else {
             unreachable!()
         };
+        // Guess (#708): the console's MODE could flush f16 denormals; this keeps them in and out,
+        // as RDNA2's default mode does and as the f32 path already did.
         let mut r = self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc]);
         if v.clamp {
             r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);

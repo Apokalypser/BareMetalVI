@@ -20,22 +20,32 @@ const DST: usize = 0x6_0000;
 /// `s[2:3]` is `dst`.
 const FMA16: &[u32] = &[
     0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
-    0xDC30_8000, 0x0200_0001, // global_load_dword v2, v1, s[0:1]
-    0xDC30_8100, 0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:256
+    0xDC30_8000,
+    0x0200_0001, // global_load_dword v2, v1, s[0:1]
+    0xDC30_8100,
+    0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:256
     0xBF8C_3F70, // s_waitcnt vmcnt(0)
     0x7E08_0280, // v_mov_b32_e32 v4, 0
-    0xD74B_1004, 0x040E_0502, // v_fma_f16 v4, v2, v2, v3 op_sel:[0,1,0,0]
-    0xD74B_7004, 0x040E_0502, // v_fma_f16 v4, v2, v2, v3 op_sel:[0,1,1,1]
+    0xD74B_1004,
+    0x040E_0502, // v_fma_f16 v4, v2, v2, v3 op_sel:[0,1,0,0]
+    0xD74B_7004,
+    0x040E_0502, // v_fma_f16 v4, v2, v2, v3 op_sel:[0,1,1,1]
     0x7E0A_0303, // v_mov_b32_e32 v5, v3
     0x6C0A_0502, // v_fmac_f16_e32 v5, v2, v2
     0x7E0C_0280, // v_mov_b32_e32 v6, 0
-    0xD74B_1106, 0xA40E_0502, // v_fma_f16 v6, -|v2|, v2, -v3 op_sel:[0,1,0,0]
+    0xD74B_1106,
+    0xA40E_0502, // v_fma_f16 v6, -|v2|, v2, -v3 op_sel:[0,1,0,0]
     0x7E0E_0280, // v_mov_b32_e32 v7, 0
-    0xD74B_9007, 0x040E_0502, // v_fma_f16 v7, v2, v2, v3 op_sel:[0,1,0,0] clamp
-    0xDC70_8000, 0x0002_0401, // global_store_dword v1, v4, s[2:3]
-    0xDC70_8100, 0x0002_0501, // global_store_dword v1, v5, s[2:3] offset:256
-    0xDC70_8200, 0x0002_0601, // global_store_dword v1, v6, s[2:3] offset:512
-    0xDC70_8300, 0x0002_0701, // global_store_dword v1, v7, s[2:3] offset:768
+    0xD74B_9007,
+    0x040E_0502, // v_fma_f16 v7, v2, v2, v3 op_sel:[0,1,0,0] clamp
+    0xDC70_8000,
+    0x0002_0401, // global_store_dword v1, v4, s[2:3]
+    0xDC70_8100,
+    0x0002_0501, // global_store_dword v1, v5, s[2:3] offset:256
+    0xDC70_8200,
+    0x0002_0601, // global_store_dword v1, v6, s[2:3] offset:512
+    0xDC70_8300,
+    0x0002_0701, // global_store_dword v1, v7, s[2:3] offset:768
     0xBF81_0000, // s_endpgm
 ];
 
@@ -57,7 +67,11 @@ fn f16_to_f64(h: u16) -> f64 {
 /// `x` (positive) shifted right by `n`, rounded to nearest even.
 fn round_shift(x: u128, n: u32) -> u128 {
     let (q, rest, half) = (x >> n, x & ((1 << n) - 1), 1 << (n - 1));
-    if rest > half || rest == half && q & 1 == 1 { q + 1 } else { q }
+    if rest > half || rest == half && q & 1 == 1 {
+        q + 1
+    } else {
+        q
+    }
 }
 
 /// The console's `v_fma_f16`: the exact `a * b + c` rounded once to the nearest half, ties to
@@ -66,7 +80,13 @@ fn round_shift(x: u128, n: u32) -> u128 {
 fn fma16(a: u16, b: u16, c: u16) -> u16 {
     if [a, b, c].iter().any(|h| h & 0x7C00 == 0x7C00) {
         let r = f16_to_f64(a) * f16_to_f64(b) + f16_to_f64(c);
-        return if r.is_nan() { 0x7E00 } else if r > 0.0 { 0x7C00 } else { 0xFC00 };
+        return if r.is_nan() {
+            0x7E00
+        } else if r > 0.0 {
+            0x7C00
+        } else {
+            0xFC00
+        };
     }
     // In units of 2^-24.
     let units = |h: u16| -> i128 {
@@ -91,7 +111,11 @@ fn fma16(a: u16, b: u16, c: u16) -> u16 {
         if q == 2048 {
             (e, q) = (e + 1, 1024);
         }
-        if e >= 31 { 0x7C00 } else { (e << 10) as u16 | (q - 1024) as u16 }
+        if e >= 31 {
+            0x7C00
+        } else {
+            (e << 10) as u16 | (q - 1024) as u16
+        }
     };
     bits | sign
 }
@@ -124,7 +148,9 @@ fn inputs(n: usize) -> Vec<u16> {
 /// The four results of [`FMA16`] for every set of halves in `cases` (`[a, b, c, d]`), 64 lanes a
 /// dispatch.
 fn run(cs: &HostShader, cases: &[[u16; 4]]) -> Vec<[u32; 4]> {
-    let Some(mut t) = title() else { return Vec::new() };
+    let Some(mut t) = title() else {
+        return Vec::new();
+    };
     let f = Fixture::new(&t);
     let ([s0, s1], [s2, s3]) = (halves(VA_A), halves(VA_A + 0x4_0000));
     let mut out = Vec::with_capacity(cases.len());
@@ -163,7 +189,13 @@ fn mismatches(cases: &[[u16; 4]], got: &[[u32; 4]]) -> Vec<([u16; 4], &'static s
         let w = fma16(a, b, c);
         if !is_nan(w) {
             let v = f16_to_f64(w);
-            let clamped = if v >= 1.0 { 0x3C00 } else if v > 0.0 { w } else { 0 };
+            let clamped = if v >= 1.0 {
+                0x3C00
+            } else if v > 0.0 {
+                w
+            } else {
+                0
+            };
             let g = r3 as u16 & 0x7FFF; // +0 and -0 are both 0
             if g != clamped || r3 >> 16 != 0 {
                 bad.push(([a, b, c, d], "clamp(a*b + c)", r3 as u16, clamped));
@@ -183,13 +215,29 @@ const TIE: [u16; 4] = [0x1001, 0xBBFE, 0x3C01, 0x3C01];
 fn the_reference_rounds_once() {
     assert_eq!(fma16(TIE[0], TIE[1], TIE[2]), 0x3C01);
     assert_eq!(fma16(0x3C00, 0x3C00, 0x3C00), 0x4000, "1*1 + 1");
-    assert_eq!(fma16(0x0001, 0x3800, 0x0000), 0x0000, "2^-24 * 0.5 ties to even 0");
-    assert_eq!(fma16(0x0001, 0x3E00, 0x0000), 0x0002, "2^-24 * 1.5 rounds to 2^-23");
-    assert_eq!(fma16(0x7BFF, 0x3C00, 0x7BFF), 0x7C00, "65504 + 65504 overflows");
+    assert_eq!(
+        fma16(0x0001, 0x3800, 0x0000),
+        0x0000,
+        "2^-24 * 0.5 ties to even 0"
+    );
+    assert_eq!(
+        fma16(0x0001, 0x3E00, 0x0000),
+        0x0002,
+        "2^-24 * 1.5 rounds to 2^-23"
+    );
+    assert_eq!(
+        fma16(0x7BFF, 0x3C00, 0x7BFF),
+        0x7C00,
+        "65504 + 65504 overflows"
+    );
     assert_eq!(fma16(0x3C00, 0x8000, 0x8000), 0x8000, "-0 + -0");
     assert_eq!(fma16(0x3C00, 0x3C00, 0xBC00), 0x0000, "1 - 1 is +0");
     assert!(is_nan(fma16(0x7C00, 0x0000, 0x3C00)), "inf * 0");
-    assert_eq!(fma16(0x03FF, 0x3C00, 0x0001), 0x0400, "denormals sum to the smallest normal");
+    assert_eq!(
+        fma16(0x03FF, 0x3C00, 0x0001),
+        0x0400,
+        "denormals sum to the smallest normal"
+    );
 }
 
 #[test]
@@ -198,20 +246,44 @@ fn native_half_multiply_adds_round_once_on_the_gpu() {
     let v = inputs(4 * n);
     let mut cases: Vec<[u16; 4]> = v.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
     cases[0] = TIE;
-    let native = translate_io(FMA16, 4, 0, 64, Options { native_f16: true, ..shaders::options() });
+    let native = translate_io(
+        FMA16,
+        4,
+        0,
+        64,
+        Options {
+            native_f16: true,
+            ..shaders::options()
+        },
+    );
     let got = run(&native, &cases);
     if got.is_empty() {
         return; // no converter
     }
     let bad = mismatches(&cases, &got);
-    assert!(bad.is_empty(), "{} of {} differ, first: {:x?}", bad.len(), 5 * n, &bad[..bad.len().min(8)]);
+    assert!(
+        bad.is_empty(),
+        "{} of {} differ, first: {:x?}",
+        bad.len(),
+        5 * n,
+        &bad[..bad.len().min(8)]
+    );
 }
 
 #[test]
 fn the_f32_path_double_rounds_where_native_halves_do_not() {
     // Without `native_f16`, the multiply-add is an f32 one narrowed to a half: TIE lands on the
     // halfway point and goes to even.
-    let cs = translate_io(FMA16, 4, 0, 64, Options { native_f16: false, ..shaders::options() });
+    let cs = translate_io(
+        FMA16,
+        4,
+        0,
+        64,
+        Options {
+            native_f16: false,
+            ..shaders::options()
+        },
+    );
     let got = run(&cs, &[TIE]);
     if got.is_empty() {
         return;
@@ -226,10 +298,27 @@ fn native_halves_declare_native_16_bit_types() {
         let data = c.part(baremetal_shader::FourCC::SFI0).expect("SFI0").data;
         u64::from_le_bytes(data[..8].try_into().unwrap())
     };
-    let native = translate_io(FMA16, 4, 0, 64, Options { native_f16: true, ..shaders::options() });
-    let f32_path = translate_io(FMA16, 4, 0, 64, Options { native_f16: false, ..shaders::options() });
+    let native = translate_io(
+        FMA16,
+        4,
+        0,
+        64,
+        Options {
+            native_f16: true,
+            ..shaders::options()
+        },
+    );
+    let f32_path = translate_io(
+        FMA16,
+        4,
+        0,
+        64,
+        Options {
+            native_f16: false,
+            ..shaders::options()
+        },
+    );
     // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS, and only with native halves.
     assert_ne!(sfi0(&native) & 0x4_0000, 0);
     assert_eq!(sfi0(&f32_path) & 0x4_0000, 0);
 }
-
