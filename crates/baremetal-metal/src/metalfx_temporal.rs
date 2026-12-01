@@ -55,8 +55,10 @@ pub struct TemporalFrame<'a> {
     pub depth_reversed: bool,
     /// Drop the history: the first frame, a camera cut.
     pub reset: bool,
-    /// A fence MetalFX waits for before its work and updates after it, for resources Metal does
-    /// not track (through argument buffers or residency sets).
+    /// A fence for resources Metal does not track (through argument buffers or residency sets).
+    /// The temporal scaler's header says only that it synchronizes them; that MetalFX waits for
+    /// it before its work and updates it after is inferred from the other MetalFX scalers'
+    /// headers, to be confirmed (#745).
     pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
 }
 
