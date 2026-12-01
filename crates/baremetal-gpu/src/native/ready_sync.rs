@@ -117,7 +117,9 @@ impl Drop for Scope {
 }
 
 pub(super) fn active(heap: u64) -> bool {
-    SEGMENT.with_borrow(|segment| segment.as_ref().is_some_and(|s| s.heap == heap))
+    SEGMENT.with_borrow(|segment| {
+        segment.as_ref().is_some_and(|s| s.heap == heap && !s.marked.is_empty())
+    })
 }
 
 pub(super) fn audit_reads() -> bool {
@@ -173,7 +175,10 @@ pub(super) fn current(
         let Some(segment) = segment else {
             return ordered();
         };
-        if segment.marked.get(&index) != Some(&record) {
+        let Some(marked) = segment.marked.get(&index) else {
+            return ordered();
+        };
+        if *marked != record {
             segment.synced.remove(&index);
             return ordered();
         }
