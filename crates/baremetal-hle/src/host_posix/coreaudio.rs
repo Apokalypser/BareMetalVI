@@ -19,7 +19,7 @@ use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -28,35 +28,39 @@ use std::time::{Duration, Instant};
 pub type Render = Box<dyn FnMut(io::Result<&mut [f32]>) + Send>;
 
 /// An open output: it plays until it is dropped.
-pub trait Output: Send {}
+pub trait Output: Send {
+    #[cfg(test)]
+    fn uses_silent_clock(&self) -> bool {
+        false
+    }
+}
 
 /// Opens an output of `channels` at `rate` that pulls frames from `render`.
 pub type Opener = fn(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>>;
 
-#[repr(u8)]
-enum WindowMute {
-    Unmanaged,
-    Audible,
-    Muted,
-}
-
-static WINDOW_MUTE: AtomicU8 = AtomicU8::new(WindowMute::Unmanaged as u8);
+static WINDOW_MUTE: AtomicBool = AtomicBool::new(false);
 
 /// Set the windowed game's output mute before the title starts, or change it during playback.
 /// Keep the hardware queue open so the menu can restore audio without reopening streams.
 pub fn set_windowed_mute(muted: bool) {
-    let mode = if muted { WindowMute::Muted } else { WindowMute::Audible };
-    WINDOW_MUTE.store(mode as u8, Ordering::Relaxed);
+    WINDOW_MUTE.store(muted, Ordering::Relaxed);
 }
 
-/// CoreAudio, or the silent clock if no device opens or a run without a window is muted.
+/// CoreAudio, or the silent clock if it cannot open or `BAREMETAL_MUTE` is on.
 pub fn open_default(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>> {
-    if WINDOW_MUTE.load(Ordering::Relaxed) == WindowMute::Unmanaged as u8
-        && baremetal_core::switches::MUTE.on()
-    {
+    open_with_coreaudio(rate, channels, render, CoreAudio::open)
+}
+
+fn open_with_coreaudio(
+    rate: u32,
+    channels: u32,
+    render: Render,
+    open: impl FnOnce(u32, u32, Render) -> Result<CoreAudio, (io::Error, Render)>,
+) -> io::Result<Box<dyn Output>> {
+    if baremetal_core::switches::MUTE.on() {
         return Ok(Box::new(Silent::open(rate, channels, render)));
     }
-    match CoreAudio::open(rate, channels, render) {
+    match open(rate, channels, render) {
         Ok(output) => Ok(Box::new(output)),
         Err((e, render)) => {
             tracing::warn!(error = %e, "no audio device: sound is mixed and dropped");
@@ -293,7 +297,7 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
             drop(drop_after);
         }
 
-        if WINDOW_MUTE.load(Ordering::Relaxed) == WindowMute::Muted as u8 {
+        if WINDOW_MUTE.load(Ordering::Relaxed) {
             samples.fill(0.0);
         }
         buffer.byte_size = ctx.bytes;
@@ -564,7 +568,12 @@ pub struct Silent {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Output for Silent {}
+impl Output for Silent {
+    #[cfg(test)]
+    fn uses_silent_clock(&self) -> bool {
+        true
+    }
+}
 
 impl Silent {
     pub fn open(rate: u32, channels: u32, mut render: Render) -> Silent {
@@ -825,6 +834,28 @@ mod tests {
         assert!(audible.iter().all(|&sample| sample == 0.5));
         assert_eq!(pulls.load(Ordering::Relaxed), 2);
         assert_eq!(lock_unpoisoned(&MOCK).new_calls, 1);
+    }
+
+    #[test]
+    fn explicit_mute_uses_the_silent_clock_even_with_windowed_audio() {
+        const CHILD: &str = "BAREMETAL_TEST_EXPLICIT_MUTE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            set_windowed_mute(true);
+            let output = open_with_coreaudio(48_000, 2, Box::new(|_| {}), |_, _, _| {
+                panic!("explicit mute must not open a hardware queue");
+            }).unwrap();
+            assert!(output.uses_silent_clock());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host_posix::coreaudio::tests::explicit_mute_uses_the_silent_clock_even_with_windowed_audio"])
+            .env(CHILD, "1")
+            .env(baremetal_core::switches::MUTE.name, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
     }
 
     #[test]

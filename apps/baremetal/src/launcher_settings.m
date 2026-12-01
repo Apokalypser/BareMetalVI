@@ -478,6 +478,7 @@ static int pendingHUDMinimalChange = -1;
 static BOOL runningFrameTimeHUD;
 static int pendingFrameTimeHUD = -1;
 static BOOL runningSilentMode;
+static BOOL canChangeSilentMode = YES;
 static int pendingSilentMode = -1;
 #endif
 
@@ -677,10 +678,15 @@ static int pendingSilentMode = -1;
 
 - (void)toggleSilentMode:(NSMenuItem *)sender {
     (void)sender;
+    if (!canChangeSilentMode) return;
     BOOL current = pendingSilentMode >= 0 ? pendingSilentMode != 0 : runningSilentMode;
     if ([self preferencePath:@"SilentMode"].length &&
         ![self savePreference:@"SilentMode" value:current ? @"0" : @"1"]) return;
     pendingSilentMode = !current;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    return item.action != @selector(toggleSilentMode:) || canChangeSilentMode;
 }
 #endif
 
@@ -1365,9 +1371,11 @@ int bm_settings_take_silent_mode_change(void) {
     return change;
 }
 
-void bm_settings_set_silent_mode_state(int enabled) {
+void bm_settings_set_silent_mode_state(int enabled, int canChange) {
     runningSilentMode = enabled != 0;
+    canChangeSilentMode = canChange != 0;
     silentModeMenuItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    silentModeMenuItem.enabled = canChangeSilentMode;
 }
 
 static NSMenu *addSubmenu(NSMenu *menu, NSString *title) {

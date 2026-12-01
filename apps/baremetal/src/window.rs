@@ -99,16 +99,22 @@ pub fn run<T: Send + 'static>(
         Instant::now(),
         enabled,
     );
+    let hud_path = settings_hud_path(
+        std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from),
+        std::env::var_os("BAREMETAL_SETTINGS_ICON_PATH").map(PathBuf::from),
+    );
     let silent_preference = SavedPreference::new(
-        std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH")
-            .map(|path| PathBuf::from(path).with_file_name("SilentMode")),
+        hud_path.as_ref().map(|path| path.with_file_name("SilentMode")),
         Instant::now(),
         enabled,
     );
-    let silent_mode = baremetal_core::env_flag(baremetal_core::switches::MUTE.name, silent_preference.saved);
+    let mute_switch = &baremetal_core::switches::MUTE;
+    let mute_override = mute_switch.is_set().then(|| mute_switch.on());
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
-    baremetal_hle::posix::set_windowed_mute(silent_mode);
+    if mute_override.is_none() {
+        baremetal_hle::posix::set_windowed_mute(silent_preference.saved);
+    }
     let activity = WindowActivity::begin(baremetal_core::switches::NATIVE_NO_APPNAP.on());
     if engagement_menu.is_none() {
         baremetal_gpu::watch_first_window_drawable();
@@ -124,7 +130,7 @@ pub fn run<T: Send + 'static>(
         .context("starting the title")?;
     // SAFETY: as above.
     unsafe {
-        event_loop(&window, engagement_menu, frame_preference, silent_preference, silent_mode, || {
+        event_loop(&window, engagement_menu, frame_preference, hud_path, silent_preference, mute_override, || {
             done.lock().is_ok_and(|d| d.is_some())
         })
     };
@@ -948,6 +954,15 @@ fn enabled(value: &str) -> bool {
     value == "1"
 }
 
+// Match LauncherSettings.preferencePath so both sides use the same settings directory.
+fn settings_hud_path(hud_path: Option<PathBuf>, icon_path: Option<PathBuf>) -> Option<PathBuf> {
+    hud_path.filter(|path| !path.as_os_str().is_empty()).or_else(|| {
+        icon_path
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path.with_file_name("StatsHUD"))
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 #[repr(i32)]
 // Keep the ordering in sync with the positions accepted by bm_stats_set_position.
@@ -976,7 +991,7 @@ unsafe extern "C" {
     fn bm_settings_take_frame_time_change() -> std::ffi::c_int;
     fn bm_settings_set_frame_time_state(visible: std::ffi::c_int);
     fn bm_settings_take_silent_mode_change() -> std::ffi::c_int;
-    fn bm_settings_set_silent_mode_state(enabled: std::ffi::c_int);
+    fn bm_settings_set_silent_mode_state(enabled: std::ffi::c_int, can_change: std::ffi::c_int);
     fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
     fn bm_stats_sample_host(layer: *mut AnyObject, stats: *mut HostStats);
     fn bm_stats_update(view: *mut AnyObject, fps: f64, host: *const HostStats);
@@ -1040,8 +1055,9 @@ unsafe fn event_loop(
     window: &AnyObject,
     mut engagement_menu: Option<(usize, baremetal_game::EngagementMenu)>,
     mut frame_preference: SavedPreference<bool>,
+    hud_path: Option<PathBuf>,
     mut silent_preference: SavedPreference<bool>,
-    mut silent_mode: bool,
+    mute_override: Option<bool>,
     finished: impl Fn() -> bool,
 ) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
@@ -1055,7 +1071,6 @@ unsafe fn event_loop(
     let mut host_stats = HostStats::UNAVAILABLE;
     let mut next_host_sample = now;
     let mut next_menu_check = now;
-    let hud_path = std::env::var_os("BAREMETAL_SETTINGS_HUD_PATH").map(PathBuf::from);
     let mut minimal_preference = SavedPreference::new(
         hud_path.as_ref().map(|path| path.with_file_name("StatsHUDMinimal")),
         now,
@@ -1083,8 +1098,10 @@ unsafe fn event_loop(
     unsafe { set_hud_visible(window, &mut hud, hud_visible, hud_minimal, hud_corner) };
     // SAFETY: the window owns the overlay for the same lifetime as the stats HUD.
     unsafe { set_frame_time_visible(window, &mut frame_time_overlay, frame_time_visible) };
+    let mut silent_mode = mute_override.unwrap_or(silent_preference.saved);
+    let can_change_mute = mute_override.is_none();
     // SAFETY: the menu receives its initial checkmark on the AppKit thread.
-    unsafe { bm_settings_set_silent_mode_state(i32::from(silent_mode)) };
+    unsafe { bm_settings_set_silent_mode_state(i32::from(silent_mode), i32::from(can_change_mute)) };
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
@@ -1134,12 +1151,13 @@ unsafe fn event_loop(
                     set_frame_time_visible(window, &mut frame_time_overlay, visible);
                 }
                 let silent_change = hud_setting_change(bm_settings_take_silent_mode_change());
-                if let Some(enabled) = silent_preference.change(now, silent_change)
+                if can_change_mute
+                    && let Some(enabled) = silent_preference.change(now, silent_change)
                     && enabled != silent_mode
                 {
                     silent_mode = enabled;
                     baremetal_hle::posix::set_windowed_mute(enabled);
-                    bm_settings_set_silent_mode_state(i32::from(enabled));
+                    bm_settings_set_silent_mode_state(i32::from(enabled), 1);
                 }
                 let prewarm = crate::warm::PROGRESS.shown();
                 if let Some(sample) = stats.sample(now, baremetal_gpu::native::frame_stats) {
@@ -1339,6 +1357,16 @@ mod tests {
         assert_eq!(playing.worst_ms, 38.0);
         assert_eq!(stats.sample(at(1500), || (15, 0.0)).unwrap().fps, Some(0.0));
         assert_eq!(stats.sample(at(2500), || (37, 50.0)).unwrap().fps, Some(22.0));
+    }
+
+    #[test]
+    fn hud_settings_prefer_the_explicit_path_and_fall_back_to_the_icon_directory() {
+        let icon = PathBuf::from("settings/AppIcon.icns");
+        let explicit = PathBuf::from("other/CustomHUD");
+        assert_eq!(settings_hud_path(Some(explicit.clone()), Some(icon.clone())), Some(explicit));
+        assert_eq!(settings_hud_path(None, Some(icon.clone())), Some(PathBuf::from("settings/StatsHUD")));
+        assert_eq!(settings_hud_path(Some(PathBuf::new()), Some(icon)), Some(PathBuf::from("settings/StatsHUD")));
+        assert_eq!(settings_hud_path(None, None), None);
     }
 
     #[test]
