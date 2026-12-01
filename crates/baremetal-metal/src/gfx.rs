@@ -1113,7 +1113,7 @@ fn size(a: [usize; 3]) -> MTLSize {
 /// a window that holds the whole view. `None` when no such texture fits (the view starts inside
 /// an element, or the buffer ends first): the exact texture then. Ring-allocated views start
 /// somewhere new every frame, so an exact texture each is ~2,300 new Metal objects a frame.
-/// Guess (docs/switches/BAREMETAL_TEXBUF_WINDOW.md): a typed load past the view's end but inside
+/// Guess (#23; docs/switches/BAREMETAL_TEXBUF_WINDOW.md): a typed load past the view's end but inside
 /// the shared texture, and a `getDimensions` the translator kept, see the wider texture.
 fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, buf_len: usize) -> Option<(usize, usize, usize)> {
     let window = 256 * elem_bytes / align * align;
