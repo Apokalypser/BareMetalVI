@@ -1120,6 +1120,13 @@ impl<'a> Tracer<'a> {
         *a == Operand::Const(253) && is_zero(b) || *b == Operand::Const(253) && is_zero(a)
     }
 
+    /// [`Self::scc_carry`] for whichever operand of the `s_add_u32` making `lo` is the base.
+    fn scc_carry_of_add(&self, lo: Term, hi: Term) -> bool {
+        let Term::Value(lo_v) = lo else { return false };
+        let Some((_, [a, b])) = self.sop2(lo_v, &["s_add_u32"]) else { return false };
+        [a, b].into_iter().any(|t| matches!(t, Term::Value(base) if self.scc_carry(lo, hi, base)))
+    }
+
     /// Whether `v` is a root parameter holding a descriptor heap address.
     fn heap_base(&self, v: Value) -> bool {
         self.param_value(v).is_some_and(|(p, _)| {
@@ -2636,8 +2643,18 @@ pub(crate) fn infer_roots(
                 ) else {
                     continue;
                 };
+                // The high half is 0, or, in a compute program, the carry of the add that makes
+                // the low half (a heap index the program computes: `s_add_u32 lo, base, index;
+                // s_add_u32 hi, 0, src_scc`, as `Tracer::scc_carry` takes it for a declared heap).
+                // In a graphics program the carry is taken only at an SGPR the root signature's
+                // flags place a heap in (`heap_sgprs`, `Tracer::heap_carry`): the guessed layouts
+                // without a root signature declare too few root constants, and the G-buffer mesh
+                // programs that load records this way read the heap only where it places it (#11).
                 let carried = t.heap_carry(lo, hi, heap_sgprs, res, smp);
-                if t.high_half(hi, None) || carried.is_some() {
+                if t.high_half(hi, None)
+                    || stage == HwStage::Cs && t.scc_carry_of_add(lo, hi)
+                    || carried.is_some()
+                {
                     if let Some(n) = carried.or_else(|| t.undeclared_entry_sgpr(lo)) {
                         let e = heap_roles.entry(n).or_default();
                         e.0 |= res;
@@ -5213,5 +5230,56 @@ pub(crate) mod tests {
         assert_eq!(heaps(&[]), []);
         assert_eq!(heaps(&[(22, ResourceHeap)]), []);
         assert_eq!(heaps(&[(23, SamplerHeap)]), []);
+    }
+
+    /// A heap base the program adds a computed index to in 32 bits, with the add's carry as the
+    /// high half (`s_add_u32 lo, s10, s9; s_add_u32 hi, 0, src_scc`, a waterfall over heap
+    /// indices in four title compute programs): the high half is the heap's (0) plus that carry,
+    /// as `Tracer::scc_carry` takes it for a declared heap, so s10 is the resource heap too.
+    #[test]
+    fn infer_roots_finds_a_heap_indexed_with_the_carry_as_high_half() {
+        let code: Vec<u8> = [
+            0x800C_090A, // s_add_u32 s12, s10, s9
+            0x800D_FD80, // s_add_u32 s13, 0, src_scc
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_030B, // s_mov_b32 s14, s11
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0010, // s_load_dwordx4 s[24:27], s[14:15], 0x10
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Cs, &[]).unwrap();
+        assert_eq!(inf.heaps, [(10, ResourceHeap), (11, SamplerHeap)]);
+        // Only in a compute program (see `infer_roots`).
+        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Ms, &[]).unwrap();
+        assert_eq!(inf.heaps, [(11, SamplerHeap)]);
+        // The carry of an add that does not make the low half is no high half.
+        let other: Vec<u8> = [
+            0x800C_090A, // s_add_u32 s12, s10, s9
+            0x8012_0908, // s_add_u32 s18, s8, s9 (another add's carry)
+            0x800D_FD80, // s_add_u32 s13, 0, src_scc
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_030B, // s_mov_b32 s14, s11
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0010, // s_load_dwordx4 s[24:27], s[14:15], 0x10
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&other, true, 256).unwrap();
+        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Cs, &[]).unwrap();
+        assert_eq!(inf.heaps, [(11, SamplerHeap)]);
     }
 }
