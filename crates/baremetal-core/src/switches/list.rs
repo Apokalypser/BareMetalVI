@@ -180,7 +180,7 @@ super::switches! {
 
     // Gpu
     ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
-        "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up again per command";
+        "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command";
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
@@ -194,9 +194,9 @@ super::switches! {
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
         "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
-        "1: a buffer view's pool lookup and entry words are kept per view ticket and pool generation; verify: computes both ways, counts misses";
+        "1: a buffer view's pool lookup and entry words are kept per ticket and pool generation; verify: counts misses";
     ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
-        "1: the bake skips a heap entry its last full pass left shown and unchanged, for 16 submissions; verify: runs it, counts misses";
+        "1: the bake skips a heap entry its last pass left shown and unchanged, for 16 submissions; verify: counts misses";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,

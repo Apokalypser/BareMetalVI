@@ -127,15 +127,15 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
-| `BAREMETAL_ARGS_MEMO` | bool | off | set, not 0 | experimental | A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up again per command |
+| `BAREMETAL_ARGS_MEMO` | bool | off | set, not 0 | experimental | A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command |
 | `BAREMETAL_ALPHA_LIGHT` | float | unset | value | experimental | Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627) |
 | `BAREMETAL_ATOMIC_LOCKS` | enum | auto | value | experimental | 0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them |
 | `BAREMETAL_BAKE_SOURCES` | bool | on | number | kill switch | Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off |
 | `BAREMETAL_BAKE_RESCAN_AGE` | string | off | value | experimental | N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses |
 | `BAREMETAL_BAKE_HELD_ONCE` | string | off | value | experimental | 1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses |
 | `BAREMETAL_ENCODE_DEDUP` | bool | off | set, not 0 | experimental | Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds |
-| `BAREMETAL_ENTRY_CACHE` | string | off | value | experimental | 1: a buffer view's pool lookup and entry words are kept per view ticket and pool generation; verify: computes both ways, counts misses |
-| `BAREMETAL_ENSURE_MEMO` | string | off | value | experimental | 1: the bake skips a heap entry its last full pass left shown and unchanged, for 16 submissions; verify: runs it, counts misses |
+| `BAREMETAL_ENTRY_CACHE` | string | off | value | experimental | 1: a buffer view's pool lookup and entry words are kept per ticket and pool generation; verify: counts misses |
+| `BAREMETAL_ENSURE_MEMO` | string | off | value | experimental | 1: the bake skips a heap entry its last pass left shown and unchanged, for 16 submissions; verify: counts misses |
 | `BAREMETAL_BARRIER_FENCE` | enum | unset | value | experimental | Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own |
 | `BAREMETAL_BARRIER_LEGACY_READ_ONLY` | bool | off | only 1 | experimental | Elides legacy barriers between read-only resource states on the native Metal path (#627) |
 | `BAREMETAL_BARRIER_OWNERSHIP` | bool | off | number | experimental | Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload |
