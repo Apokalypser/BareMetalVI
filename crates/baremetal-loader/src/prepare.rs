@@ -179,7 +179,11 @@ mod tests {
 
     use baremetal_pe::MACHINE_AMD64;
 
-    include!("../../baremetal-pe/tests/fixtures/image.rs");
+    // Reuse the parser's PE fixture so both crates test the same import layout.
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../baremetal-pe/tests/fixtures/image.rs"
+    ));
 
     #[test]
     fn patches_a_pe_executable() {
@@ -222,7 +226,7 @@ mod tests {
         let mut original = test_executable();
         let info = ImageInfo::parse(&original).unwrap();
         let directory = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
-        // This linker layout counts the descriptors for real modules only.
+        // Set the fixture's directory size to exclude the null descriptor.
         let descriptor_bytes = u32::try_from(info.imports.len()).unwrap() * IMPORT_DESCRIPTOR_SIZE;
         write_u32(&mut original, directory + 4, descriptor_bytes).unwrap();
         let prepared = prepare(&original).unwrap();
