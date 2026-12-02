@@ -369,6 +369,7 @@ fn lower_program_with(
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
+        lower.native_f16 = options.native_f16;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -774,6 +775,8 @@ struct Lower<'a> {
     shadow_occlusion: bool,
     lds_bounds: bool,
     frame_seconds_at: Option<u32>,
+    /// [`Options::native_f16`](super::Options).
+    native_f16: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1722,6 +1725,7 @@ impl<'a> Lower<'a> {
             lds_bounds: false,
             shadow_occlusion: false,
             frame_seconds_at: None,
+            native_f16: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -5627,35 +5631,32 @@ impl<'a> Lower<'a> {
         let infinity = k(self, 0x7F80_0000);
         let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
         let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
+        // Denormal halves, to nearest even (#607): one f32 add of 0.5 puts the half's mantissa in
+        // the sum's low bits in units of 2^-24, rounded by the add itself; the sum's bits less 0.5's
+        // are the half. An f32 denormal (flushed or not) gives 0.5 exactly, so 0. The same bits as
+        // rounding the shifted mantissa by hand for every f32 (`narrow16_tests`, and on Metal
+        // `native::f16_round_tests`, #675) in about half the operations.
+        let den = if !rtz {
+            let magic_bits = k(self, DENORMAL_HALF_MAGIC);
+            let magic = self.s.m.f32(DENORMAL_HALF_MAGIC);
+            let fa = self.as_float(a);
+            let sum = self.s.m.bin(c, Bin::Add, fa, magic);
+            let sum = self.as_int(sum);
+            self.s.m.bin(c, Bin::Sub, sum, magic_bits)
         } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
+            // Toward zero: the mantissa shifted into units of 2^-24, truncated.
+            let k23 = k(self, 23);
+            let e = self.s.m.bin(c, Bin::LShr, a, k23);
+            let k126 = k(self, 126);
+            let s = self.s.m.bin(c, Bin::Sub, k126, e);
+            let far = self.s.m.cmp(c, pred::IUGT, s, k31);
+            let s = self.s.m.select(c, far, k31, s);
+            let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
+            let mant = self.s.m.bin(c, Bin::And, a, frac);
+            let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
+            let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
+            let mant = self.s.m.select(c, f32_denormal, zero, mant);
+            self.s.m.bin(c, Bin::LShr, mant, s)
         };
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
@@ -13415,6 +13416,67 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// `v_fma_f16`, `v_fmac_f16`, `v_mad_f16` and `v_mac_f16` as one native `half` multiply-add
+    /// ([`Options::native_f16`](super::Options), #708): each source's 16 bits as a `half` (`abs`
+    /// clears and `neg` flips the sign bit, as the console's modifiers do, so NaNs keep their
+    /// bits), `dx.op.tertiary.f16` FMad, saturated for `clamp`, and its bits written to the
+    /// destination's half. Rounded once, as the console's fused multiply-add is; the f32 path
+    /// rounds the sum to f32 and again to f16.
+    fn fma16_native(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.omod != 0 {
+            return Err("an output modifier on a 16-bit operation");
+        }
+        let c = self.cur;
+        let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+        let accumulates = matches!(name, "v_fmac_f16" | "v_mac_f16");
+        let mut halves = [None; 3];
+        for (k, half) in halves.iter_mut().enumerate() {
+            let bits = if k == 2 && accumulates {
+                // The accumulator is the destination's half that is written, as in `valu16_op`.
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let high = v.opsel >> 3 & 1 != 0;
+                let x = self.value_half(inst.read(Reg::V(reg)).ok_or("an accumulator")?, high)?;
+                if high {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                }
+            } else {
+                let mut x = self.half_src(inst, k)?;
+                if v.abs >> k & 1 != 0 {
+                    let magnitude = self.s.m.i32(0x7FFF);
+                    x = self.s.m.bin(c, Bin::And, x, magnitude);
+                }
+                if v.neg >> k & 1 != 0 {
+                    let sign = self.s.m.i32(0x8000);
+                    x = self.s.m.bin(c, Bin::Xor, x, sign);
+                }
+                x
+            };
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+            *half = Some(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+        }
+        let [Some(a), Some(b), Some(acc)] = halves else {
+            unreachable!()
+        };
+        // Guess (#708): the console's MODE could flush f16 denormals; this keeps them in and out,
+        // as RDNA2's default mode does and as the f32 path already did.
+        let mut r = self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc]);
+        if v.clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
+        }
+        let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+        self.write_half(inst, bits, guard)
+    }
+
     /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
     /// products are exact there and round once to f16 (f32 has the 2 x 11 +
     /// 2 bits that make double rounding harmless); `None` if `name` is none.
@@ -13525,6 +13587,9 @@ impl<'a> Lower<'a> {
                 _ => self.max_min(false, a, b),
             };
             return float_result(self, r);
+        }
+        if self.native_f16 && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") {
+            return self.fma16_native(inst, name, guard);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -26105,5 +26170,99 @@ mod tests {
         // xor = 4 leaves the quad; and-mask bit 2 clear leaves it too.
         assert_eq!(swizzle_pattern(0x1F | 4 << 10), None);
         assert_eq!(swizzle_pattern(0x1B), None);
+    }
+}
+
+/// The f32 0.5 (`(127 - 15 + 23 - 10 + 1) << 23`): added to an f32 below the smallest normal half,
+/// its sum's low ten mantissa bits are that half's denormal mantissa, rounded to nearest even
+/// ([`Lower::narrow16`], #607).
+pub(crate) const DENORMAL_HALF_MAGIC: u32 = 0x3F00_0000;
+
+
+#[cfg(test)]
+mod narrow16_tests {
+    use super::DENORMAL_HALF_MAGIC;
+
+    /// The f16 bits `narrow16` emitted before #607 for `x` (to nearest even), on the bits.
+    fn before(x: u32) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let mut normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        if normal >= 0x7C00 {
+            normal = 0x7C00;
+        }
+        if a == 0x7F80_0000 {
+            normal = 0x7C00;
+        }
+        let e = a >> 23;
+        // As emitted: 126 - e, and 31 where that is past 31 (unsigned).
+        let s = match 126u32.wrapping_sub(e) {
+            s if s > 31 => 31,
+            s => s,
+        };
+        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+        let q = mant >> s;
+        let s1 = s.wrapping_sub(1);
+        let half = mant.checked_shr(s1).unwrap_or(0) & 1;
+        let below = 1u32.checked_shl(s1).unwrap_or(0).wrapping_sub(1);
+        let rest = u32::from(mant & below != 0);
+        let tie = rest | (q & 1);
+        let den = q + (half & tie);
+        let mut r = if a < 0x3880_0000 { den } else { normal };
+        if a > 0x7F80_0000 {
+            r = ((a >> 13) & 0x3FF) | 0x7E00;
+        }
+        r | sign
+    }
+
+    /// The same after #607: the denormal halves by one f32 add (`flush`: the host flushes an f32
+    /// denormal operand to zero first).
+    fn after(x: u32, flush: bool) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let mut normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        if normal >= 0x7C00 {
+            normal = 0x7C00;
+        }
+        if a == 0x7F80_0000 {
+            normal = 0x7C00;
+        }
+        let fa = if flush && a < 0x80_0000 { 0.0 } else { f32::from_bits(a) };
+        let den = (fa + f32::from_bits(DENORMAL_HALF_MAGIC)).to_bits().wrapping_sub(DENORMAL_HALF_MAGIC);
+        let mut r = if a < 0x3880_0000 { den } else { normal };
+        if a > 0x7F80_0000 {
+            r = ((a >> 13) & 0x3FF) | 0x7E00;
+        }
+        r | sign
+    }
+
+    fn check(step: usize) {
+        for x in (0..=u32::MAX).step_by(step) {
+            let want = before(x);
+            assert_eq!(after(x, false), want, "x = {x:#010x}");
+            assert_eq!(after(x, true), want, "x = {x:#010x} (f32 denormals flushed)");
+        }
+    }
+
+    /// Every 4,099th f32 and every f32 below the smallest normal half.
+    #[test]
+    fn denormal_halves_by_one_add_match_the_bit_rounding() {
+        check(4099);
+        for a in 0..0x3880_0000u32 {
+            for x in [a, a | 0x8000_0000] {
+                assert_eq!(after(x, false), before(x), "x = {x:#010x}");
+            }
+        }
+    }
+
+    /// All 2^32 f32 values (`cargo test --release ... -- --ignored`).
+    #[test]
+    #[ignore]
+    fn denormal_halves_by_one_add_match_the_bit_rounding_everywhere() {
+        check(1);
     }
 }
