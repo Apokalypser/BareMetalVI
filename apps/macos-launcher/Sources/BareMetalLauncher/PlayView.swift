@@ -15,15 +15,11 @@ struct GeneralView: View {
                         symbol: "shippingbox",
                         path: settings.data.gameFolder,
                         placeholder: "Choose the folder of your own copy of the game",
-                        choose: {
-                            if let url = Panels.chooseFolder(message: "Choose the game folder (the one with game_*master.exe). The launcher only reads it.") {
-                                settings.data.gameFolder = url.path
-                            }
-                        },
+                        choose: model.chooseGameFolder,
                         reveal: settings.gameFolder.map { url in { Panels.reveal(url) } }
                     )
-                    if model.gameFolderReady == false {
-                        Label("No game_*master.exe found in this folder.", systemImage: "exclamationmark.triangle.fill")
+                    if let problem = model.gameFolderMessage {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -206,11 +202,6 @@ struct GeneralView: View {
                 }
             }
         }
-    }
-
-    nonisolated static func hasExecutable(_ folder: URL) -> Bool {
-        let items = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return items.contains { $0.lowercased().hasPrefix("game_") && $0.lowercased().hasSuffix("master.exe") }
     }
 
     static func elapsed(from start: Date?, to end: Date) -> String {

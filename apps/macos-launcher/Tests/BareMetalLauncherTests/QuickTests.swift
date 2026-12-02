@@ -3,6 +3,17 @@ import XCTest
 @testable import BareMetalLauncher
 
 final class QuickTests: XCTestCase {
+    func testLaunchExplicitlyDisablesHUDAndHonorsOverrides() {
+        var data = SettingsData()
+        XCTAssertEqual(data.launchSwitches["BAREMETAL_STATS_HUD"], "0")
+
+        data.quick.hud = true
+        XCTAssertEqual(data.launchSwitches["BAREMETAL_STATS_HUD"], "1")
+
+        data.switchValues["BAREMETAL_STATS_HUD"] = "0"
+        XCTAssertEqual(data.launchSwitches["BAREMETAL_STATS_HUD"], "0")
+    }
+
     func testPerformanceSelectsTheBuiltInUpscalerOnRosetta() {
         var quick = QuickSettings()
         quick.quality = .performance

@@ -32,6 +32,8 @@ struct HomeView: View {
                         .frame(width: 1)
                     QuickPanel()
                         .frame(width: 326)
+                        .disabled(model.needsGameFolder)
+                        .opacity(model.needsGameFolder ? 0.45 : 1)
                         .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -83,6 +85,8 @@ struct HomeView: View {
                 quickOpen.toggle()
             }
         }
+        .disabled(model.needsGameFolder)
+        .opacity(model.needsGameFolder ? 0.45 : 1)
         .padding(.leading, 80)
         .padding(.trailing, 18)
         .frame(height: 50)
@@ -117,6 +121,8 @@ struct HomeView: View {
                 .padding(.top, 5)
 
             PresetRow()
+                .disabled(model.needsGameFolder)
+                .opacity(model.needsGameFolder ? 0.45 : 1)
                 .padding(.top, 24)
 
             HStack(alignment: .center, spacing: 14) {
@@ -127,8 +133,17 @@ struct HomeView: View {
             }
             .padding(.top, 20)
 
-            buildLine
-                .padding(.top, 22)
+            if model.needsGameFolder {
+                if let message = model.gameFolderMessage {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(theme.inkPrimary)
+                        .padding(.top, 22)
+                }
+            } else {
+                buildLine
+                    .padding(.top, 22)
+            }
         }
     }
 
@@ -408,30 +423,35 @@ struct PlayButton: View {
         let runner = model.runner
         let active = runner.isActive
         let stopping = runner.state == .stopping
-        let blocked = !active && model.launchProblem != nil
+        let selecting = !active && model.needsGameFolder
+        let checking = selecting && (model.isCheckingSelection ||
+            (model.settings.data.gameFolder != nil && model.gameFolderReady == nil))
+        let blocked = checking || (!active && !selecting && model.launchProblem != nil)
         let ink: Color = active ? .white : theme.playInk
 
         Button {
-            if active { runner.stop() } else { model.launch() }
+            if active { runner.stop() }
+            else if selecting { model.chooseGameFolder() }
+            else { model.launch() }
         } label: {
             HStack(spacing: 10) {
-                if stopping {
+                if stopping || checking {
                     ProgressView().controlSize(.small).tint(ink)
                 } else {
-                    Image(systemName: active ? "stop.fill" : "play.fill")
+                    Image(systemName: active ? "stop.fill" : (selecting ? "folder.badge.plus" : "play.fill"))
                         .font(.system(size: 13.5, weight: .semibold))
                 }
-                Text(stopping ? "Stopping…" : (active ? "Stop" : "Play"))
+                Text(selecting ? "Select Game Folder…" : (stopping ? "Stopping…" : (active ? "Stop" : "Play")))
                     .font(.system(size: 15.5, weight: .semibold))
                 Spacer(minLength: 8)
-                if !stopping {
+                if !stopping && !checking {
                     Text("⌘↩")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(ink.opacity(0.55))
                 }
             }
             .padding(.horizontal, 16)
-            .frame(width: 182, height: 46)
+            .frame(width: selecting ? 240 : 182, height: 46)
         }
         .buttonStyle(LaunchButtonStyle(
             top: active ? theme.stopTop : theme.playTop,
@@ -443,7 +463,8 @@ struct PlayButton: View {
         .keyboardShortcut(.return, modifiers: [.command])
         .disabled(stopping || blocked)
         .opacity(blocked ? 0.45 : 1)
-        .help(active ? "Stops the game cleanly: it drains its GPU work and frees the GPU memory first." : "Launch the game")
+        .help(active ? "Stops the game cleanly: it drains its GPU work and frees the GPU memory first."
+            : (selecting ? "Choose your game folder" : "Launch the game"))
     }
 }
 
