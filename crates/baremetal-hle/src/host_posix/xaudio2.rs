@@ -2,10 +2,9 @@
 //! macOS host: the COM objects a title calls, over the mixer, out through
 //! CoreAudio.
 //!
-//! `IXAudio2` and its voices are objects whose vtables hold bridge stubs, so
-//! title code calls them directly: every method is `extern "efiapi"` (floats
-//! arrive in their Windows registers) behind a stub that swaps GS. The title's
-//! `IXAudio2VoiceCallback` is called from a thread of ours, off the audio
+//! `IXAudio2` and its voices have vtables of runtime thunks for calls from
+//! lifted title code. The title's `IXAudio2VoiceCallback` is called from a
+//! thread of ours, off the audio
 //! thread, with the buffer notices the mixer reports.
 //!
 //! shortcut: PCM and float sources only, add other formats when a title needs them through XAudio2.
@@ -282,17 +281,12 @@ pub(super) struct MethodTable {
 
 impl MethodTable {
     pub(super) fn as_ptr(&self) -> *const usize {
-        #[cfg(target_arch = "aarch64")]
-        let guest_loaded = baremetal_rt::is_loaded();
-        #[cfg(target_arch = "x86_64")]
-        let guest_loaded = native::seh::unwind::any_image();
-        if !guest_loaded {
+        if !baremetal_rt::is_loaded() {
             return self.host.as_ptr();
         }
         self.guest
             .get_or_init(|| {
-                let targets: Vec<(usize, bool)> = self.host.iter().map(|&method| (method, true)).collect();
-                crate::title::host_callbacks(&targets).expect("allocating audio method stubs")
+                crate::title::host_callbacks(&self.host).expect("allocating audio method stubs")
             })
             .as_ptr()
     }
@@ -1109,51 +1103,6 @@ mod tests {
     use std::sync::atomic::AtomicPtr;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn engine_tables_switch_to_guest_stubs_when_an_image_is_mapped() {
-        use baremetal_loader::native::seh::unwind;
-
-        // Only this test process may see the image while other tests use host tables.
-        const CHILD: &str = "BAREMETAL_TEST_XAUDIO2_GUEST_TABLE";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "host_posix::xaudio2::tests::engine_tables_switch_to_guest_stubs_when_an_image_is_mapped",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "guest table test exited with {status}");
-            return;
-        }
-
-        let host = new_engine(open_held);
-        // SAFETY: host is a live engine and AddRef is its second method.
-        let host_method = unsafe { (*host).vtable.add(1).read() };
-        assert_eq!(host_method, engine_add_ref as *const () as usize);
-        assert_eq!(engine_release(host), 0);
-
-        let image = [0u8; 64];
-        let base = image.as_ptr() as usize;
-        unwind::add_image(base, image.len(), None);
-
-        let guest = new_engine(open_held);
-        // SAFETY: guest is a live engine. Its second and third slots are AddRef and Release.
-        let (add_ref, release) = unsafe { ((*guest).vtable.add(1).read(), (*guest).vtable.add(2).read()) };
-        assert_ne!(add_ref, host_method);
-        // SAFETY: these bridge stubs take the engine pointer and return a u32.
-        unsafe {
-            assert_eq!(native::call_win64(add_ref, &[guest as u64]) as u32, 2);
-            assert_eq!(native::call_win64(release, &[guest as u64]) as u32, 1);
-            assert_eq!(native::call_win64(release, &[guest as u64]) as u32, 0);
-        }
-
-        unwind::remove_image(base);
-    }
 
     /// An output that is the test: it keeps the render function to pull
     /// frames from, as the device would.
