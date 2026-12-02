@@ -64,9 +64,70 @@ pub(super) fn on() -> bool {
     asked().is_some()
 }
 
+/// FidelityFX's chain, from its first pass (the luminance pyramid) through its output pass: the
+/// programs it ran, in order, in pass traces of `7` and `9` world runs (#745). Nothing outside
+/// the chain read what it wrote but its output, which MetalFX's replaces under `9`.
+const CHAIN: [&str; 20] = [
+    "394ca16944415931",
+    "6655a3522e84f9d2",
+    MAIN,
+    "930673812f30c756",
+    "a58cc7eeb5ac532c",
+    "d95f558b98c9a026",
+    "7c216d5cb3638fb9",
+    "c26c45cd5d7c0381",
+    "760dc51da81464a8",
+    "aed4eaa06eb16007",
+    "53ec7735f2310af8",
+    "bb4bd8dabaeccc85",
+    "2a9c3a0930911a90",
+    "6962fe252045c29a",
+    "6d057adb08fc61d0",
+    "1a8df0d2a89d8502",
+    "08aeb5e5c0096fb6",
+    "af1d4ced219adb29",
+    "8696430e9d7dface",
+    OUTPUT,
+];
+
 thread_local! {
     /// The root the main pass read its inputs through, and the list it was recorded in.
     static INPUTS: RefCell<Option<(usize, Vec<Option<Root<Metal>>>)>> = const { RefCell::new(None) };
+    /// The list a FidelityFX chain began in and has not ended in.
+    static OPEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a dispatch of `hash` in list `key` is one of FidelityFX's that `9` leaves out, and
+/// the chain then open (`open` before): its first pass opens one in the list, and the chain's
+/// programs after it in the same list are left out through the output pass, which closes it.
+/// Only `9` (`replace`) leaves anything out.
+fn chain_step(replace: bool, hash: &str, open: Option<usize>, key: usize) -> (bool, Option<usize>) {
+    match hash {
+        _ if !replace => (false, None),
+        first if first == CHAIN[0] => (true, Some(key)),
+        OUTPUT if open == Some(key) => (true, None),
+        _ if open == Some(key) && CHAIN.contains(&hash) => (true, open),
+        _ => (false, open),
+    }
+}
+
+/// Whether the compute dispatch about to be recorded in `l` is one of FidelityFX's that `9`
+/// leaves out: MetalFX's output replaces the chain's (#745).
+pub(super) fn skip(l: &MetalList) -> bool {
+    if asked() != Some(true) {
+        return false;
+    }
+    let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
+        return false;
+    };
+    let (skipped, open) = chain_step(
+        true,
+        &shader.hash,
+        OPEN.get(),
+        std::ptr::from_ref(l) as usize,
+    );
+    OPEN.set(open);
+    skipped
 }
 
 /// What a dispatch of the program `hash`, recorded in list `key`, does to the check when the
@@ -92,6 +153,7 @@ fn step(hash: &str, kept: Option<usize>, key: usize) -> Step {
 /// the same address cannot pair with it.
 pub(super) fn forget(key: usize) {
     INPUTS.with_borrow_mut(|kept| kept.take_if(|k| k.0 == key).map(drop));
+    OPEN.set(OPEN.get().filter(|&open| open != key));
 }
 
 /// The upscaler constants root CBV 3 of `root` points at, as title memory holds them now.
@@ -103,8 +165,9 @@ fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> 
     super::safe_read(*address as *const u8, &mut bytes).then(|| decode(&bytes))
 }
 
-/// After a dispatch was recorded in `l`: keeps the main pass's root, and after the output pass
-/// records MetalFX beside it, with the constants as they are when the pass is recorded.
+/// After a dispatch was recorded in `l` (or left out, [`skip`]): keeps the main pass's root, and
+/// after the output pass records MetalFX beside it, with the constants as they are when the pass
+/// is recorded.
 pub(super) fn after(l: &mut MetalList) {
     if !on() {
         return;
@@ -239,6 +302,39 @@ mod tests {
         );
         assert_eq!(step(output, None, 1), Step::Nothing, "no main pass");
         assert_eq!(step("0123456789abcdef", Some(1), 1), Step::Nothing);
+    }
+
+    /// Under `9`, exactly FidelityFX's chain is left out: in one list, from its first pass through
+    /// its output pass, as a pass trace of a world run recorded it, with other programs before,
+    /// between and after; in another list, nothing. `7`, `9-check` and unset leave out nothing.
+    #[test]
+    fn nine_leaves_out_exactly_fidelityfxs_chain() {
+        let other = "0123456789abcdef";
+        let mut list: Vec<(&str, usize)> = vec![(other, 1), (MAIN, 2), (OUTPUT, 2)];
+        list.push(("394ca16944415931", 1));
+        for hash in CHAIN[1..10].iter().copied() {
+            list.push((hash, 1));
+        }
+        list.extend([(other, 1), ("6655a3522e84f9d2", 2)]);
+        list.extend(CHAIN[10..].iter().map(|&hash| (hash, 1)));
+        list.extend([(MAIN, 1), (OUTPUT, 1), (other, 1)]);
+        for replace in [true, false] {
+            let mut open = None;
+            let skipped: Vec<usize> = (list.iter().enumerate())
+                .filter_map(|(n, &(hash, key))| {
+                    let (skip, now) = chain_step(replace, hash, open, key);
+                    open = now;
+                    skip.then_some(n)
+                })
+                .collect();
+            let chain: Vec<usize> = (3..13).chain(15..25).collect();
+            assert_eq!(
+                skipped,
+                if replace { chain } else { Vec::new() },
+                "replace {replace}"
+            );
+            assert_eq!(open, None, "the output pass closes the chain");
+        }
     }
 
     /// A reset list's kept main pass is forgotten; another list's is not.

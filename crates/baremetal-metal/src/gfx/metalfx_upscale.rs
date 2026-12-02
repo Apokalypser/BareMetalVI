@@ -3,9 +3,10 @@
 //! FidelityFX read into a private RGB9E5Float texture, and a blit copies it over FidelityFX's
 //! R9G9B9E5 output, which post-processing then reads. The mapping is the one `9-check` fitted
 //! in world runs (#745): the title's jitter as it is, motion vectors in render pixels (scale 1).
-//! If anything fails, FidelityFX's output is left as it was and the host's encoder order is
-//! still kept. Every 64 frames a line compares the colour going in, FidelityFX's output and the
-//! output after the copy.
+//! If anything fails, the output is left as it was (FidelityFX's, or its last frame's: the native
+//! host leaves FidelityFX's own dispatches out under `9`, #745) and the host's encoder order is
+//! still kept. Every 64 frames a line compares the colour going in, the output before the copy
+//! and after it.
 
 use super::*;
 use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
@@ -45,7 +46,7 @@ impl Metal {
         if let Err(error) = upscale.encode(self, cb, pass, order)
             && !std::mem::replace(&mut upscale.refused, true)
         {
-            tracing::warn!(%error, "metalfx: FidelityFX's output kept (MetalFX could not run)");
+            tracing::warn!(%error, "metalfx: MetalFX could not run; the output keeps its last frame");
         }
     }
 }

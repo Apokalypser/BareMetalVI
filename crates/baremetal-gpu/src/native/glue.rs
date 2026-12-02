@@ -3962,6 +3962,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     let how = format!("groups [{x}, {y}, {z}]");
     with_compute_dispatch(this, 1, &how, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, _| {
         match pso {
+            Pipe::Compute(_) if super::metalfx::skip(l) => super::metalfx::after(l),
             Pipe::Compute(pso) => {
                 let previous_len = l.list.cmds_len();
                 trace_record_dispatch(t, l, "ran");
