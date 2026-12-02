@@ -951,6 +951,8 @@ pub struct UpscalePass<T> {
     pub jitter: [f32; 2],
     pub reset: bool,
     pub replace: bool,
+    /// FidelityFX's own dispatches were left out this frame: only MetalFX writes the output.
+    pub left_out: bool,
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {

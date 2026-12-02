@@ -3,10 +3,38 @@
 //! FidelityFX read into a private RGB9E5Float texture, and a blit copies it over FidelityFX's
 //! R9G9B9E5 output, which post-processing then reads. The mapping is the one `9-check` fitted
 //! in world runs (#745): the title's jitter as it is, motion vectors in render pixels (scale 1).
-//! If anything fails, the output is left as it was (FidelityFX's, or its last frame's: the native
-//! host leaves FidelityFX's own dispatches out under `9`, #745) and the host's encoder order is
-//! still kept. Every 64 frames a line compares the colour going in, the output before the copy
-//! and after it.
+//! If anything fails, the output is left as it was and the host's encoder order is still kept.
+//! The native host leaves FidelityFX's own dispatches out only while MetalFX writes the output
+//! ([`running`], #745), so a frame MetalFX does not write keeps FidelityFX's; only a frame already
+//! recorded when MetalFX stops keeps last frame's composited output (counted, [`missed`]). Every
+//! 64 frames a line compares the colour going in, the output before the copy and after it.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+/// Whether MetalFX wrote the output last time: the native host leaves FidelityFX's dispatches out
+/// only then.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Frames whose FidelityFX dispatches were left out but MetalFX did not write the output.
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether MetalFX wrote the output last time.
+pub fn running() -> bool {
+    RUNNING.load(Relaxed)
+}
+
+/// MetalFX does not write the output (its inputs are not bound): FidelityFX's dispatches run.
+pub fn stop() {
+    RUNNING.store(false, Relaxed);
+}
+
+/// A frame whose FidelityFX dispatches were left out got no output from MetalFX.
+pub fn missed() {
+    MISSED.fetch_add(1, Relaxed);
+}
+
+pub fn missed_so_far() -> u64 {
+    MISSED.load(Relaxed)
+}
 
 use super::*;
 use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
@@ -25,8 +53,9 @@ pub(crate) struct Upscale {
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
     refused: bool,
-    /// Every 64 frames, centre crops of the colour, FidelityFX's output before the copy,
-    /// MetalFX's output and the title's output after it, read once their command buffer has run.
+    /// Every 64 frames, centre crops of the colour, the output before the copy (FidelityFX's, or
+    /// with its dispatches left out last frame's composited output), MetalFX's output and the
+    /// output after the copy, read once their command buffer has run.
     frame: u64,
     probe: Option<(Cb, [RawBuffer; 4])>,
 }
@@ -43,10 +72,15 @@ impl Metal {
             return self.encode_upscale_check(cb, pass, order);
         }
         let mut upscale = self.metalfx_upscale.borrow_mut();
-        if let Err(error) = upscale.encode(self, cb, pass, order)
+        let wrote = upscale.encode(self, cb, pass, order);
+        RUNNING.store(wrote == Ok(true), Relaxed);
+        if pass.left_out && wrote != Ok(true) {
+            missed();
+        }
+        if let Err(error) = wrote
             && !std::mem::replace(&mut upscale.refused, true)
         {
-            tracing::warn!(%error, "metalfx: MetalFX could not run; the output keeps its last frame");
+            tracing::warn!(%error, "metalfx: MetalFX could not run; FidelityFX's output is used");
         }
     }
 }
@@ -93,7 +127,7 @@ impl Upscale {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         pass: &UpscalePass<Rc<Texture>>,
         order: Option<&Order<'_>>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let [color, depth, motion, fsr] = [&pass.color, &pass.depth, &pass.motion, &pass.output];
         let [color, depth, motion, fsr] = [&color.tex, &depth.tex, &motion.tex, &fsr.tex];
         let desc = TemporalDesc {
@@ -116,9 +150,10 @@ impl Upscale {
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
         if made != Some(desc) {
             // Never make a scaler while the old one's work is in flight (a scaler made then
-            // aborted the process, #745): FidelityFX's output stays until it has run.
+            // aborted the process, #745): MetalFX writes nothing until it has run, and the native
+            // host runs FidelityFX's dispatches again meanwhile.
             if !self.flight.is_empty() || self.refused_desc == Some(desc) {
-                return Ok(());
+                return Ok(false);
             }
             self.scaler = None;
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
@@ -181,7 +216,9 @@ impl Upscale {
                 order.barrier();
                 e.endEncoding();
             }
-            return encoded.and(Err("no blit encoder for the copy".into()));
+            return encoded
+                .and(Err("no blit encoder for the copy".into()))
+                .map(|()| false);
         };
         blit.waitForFence(&fence);
         if let Some(order) = order {
@@ -212,7 +249,7 @@ impl Upscale {
             order.barrier();
         }
         blit.end();
-        encoded
+        encoded.map(|()| true)
     }
 }
 
