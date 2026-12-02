@@ -55,8 +55,6 @@ super::switches! {
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
-    WATCH: List = "unset", App, Deprecated, Value,
-        "<rva>,... (hex): logs the u32 at each title address whenever it changes, polled every 5 ms (Windows host only)";
 
     // Loader
     CRASH_BREAKPOINTS: Bool = "off", Loader, Deprecated, Number,
@@ -223,8 +221,6 @@ super::switches! {
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Turns on device-removed breadcrumbs and page-fault data and names objects for it (Windows host only)";
-    D3D12_GBV: Bool = "off", Gpu, Deprecated, SetNotZero,
-        "Turns on GPU-based validation in the D3D12 debug layer (Windows host only)", requires D3D12_DEBUG;
     D3D12_WARP: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Creates the device on the WARP software adapter, so a wild shader access crashes here (Windows host only)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
@@ -474,7 +470,7 @@ super::switches! {
     TRACE_RECTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first 3 rect-list draws per pipeline with vertices, and the first 16 dropped indexed rect lists";
     TRACE_ROOT_MEMORY: List = "unset", Gpu, Diagnostic, Value,
-        "Comma list of 16-hex shader hashes: logs root view memory and arguments of the first 400 matching draws";
+        "16-hex shader hashes: logs root memory and arguments of the first 400 matching draws and direct dispatches (#745)";
     TRACE_ROOT_SIGNATURES: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs each distinct root signature the title creates, once, with every parameter and table range";
     TRACE_ROOT_SPAN: Int = "unset", Gpu, Diagnostic, Value,
@@ -539,6 +535,8 @@ super::switches! {
         "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    MSC_TARGET: Enum = "off", Metal, Experimental, Value,
+        "1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
@@ -549,12 +547,14 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
+        "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
-        "Accounts native host wall time per scope and logs a frame time breakdown";
+        "Accounts native host wall time per scope and logs a frame time breakdown; 2 also splits GPU idle time by cause";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,
