@@ -307,6 +307,8 @@ super::switches! {
         "0 restores the old names-path test that counts every covered copy, heap-read or not";
     NARROW_WAVES: Enum = "auto", Gpu, Deprecated, Value,
         "`0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only)";
+    NATIVE_F16: Bool = "off", Gpu, Experimental, Number,
+        "1: 16-bit float multiply-adds as one native half operation (#708, expires 14 days after merge); in the shader cache key";
     NO_COMM_WAVES: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the communicating multi-wave fallback of the translator; part of the shader cache key";
     NO_CPU_WARN: Bool = "off", Gpu, Stable, SetNotEmptyNotZero,
