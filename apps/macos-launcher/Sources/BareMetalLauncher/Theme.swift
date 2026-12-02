@@ -36,25 +36,6 @@ struct Theme: Identifiable, Equatable {
     // Swatch preview stops for the Settings theme selector (top to bottom)
     var swatchStops: [Color]
 
-    // Legacy compatibility aliases until the stage and Settings views migrate.
-    var skyTop: Color { canvasTop }
-    var skyBottom: Color { canvasMid }
-    var sunTop: Color { accentSoft }
-    var sunBottom: Color { accent }
-    var grid: Color { accentSoft }
-    var horizonGlow: Color { accentSoft }
-    var palm: Color { canvasBottom }
-    var letters: [Color] { [inkPrimary, inkPrimary.opacity(0.84)] }
-    var outline: Color { accentSoft }
-    var glow: Color { accent }
-    var neon: Color { accentSoft }
-    var play: [Color] { [playTop, playBottom] }
-    var stop: [Color] { [stopTop, stopBottom] }
-    var panel: Color { inspectorSurface }
-    var artTint: Color { accentSoft }
-    var showSun: Bool { false }
-    var showPalms: Bool { false }
-
     static let dusk = Theme(
         id: "neonSunset",
         name: "Dusk",
@@ -152,6 +133,7 @@ extension Color {
 }
 
 private struct ThemeKey: EnvironmentKey { static let defaultValue = Theme.dusk }
+
 extension EnvironmentValues {
     var theme: Theme {
         get { self[ThemeKey.self] }
@@ -159,242 +141,265 @@ extension EnvironmentValues {
     }
 }
 
-/// The scene behind the main screen: night sky, a low striped sun, a moving perspective grid,
-/// palm silhouettes with a slow parallax, film grain and scanlines. The game's own picture, if
-/// any, sits in the sky tinted with the theme.
+/// Calm, static backdrop for the launcher stage: either a vertical top-to-bottom theme gradient
+/// or a game splash / custom picture framed with top-to-bottom readability scrims. Zero per-frame
+/// timers or idle GPU cost.
 struct SceneBackground: View {
     var theme: Theme
     var art: NSImage?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            GeometryReader { proxy in
-                let size = proxy.size
-                let horizon = size.height * 0.60
-                ZStack {
-                    LinearGradient(colors: [theme.skyTop, theme.skyBottom], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.6))
-                    if let art {
-                        Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
-                            .frame(width: size.width, height: size.height)
-                            .grayscale(1).colorMultiply(theme.artTint)
-                            .opacity(0.2)
-                            .blendMode(.screen)
-                            .scaleEffect(1.06 + 0.015 * sin(t / 13))
-                            .offset(x: 8 * sin(t / 19))
-                            .clipped()
-                            .mask(LinearGradient(colors: [.white, .white, .clear], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.62)))
-                    }
-                    Canvas { context, size in
-                        drawSun(&context, size: size, horizon: horizon)
-                        drawFloor(&context, size: size, horizon: horizon, t: t)
-                        if theme.showPalms { drawPalms(&context, size: size, horizon: horizon, t: t) }
-                        drawGrain(&context, size: size, t: t)
-                    }
+        GeometryReader { proxy in
+            let size = proxy.size
+            ZStack {
+                LinearGradient(
+                    stops: [
+                        .init(color: theme.canvasTop, location: 0.0),
+                        .init(color: theme.canvasMid, location: 0.48),
+                        .init(color: theme.canvasBottom, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                if let art {
+                    Image(nsImage: art)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+
+                    // Aggressive, color-tinted top-to-bottom readability gradient: keeps the
+                    // top toolbar crisp and builds a rich colored dusk/teal/slate backdrop
+                    // behind the title, subtitle, presets, and launch controls.
+                    LinearGradient(
+                        stops: [
+                            .init(color: theme.canvasBottom.opacity(0.80), location: 0.0),
+                            .init(color: theme.scrimTint.opacity(0.38), location: 0.13),
+                            .init(color: theme.canvasTop.opacity(0.16), location: 0.28),
+                            .init(color: theme.scrimTint.opacity(0.52), location: 0.44),
+                            .init(color: theme.canvasMid.opacity(0.88), location: 0.60),
+                            .init(color: theme.canvasBottom.opacity(0.97), location: 0.78),
+                            .init(color: theme.canvasBottom, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 }
             }
         }
         .ignoresSafeArea()
     }
-
-    private func drawSun(_ context: inout GraphicsContext, size: CGSize, horizon: CGFloat) {
-        guard theme.showSun else { return }
-        let radius = min(size.width, size.height) * 0.24
-        let center = CGPoint(x: size.width * 0.55, y: horizon - radius * 0.35)
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        // The glow behind it.
-        context.drawLayer { layer in
-            layer.addFilter(.blur(radius: radius * 0.35))
-            layer.fill(Path(ellipseIn: rect.insetBy(dx: -radius * 0.1, dy: -radius * 0.1)), with: .color(theme.sunBottom.opacity(0.55)))
-        }
-        // The disc, with horizontal stripes cut out of its lower half (thicker towards the horizon).
-        var disc = Path(ellipseIn: rect)
-        var stripes = Path()
-        var y = center.y + radius * 0.05
-        var gap: CGFloat = 3
-        while y < rect.maxY {
-            stripes.addRect(CGRect(x: rect.minX, y: y, width: rect.width, height: gap))
-            y += gap + radius * 0.11
-            gap *= 1.35
-        }
-        disc = disc.subtracting(stripes)
-        var sky = context
-        sky.clip(to: Path(CGRect(x: 0, y: 0, width: size.width, height: horizon)))
-        sky.fill(disc, with: .linearGradient(Gradient(colors: [theme.sunTop, theme.sunBottom]),
-                                             startPoint: CGPoint(x: center.x, y: rect.minY), endPoint: CGPoint(x: center.x, y: rect.maxY)))
-    }
-
-    private func drawFloor(_ context: inout GraphicsContext, size: CGSize, horizon: CGFloat, t: Double) {
-        var ctx = context
-        ctx.clipToLayer { layer in layer.fill(Path(CGRect(x: 0, y: horizon, width: size.width, height: size.height - horizon)), with: .color(.white)) }
-        ctx.fill(Path(CGRect(x: 0, y: horizon, width: size.width, height: size.height - horizon)),
-                 with: .linearGradient(Gradient(colors: [theme.skyBottom.opacity(0.9), theme.skyTop]),
-                                       startPoint: CGPoint(x: 0, y: horizon), endPoint: CGPoint(x: 0, y: size.height)))
-        // The horizon line and its glow.
-        context.drawLayer { layer in
-            layer.addFilter(.blur(radius: 6))
-            layer.fill(Path(CGRect(x: 0, y: horizon - 2, width: size.width, height: 4)), with: .color(theme.horizonGlow.opacity(0.9)))
-        }
-        let depth = size.height - horizon
-        var lines = Path()
-        // Horizontal lines rush towards the viewer.
-        let phase = (t * 0.35).truncatingRemainder(dividingBy: 1)
-        for i in 0..<16 {
-            let z = (Double(i) + 1 - phase) / 16
-            let y = horizon + depth * CGFloat(pow(z, 2.4))
-            lines.move(to: CGPoint(x: 0, y: y))
-            lines.addLine(to: CGPoint(x: size.width, y: y))
-        }
-        // Lines to the vanishing point.
-        let vanish = CGPoint(x: size.width * 0.5, y: horizon)
-        for i in -14...14 {
-            let x = vanish.x + CGFloat(i) * size.width * 0.09
-            lines.move(to: vanish)
-            lines.addLine(to: CGPoint(x: x + (x - vanish.x) * 2.2, y: size.height))
-        }
-        ctx.stroke(lines, with: .color(theme.grid.opacity(0.55)), lineWidth: 1.2)
-        ctx.drawLayer { layer in
-            layer.addFilter(.blur(radius: 3))
-            layer.stroke(lines, with: .color(theme.grid.opacity(0.35)), lineWidth: 3)
-        }
-    }
-
-    private func drawPalms(_ context: inout GraphicsContext, size: CGSize, horizon: CGFloat, t: Double) {
-        let sway = CGFloat(sin(t / 3.5)) * 0.04
-        let drift = CGFloat(sin(t / 21)) * 8
-        let palms: [(x: CGFloat, height: CGFloat, lean: CGFloat)] = [
-            (0.05, 0.62, 0.10), (0.15, 0.48, -0.06), (0.88, 0.56, -0.12), (0.97, 0.70, -0.05),
-        ]
-        for (index, palm) in palms.enumerated() {
-            let base = CGPoint(x: size.width * palm.x + drift * (index.isMultiple(of: 2) ? 1 : 0.6), y: size.height + 4)
-            let height = size.height * palm.height
-            let top = CGPoint(x: base.x + height * (palm.lean + sway * 0.5), y: base.y - height)
-            var trunk = Path()
-            let control = CGPoint(x: base.x + height * palm.lean * 0.15, y: base.y - height * 0.55)
-            trunk.move(to: CGPoint(x: base.x - 9, y: base.y))
-            trunk.addQuadCurve(to: CGPoint(x: top.x - 3, y: top.y), control: CGPoint(x: control.x - 7, y: control.y))
-            trunk.addLine(to: CGPoint(x: top.x + 3, y: top.y))
-            trunk.addQuadCurve(to: CGPoint(x: base.x + 9, y: base.y), control: CGPoint(x: control.x + 7, y: control.y))
-            trunk.closeSubpath()
-            context.fill(trunk, with: .color(theme.palm))
-            // Fronds: curved leaves around the crown.
-            let frondLength = height * 0.32
-            for k in 0..<9 {
-                let angle = Double(k) / 9 * 2 * .pi + Double(index) + Double(sway) * 3
-                let droop: CGFloat = 0.55
-                let end = CGPoint(x: top.x + CGFloat(cos(angle)) * frondLength,
-                                  y: top.y + CGFloat(sin(angle)) * frondLength * 0.45 + frondLength * droop * 0.5)
-                let mid = CGPoint(x: (top.x + end.x) / 2 + CGFloat(-sin(angle)) * 10,
-                                  y: min(top.y, end.y) - frondLength * 0.22)
-                var leaf = Path()
-                leaf.move(to: top)
-                leaf.addQuadCurve(to: end, control: CGPoint(x: mid.x, y: mid.y - 6))
-                leaf.addQuadCurve(to: top, control: CGPoint(x: mid.x, y: mid.y + 10))
-                context.fill(leaf, with: .color(theme.palm))
-            }
-        }
-    }
-
-    private func drawGrain(_ context: inout GraphicsContext, size: CGSize, t: Double) {
-        // Scanlines.
-        var scan = Path()
-        var y: CGFloat = 0
-        while y < size.height { scan.addRect(CGRect(x: 0, y: y, width: size.width, height: 1)); y += 3 }
-        context.fill(scan, with: .color(.black.opacity(0.10)))
-        // Grain: a few hundred specks that move each frame.
-        var generator = SplitMix(seed: UInt64(t * 24))
-        var specks = Path()
-        for _ in 0..<500 {
-            let x = CGFloat(generator.next() % 10_000) / 10_000 * size.width
-            let y = CGFloat(generator.next() % 10_000) / 10_000 * size.height
-            specks.addRect(CGRect(x: x, y: y, width: 1.2, height: 1.2))
-        }
-        context.fill(specks, with: .color(.white.opacity(0.07)))
-    }
 }
 
-struct SplitMix {
-    var state: UInt64
-    init(seed: UInt64) { state = seed &+ 0x9E37_79B9_7F4A_7C15 }
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
-    }
-}
-
-/// The BAREMETAL wordmark: heavy italic condensed system lettering, a gradient fill, a thin
-/// neon outline and a soft glow.
+/// Unified typographic mark for BareMetalVI. Single disciplined tonal voice with optical
+/// tight tracking and subtle top-lit sheen — no multi-color word splits or faux outlines.
 struct Wordmark: View {
     var theme: Theme
-    var size: CGFloat = 92
+    var size: CGFloat = 54
 
     var body: some View {
-        let text = Text("BAREMETAL")
-            .font(.system(size: size, weight: .black).width(.condensed).italic())
-            .tracking(size * 0.02)
-        ZStack {
-            text.foregroundStyle(theme.glow).blur(radius: size * 0.18).opacity(0.75)
-            // The outline: the same letters a little larger behind the fill.
-            ForEach(0..<8) { i in
-                let angle = Double(i) / 8 * 2 * .pi
-                text.foregroundStyle(theme.outline)
-                    .offset(x: CGFloat(cos(angle)) * 1.6, y: CGFloat(sin(angle)) * 1.6)
-            }
-            text.foregroundStyle(LinearGradient(colors: theme.letters, startPoint: .top, endPoint: .bottom))
-            // A highlight line through the letters, as chrome lettering has.
-            text.foregroundStyle(.white.opacity(0.35))
-                .mask(Rectangle().frame(height: size * 0.06).offset(y: -size * 0.08))
-        }
-        .shadow(color: theme.outline.opacity(0.6), radius: 6)
-        .fixedSize()
-        .accessibilityLabel("BareMetal")
+        Text("BareMetalVI")
+            .font(.system(size: size, weight: .bold, design: .default))
+            .tracking(-size * 0.032)
+            .foregroundStyle(
+                LinearGradient(
+                    colors: [theme.inkPrimary, theme.inkPrimary.opacity(0.84)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .fixedSize()
+            .accessibilityLabel("BareMetalVI")
     }
 }
 
-/// The big pill: gradient fill, bold italic label, a glow that breathes on hover, darker pressed.
-struct NeonPillStyle: ButtonStyle {
-    var colors: [Color]
-    var ink: Color = .white
-    var glow: Color
+/// Weighted, hardware-inspired primary button style for Play and Stop.
+struct LaunchButtonStyle: ButtonStyle {
+    var top: Color
+    var bottom: Color
+    var ink: Color
     var hovering: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
         configuration.label
             .foregroundStyle(ink)
             .background {
-                Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
-                    .brightness(configuration.isPressed ? -0.12 : 0)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom))
+                    .brightness(pressed ? -0.07 : (hovering ? 0.045 : 0))
             }
-            .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-            .background {
-                Capsule().fill(glow).blur(radius: hovering ? 22 : 12).opacity(hovering ? 0.75 : 0.45)
-                    .phaseAnimator(hovering ? [false, true] : [false]) { view, phase in
-                        view.scaleEffect(phase ? 1.08 : 0.98)
-                    } animation: { _ in .easeInOut(duration: 1.1) }
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(pressed ? 0.14 : 0.28), .white.opacity(0.05)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
             }
-            .scaleEffect(configuration.isPressed ? 0.98 : (hovering ? 1.02 : 1))
-            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.2), value: hovering)
+            .shadow(color: Color.black.opacity(pressed ? 0.22 : 0.38), radius: pressed ? 4 : 12, y: pressed ? 2 : 6)
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
     }
 }
 
-/// A dark glass panel in the theme's colour.
-struct GlassPanel: ViewModifier {
-    var theme: Theme
-    var radius: CGFloat = 14
+/// Flow layout for chips and token strips so user-created presets wrap cleanly instead of clipping.
+struct WrapLayout: Layout {
+    var spacing: CGFloat = 8
+    var rowSpacing: CGFloat = 8
 
-    func body(content: Content) -> some View {
-        content
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .background(theme.panel.opacity(0.55), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(theme.neon.opacity(0.22)))
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+            totalWidth = max(totalWidth, min(maxWidth, x - spacing))
+        }
+        return CGSize(width: totalWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
     }
 }
 
-extension View {
-    func glassPanel(_ theme: Theme, radius: CGFloat = 14) -> some View { modifier(GlassPanel(theme: theme, radius: radius)) }
+/// Adaptive grouped container modeled on native macOS Settings sections.
+struct SettingsSection<HeaderAccessory: View, Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    var title: String?
+    var footer: String?
+    var padding: CGFloat = 14
+    @ViewBuilder var headerAccessory: HeaderAccessory
+    @ViewBuilder var content: Content
+
+    init(
+        _ title: String? = nil,
+        footer: String? = nil,
+        padding: CGFloat = 14,
+        @ViewBuilder headerAccessory: () -> HeaderAccessory,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.footer = footer
+        self.padding = padding
+        self.headerAccessory = headerAccessory()
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if title != nil || !(HeaderAccessory.self == EmptyView.self) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let title {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary.opacity(0.88))
+                    }
+                    Spacer(minLength: 8)
+                    headerAccessory
+                }
+                .padding(.horizontal, 2)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                content
+            }
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(sectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(sectionBorder, lineWidth: 1)
+            )
+            if let footer {
+                Text(footer)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 2)
+            }
+        }
+    }
+
+    private var sectionFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.042) : Color(nsColor: .controlBackgroundColor)
+    }
+
+    private var sectionBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.08)
+    }
+}
+
+extension SettingsSection where HeaderAccessory == EmptyView {
+    init(
+        _ title: String? = nil,
+        footer: String? = nil,
+        padding: CGFloat = 14,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(title, footer: footer, padding: padding, headerAccessory: { EmptyView() }, content: content)
+    }
+}
+
+/// Quiet 1pt hairline divider that adapts cleanly on dark stage and Settings surfaces.
+struct Hairline: View {
+    var darkStage = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Rectangle()
+            .fill(darkStage || colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
+            .frame(height: 1)
+    }
+}
+
+/// Recessed monospace badge for genuine technical tokens (commits, counts, flags).
+struct MonoBadge: View {
+    var text: String
+    var darkStage = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = darkStage || colorScheme == .dark
+        let ink: Color = darkStage ? Color.white.opacity(0.84) : Color.primary.opacity(0.82)
+        let surface: Color = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        Text(text)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(surface, in: shape)
+            .overlay(shape.strokeBorder(surface, lineWidth: 1))
+    }
 }
