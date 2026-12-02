@@ -9,14 +9,15 @@
 //!   as `VICTORY_QUAD_SWAP=1`): a quad permutation with a constant pattern that is the identity,
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
 //!   `QuadReadLaneAt`s and four selects ([`Lower::quad_form_pick`]).
-//! - **512, one wave in lockstep first** (#745, B3.3): a wave64 compute group of one console
-//!   wave that uses LDS and no atomic ([`lockstep_first`]) is translated in lockstep before the
-//!   fast path. On a 32-lane host the fast path runs the wave as two host waves whose LDS
-//!   exchanges each meet at a group barrier with a UAV fence; lockstep, already the translation
-//!   of such programs when the fast path refuses them, makes fewer of them. Measured on the two
-//!   hottest 8x8 programs of a world frame: 56 fewer group barriers and 56 fewer fences each,
-//!   with the same arithmetic and branches. Where lockstep refuses, the fast path follows as
-//!   before.
+//! - **512, one wave in lockstep where it has fewer barriers** (#745, B3.3): a wave64 compute
+//!   group of one console wave that uses LDS and no atomic ([`lockstep_first`]) is translated
+//!   both in lockstep and as before, and lockstep's program is kept where it writes strictly
+//!   fewer group barriers (`emit_kept`). On a 32-lane host the fast path runs the wave as two
+//!   host waves whose exchanges meet at group barriers with UAV fences; lockstep, already the
+//!   translation of such programs when the fast path refuses them, makes fewer for some programs
+//!   and more for others (its guards and whole-mask branches cost barriers too). Over a corpus
+//!   of 21,571 programs it is kept for 47: 2,769 group barriers become 1,794 and 1,571 fences
+//!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
@@ -34,7 +35,8 @@ pub(super) const QUAD_SWAP: u32 = 128;
 /// The bit of one wave in lockstep first.
 pub(super) const LOCKSTEP_FIRST: u32 = 512;
 
-/// Whether `emit_kept` tries lockstep before the fast path for `p` (bit 512): wave64 compute
+/// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
+/// (bit 512): wave64 compute
 /// whose group is one console wave the host splits in two (33 to 64 threads), with LDS and no
 /// atomic ([`super::atomic`]: buffer, global, image and LDS atomics, `ds_append`, GWS). Atomics
 /// stay on the fast path: lockstep guards each vector instruction per thread, and no Metal test
