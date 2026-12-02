@@ -13,7 +13,7 @@ open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 
 `swift build` in this folder builds the bare executable for development. The app needs macOS 14 or newer.
 
-On first launch, click **Select Game Folder…**. Choose a folder with an `.exe` file to unlock Settings and **Play**. The runtime checks compatibility when you start the game. To change the folder later, open **Settings → General**. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder. The launcher keeps the game folder read-only during runs by default.
+On first launch, click **Select Game Folder…**. Choose the folder containing the game executable to unlock Settings and **Play**. The runtime checks compatibility when you start the game. To change the folder later, open **Settings → General**. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder. The launcher keeps the game folder read-only during runs by default.
 
 Choose a build in **General**. If the list is empty, use **Settings → Builds** to build a branch, pull request, or local worktree. Runtime builds need the prerequisites in the [repository setup guide](../../README.md#get-it-running).
 

@@ -3,13 +3,10 @@ import XCTest
 
 final class FirstRunTests: XCTestCase {
     @MainActor
-    func testDemoStartsLockedAndOnlyUnlocksAfterSelectingAFile() async throws {
+    func testFirstRunRequiresACompatibleTopLevelExecutable() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
-        try FileManager.default.createDirectory(
-            at: directory.appendingPathComponent("folder.exe"), withIntermediateDirectories: false
-        )
         let model = AppModel(firstRunDemo: true)
         XCTAssertTrue(model.needsGameFolder)
         model.launch()
@@ -21,6 +18,17 @@ final class FirstRunTests: XCTestCase {
         XCTAssertNil(model.settings.data.gameFolder)
 
         try Data().write(to: directory.appendingPathComponent("Demo.EXE"))
+        await model.selectGameFolder(directory)
+        XCTAssertTrue(model.needsGameFolder)
+        XCTAssertNil(model.settings.data.gameFolder)
+
+        let nested = directory.appendingPathComponent("game_directory_master.exe")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        try Data().write(to: nested.appendingPathComponent("game_nested_master.exe"))
+        await model.selectGameFolder(directory)
+        XCTAssertTrue(model.needsGameFolder)
+
+        try Data().write(to: directory.appendingPathComponent("game_xyz_master.EXE"))
         await model.selectGameFolder(directory)
         XCTAssertFalse(model.needsGameFolder)
         XCTAssertNil(model.gameFolderMessage)
@@ -34,7 +42,9 @@ final class FirstRunTests: XCTestCase {
         await savedFolder.checkGameFolder()
         XCTAssertFalse(savedFolder.needsGameFolder)
 
-        await savedFolder.selectGameFolder(directory.appendingPathComponent("folder.exe"))
+        let invalid = directory.appendingPathComponent("no-executable")
+        try FileManager.default.createDirectory(at: invalid, withIntermediateDirectories: false)
+        await savedFolder.selectGameFolder(invalid)
         XCTAssertNotNil(savedFolder.gameFolderMessage)
         XCTAssertEqual(savedFolder.settings.data.gameFolder, directory.path)
         XCTAssertFalse(savedFolder.needsGameFolder)

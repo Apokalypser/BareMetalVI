@@ -117,15 +117,17 @@ final class AppModel {
     var needsGameFolder: Bool { gameFolderReady != true }
 
     var gameFolderMessage: String? {
-        selectionMessage ?? (gameFolderReady == false ? "Choose a folder that contains an .exe file." : nil)
+        selectionMessage ?? (gameFolderReady == false ? "Choose the folder that contains the game executable." : nil)
     }
 
     nonisolated static func hasExecutable(_ folder: URL) -> Bool {
         let files = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles
+            at: folder, includingPropertiesForKeys: [.isRegularFileKey]
         )) ?? []
         return files.contains { url in
-            url.pathExtension.lowercased() == "exe" &&
+            // Match the case-insensitive game executable pattern in tools/macos/run-native.sh.
+            let name = url.lastPathComponent.lowercased()
+            return name.hasPrefix("game_") && name.hasSuffix("master.exe") &&
                 (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }
     }
@@ -143,7 +145,7 @@ final class AppModel {
         isCheckingSelection = true
         defer { isCheckingSelection = false }
         guard await Task.detached(operation: { Self.hasExecutable(folder) }).value else {
-            selectionMessage = "Choose a folder that contains an .exe file."
+            selectionMessage = "Choose the folder that contains the game executable."
             return
         }
         settings.data.gameFolder = folder.path
