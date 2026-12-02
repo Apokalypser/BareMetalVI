@@ -34,12 +34,14 @@ struct LaunchProblem: Equatable {
 @MainActor @Observable
 final class AppModel {
     let settings: SettingsStore
+    let firstRunDemo: Bool
     let builds = BuildStore()
     let runner = GameRunner()
     let storage = StorageStore()
 
-    init(settings: SettingsStore? = nil) {
-        self.settings = settings ?? SettingsStore()
+    init(settings: SettingsStore? = nil, firstRunDemo: Bool = LaunchOptions.firstRunDemo) {
+        self.firstRunDemo = firstRunDemo
+        self.settings = settings ?? SettingsStore(persisting: !firstRunDemo)
     }
     /// The open Settings page; nil when the sheet is closed.
     var settingsPage: SettingsPage?
@@ -105,13 +107,55 @@ final class AppModel {
 
     var theme: Theme { Theme.named(LaunchOptions.value("--theme") ?? settings.data.theme) }
 
-    /// Whether the game folder holds game_*master.exe; checked off the main thread, because the
+    /// Whether the game folder holds an executable; checked off the main thread, because the
     /// first read of a protected folder (Downloads, Desktop) waits on macOS's permission prompt.
     var gameFolderChecked: (path: String, hasExecutable: Bool)?
+    var isCheckingSelection = false
+    var selectionMessage: String?
+    var demoSetupComplete = false
+
+    var needsGameFolder: Bool { gameFolderReady != true }
+
+    var gameFolderMessage: String? {
+        selectionMessage ?? (gameFolderReady == false ? "Choose the folder that contains the game executable." : nil)
+    }
+
+    nonisolated static func hasExecutable(_ folder: URL) -> Bool {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isRegularFileKey]
+        )) ?? []
+        return files.contains { url in
+            // Match the case-insensitive game executable pattern in tools/macos/run-native.sh.
+            let name = url.lastPathComponent.lowercased()
+            return name.hasPrefix("game_") && name.hasSuffix("master.exe") &&
+                (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+    }
+
+    func chooseGameFolder() {
+        guard !isCheckingSelection,
+              let folder = Panels.chooseFolder(message: "Choose your game folder.", start: settings.gameFolder)
+        else { return }
+        Task { await selectGameFolder(folder) }
+    }
+
+    func selectGameFolder(_ folder: URL) async {
+        guard !isCheckingSelection else { return }
+        selectionMessage = nil
+        isCheckingSelection = true
+        defer { isCheckingSelection = false }
+        guard await Task.detached(operation: { Self.hasExecutable(folder) }).value else {
+            selectionMessage = "Choose the folder that contains the game executable."
+            return
+        }
+        settings.data.gameFolder = folder.path
+        gameFolderChecked = (folder.path, true)
+    }
 
     func checkGameFolder() async {
         guard let folder = settings.gameFolder else { gameFolderChecked = nil; return }
-        let found = await Task.detached { GeneralView.hasExecutable(folder) }.value
+        let found = await Task.detached { Self.hasExecutable(folder) }.value
+        guard !Task.isCancelled, folder == settings.gameFolder else { return }
         gameFolderChecked = (folder.path, found)
     }
 
@@ -134,14 +178,10 @@ final class AppModel {
     }
 
     var launchProblem: LaunchProblem? {
+        if firstRunDemo { return nil }
+        guard !needsGameFolder else { return nil }
         guard let build = selectedBuild else {
             return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
-        }
-        guard settings.gameFolder != nil else { return LaunchProblem(text: "Choose your game folder.", page: .general) }
-        switch gameFolderReady {
-        case nil: return LaunchProblem(text: "Checking the game folder…", page: nil)
-        case false?: return LaunchProblem(text: "The game folder has no game_*master.exe.", page: .general)
-        default: break
         }
         let runtime = settings.data.runtime
         if !build.supports(runtime) {
@@ -161,6 +201,11 @@ final class AppModel {
     }
 
     func launch() {
+        guard !needsGameFolder else { return }
+        if firstRunDemo {
+            demoSetupComplete = true
+            return
+        }
         guard launchProblem == nil, let build = selectedBuild, let folder = settings.gameFolder else { return }
         let data = settings.data
         // The window mode lives in the runtime's own settings, which run-native.sh reads.
@@ -180,7 +225,7 @@ final class AppModel {
     /// that many seconds, through the same calls as the buttons.
     func autoplay() async {
         guard let seconds = LaunchOptions.value("--autoplay").flatMap(Double.init) else { return }
-        for _ in 0..<60 where launchProblem != nil { try? await Task.sleep(for: .seconds(1)) }
+        for _ in 0..<60 where needsGameFolder || launchProblem != nil { try? await Task.sleep(for: .seconds(1)) }
         launch()
         try? await Task.sleep(for: .seconds(seconds))
         runner.stop()
@@ -208,9 +253,16 @@ struct LauncherApp: App {
                 .frame(minWidth: 1100, minHeight: 700)
                 .task {
                     model.applyAppearance()
-                    if let page = LaunchOptions.page { model.settingsPage = page }
-                    await model.refreshBuilds()
-                    await model.autoplay()
+                    if model.firstRunDemo {
+                        model.settings.loadPresets()
+                    } else {
+                        if let page = LaunchOptions.page {
+                            await model.checkGameFolder()
+                            if !model.needsGameFolder { model.settingsPage = page }
+                        }
+                        await model.refreshBuilds()
+                        await model.autoplay()
+                    }
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -218,7 +270,9 @@ struct LauncherApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { model.settingsPage = .general }.keyboardShortcut(",")
+                Button("Settings…") { model.settingsPage = .general }
+                    .keyboardShortcut(",")
+                    .disabled(model.needsGameFolder)
             }
         }
     }
@@ -233,6 +287,10 @@ enum LaunchOptions {
         return arguments[index + 1]
     }
     static var page: SettingsPage? { value("--page").flatMap(SettingsPage.init(rawValue:)) }
+    static var firstRunDemo: Bool {
+        CommandLine.arguments.contains("--first-run-demo") ||
+            Bundle.main.object(forInfoDictionaryKey: "BareMetalFirstRunDemo") as? Bool == true
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -264,6 +322,11 @@ struct RootView: View {
                     .environment(\.theme, model.theme)
                     .tint(model.theme.accent)
                     .accentColor(model.theme.accent)
+            }
+            .alert("Setup complete", isPresented: $model.demoSetupComplete) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("The folder is selected and Play is ready. This demo leaves the game closed.")
             }
             .task(id: model.settings.data.gameFolder) {
                 await model.checkGameFolder()

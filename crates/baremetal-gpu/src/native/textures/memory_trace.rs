@@ -21,6 +21,16 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
         "memory by kind: views: {}",
         crate::descriptor::with_views(census)
     );
+    let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
+    let back = crate::pipeline::read_backs();
+    tracing::info!(
+        "memory by kind: shader containers held: graphics {gc} ({} MiB), compute {cc} ({} MiB); read back from disk {}, title memory {}, failed {}",
+        mib(gb as u64),
+        mib(cb as u64),
+        back[0],
+        back[1],
+        back[2],
+    );
 }
 
 /// The title's pools: their bytes, the bytes the title shows the host now (each once), and their
