@@ -35,6 +35,8 @@ super::switches! {
         "1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
+    LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
+        "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
