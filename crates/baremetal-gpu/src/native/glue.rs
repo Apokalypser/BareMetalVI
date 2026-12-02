@@ -5178,9 +5178,34 @@ fn trace_rect_drop(l: &MetalList, first: u32, how: &str) {
 pub(super) fn one_rect_indices(l: &MetalList) -> bool {
     let Some((at, size, wide)) = l.list.index_buffer() else { return false };
     let width = if wide { 4 } else { 2 };
-    let count = size / width;
-    let mut bytes = vec![0u8; size as usize];
-    (3..=5).contains(&count) && super::safe_read(at as *const u8, &mut bytes) && super::state::one_rect(&bytes, wide)
+    if !(3..=5).contains(&(size / width)) {
+        return false;
+    }
+    // Keep reading the advertised range, including a possible partial final index.
+    // Five 32-bit indices and up to three trailing bytes are the largest accepted range.
+    let mut storage = [0u8; 5 * 4 + 3];
+    let bytes = &mut storage[..size as usize];
+    super::safe_read(at as *const u8, bytes) && super::state::one_rect(bytes, wide)
+}
+
+#[test]
+fn rectangle_index_probe_accepts_only_a_small_sequential_buffer() {
+    let mut list = MetalList::default();
+    assert!(!one_rect_indices(&list));
+
+    let narrow = [0u8, 0, 1, 0, 2, 0];
+    list.list.set_index_buffer_sized(narrow.as_ptr() as u64, narrow.len() as u32, false);
+    assert!(one_rect_indices(&list));
+
+    // Preserve the behavior for a readable but incomplete trailing index.
+    let wide = [0u8, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 9, 9];
+    list.list.set_index_buffer_sized(wide.as_ptr() as u64, wide.len() as u32, true);
+    assert!(one_rect_indices(&list));
+
+    list.list.set_index_buffer_sized(wide.as_ptr() as u64, 24, true);
+    assert!(!one_rect_indices(&list));
+    list.list.set_index_buffer_sized(u64::MAX, 12, true);
+    assert!(!one_rect_indices(&list));
 }
 
 
@@ -5482,9 +5507,9 @@ fn trace_root_memory(t: &MetalTitle, l: &MetalList) {
 
 /// `BAREMETAL_TRACE_ROOT_MEMORY` for the first 400 direct dispatches of those programs: the compute
 /// root as the title set it (`compute root`, a line a parameter): constants as they are, a table's
-/// first entry, and for a root view its title address, whether a pool maps it and its first
-/// eight dwords as title memory holds them when the dispatch is recorded (the GPU reads them
-/// later). A program handed title addresses in root views (the ray-tracing structure builder's)
+/// first entry, and for a root view its title address, whether a pool maps what was read and its
+/// first 256 bytes (128, 64 or 32 near the end of a mapping: `root_words`) as title memory holds
+/// them when the dispatch is recorded (the GPU reads them later). A program handed title addresses in root views (the ray-tracing structure builder's)
 /// names no view the pass trace can list: this is where its buffers and counts show.
 fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
     static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5501,10 +5526,8 @@ fn trace_compute_root(t: &MetalTitle, l: &MetalList, groups: [u32; 3]) {
                 tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, ?constants, "compute root");
             }
             Some(super::list::Root::View(address)) => {
-                let mut bytes = [0u8; 32];
-                let read = super::safe_read(*address as *const u8, &mut bytes);
-                let head: Vec<String> = bytes.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
-                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, 32).is_some(), read, ?head, "compute root");
+                let (read, head) = super::root_words::view_words(*address);
+                tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, address = format!("{address:#x}"), mapped = memory.resolve(*address, head.len() as u64 * 4).is_some(), read, ?head, "compute root");
             }
             Some(super::list::Root::Table(_, index)) => tracing::info!(dispatch = n, shaders = ?names, ?groups, slot, table = index, "compute root"),
             None => {}

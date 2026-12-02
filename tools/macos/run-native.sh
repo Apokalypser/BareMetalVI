@@ -70,12 +70,24 @@ else
 fi
 cd "$script_dir/../.." || exit 2
 
-ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+ram_bytes=$(sysctl -n hw.memsize 2>/dev/null) || ram_bytes=0
+[[ "$ram_bytes" =~ ^[0-9]+$ ]] || ram_bytes=0
+ram_gb=$((ram_bytes / 1073741824))
 if [[ -z "$console" && -f "$settings_dir/Console" ]]; then
   saved_console=$(cat "$settings_dir/Console")
   case "$saved_console" in series-s|series-x) console="$saved_console" ;; esac
 fi
 console="${console:-automatic}"
+forced_console=""
+# Match the runtime's explicit Series X policy (#770).
+if [[ "$console" == series-x && "${BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1 ]] &&
+    (( ram_bytes < 24 * 1073741824 )); then
+  console=series-s
+  forced_console="console=series-s (forced: ${ram_gb} GB)"
+  if (( ram_bytes == 0 )); then
+    forced_console="console=series-s (forced: physical memory unavailable)"
+  fi
+fi
 bin=$(native_binary) || exit 2
 if [[ -n "$lifted" ]]; then
   # The native arm64 build: cargo build --release -p baremetal
@@ -94,6 +106,7 @@ if [[ $# -eq 1 ]]; then
 fi
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
+  [[ -z "$forced_console" ]] || echo "# $forced_console"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   [[ -z "$lifted" ]] || echo "# arm64, recompiled title in $lifted"
 } > "$log"
