@@ -29,5 +29,14 @@ final class FirstRunTests: XCTestCase {
         model.launch()
         XCTAssertTrue(model.demoSetupComplete)
         XCTAssertTrue(AppModel(firstRunDemo: true).needsGameFolder)
+
+        let savedFolder = AppModel(settings: model.settings)
+        await savedFolder.checkGameFolder()
+        XCTAssertFalse(savedFolder.needsGameFolder)
+
+        await savedFolder.selectGameFolder(directory.appendingPathComponent("folder.exe"))
+        XCTAssertNotNil(savedFolder.gameFolderMessage)
+        XCTAssertEqual(savedFolder.settings.data.gameFolder, directory.path)
+        XCTAssertFalse(savedFolder.needsGameFolder)
     }
 }
