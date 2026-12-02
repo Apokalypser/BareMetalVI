@@ -202,6 +202,10 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
 fn compare_at_submission(recorded: Constants, now: Option<Constants>) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = now.map(|now| Constants {
+        left_out: recorded.left_out,
+        ..now
+    });
     let differ = now.is_some_and(|now| now != recorded);
     let n = COUNTS[usize::from(differ)].fetch_add(1, Relaxed) + 1;
     let [same, changed] = [&COUNTS[0], &COUNTS[1]].map(|c| c.load(Relaxed));
