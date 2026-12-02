@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use baremetal_loader::native;
@@ -273,21 +273,43 @@ impl Inner {
 
 // Objects.
 
-/// A table of methods as the title calls them: stubs, which swap GS and the
-/// ABI, except in tests, which call the methods themselves.
-pub(super) fn table(methods: &[usize]) -> Vec<usize> {
-    if cfg!(test) {
-        return methods.to_vec();
+/// A shared audio method table. Keep the host entries and guest stubs separate
+/// so creating a host object before the title loads cannot cache a host table for it.
+pub(super) struct MethodTable {
+    host: Box<[usize]>,
+    guest: OnceLock<Vec<usize>>,
+}
+
+impl MethodTable {
+    pub(super) fn as_ptr(&self) -> *const usize {
+        #[cfg(target_arch = "aarch64")]
+        let guest_loaded = baremetal_rt::is_loaded();
+        #[cfg(target_arch = "x86_64")]
+        let guest_loaded = native::seh::unwind::any_image();
+        if !guest_loaded {
+            return self.host.as_ptr();
+        }
+        self.guest
+            .get_or_init(|| {
+                let targets: Vec<(usize, bool)> = self.host.iter().map(|&method| (method, true)).collect();
+                crate::title::host_callbacks(&targets).expect("allocating audio method stubs")
+            })
+            .as_ptr()
     }
-    let targets: Vec<(usize, bool)> = methods.iter().map(|&m| (m, true)).collect();
-    crate::title::host_callbacks(&targets).expect("allocating the XAudio2 method stubs")
+}
+
+pub(super) fn table(methods: &[usize]) -> MethodTable {
+    MethodTable {
+        host: methods.into(),
+        guest: OnceLock::new(),
+    }
 }
 
 macro_rules! methods {
     ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
-static ENGINE_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static ENGINE_TABLE: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         engine_query_interface,
         engine_add_ref,
@@ -333,7 +355,7 @@ macro_rules! voice_methods {
     };
 }
 
-static SOURCE_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static SOURCE_TABLE: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&voice_methods![
         source_start,
         source_stop,
@@ -348,9 +370,9 @@ static SOURCE_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| {
     ])
 });
 
-static SUBMIX_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| table(&voice_methods![]));
+static SUBMIX_TABLE: LazyLock<MethodTable> = LazyLock::new(|| table(&voice_methods![]));
 
-static MASTER_TABLE: LazyLock<Vec<usize>> =
+static MASTER_TABLE: LazyLock<MethodTable> =
     LazyLock::new(|| table(&voice_methods![master_channel_mask]));
 
 fn new_engine(opener: Opener) -> *mut Engine {
@@ -578,7 +600,7 @@ fn first_send(inner: &Inner, sends: *const u8) -> Option<VoiceId> {
     }
 }
 
-fn voice_object(inner: &Arc<Inner>, vtable: &'static [usize], id: VoiceId, kind: Kind, format: Format) -> *mut Voice {
+fn voice_object(inner: &Arc<Inner>, vtable: &'static MethodTable, id: VoiceId, kind: Kind, format: Format) -> *mut Voice {
     Box::into_raw(Box::new(Voice {
         vtable: vtable.as_ptr(),
         inner: inner.clone(),
@@ -1087,6 +1109,51 @@ mod tests {
     use std::sync::atomic::AtomicPtr;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn engine_tables_switch_to_guest_stubs_when_an_image_is_mapped() {
+        use baremetal_loader::native::seh::unwind;
+
+        // Only this test process may see the image while other tests use host tables.
+        const CHILD: &str = "BAREMETAL_TEST_XAUDIO2_GUEST_TABLE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host_posix::xaudio2::tests::engine_tables_switch_to_guest_stubs_when_an_image_is_mapped",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "guest table test exited with {status}");
+            return;
+        }
+
+        let host = new_engine(open_held);
+        // SAFETY: host is a live engine and AddRef is its second method.
+        let host_method = unsafe { (*host).vtable.add(1).read() };
+        assert_eq!(host_method, engine_add_ref as *const () as usize);
+        assert_eq!(engine_release(host), 0);
+
+        let image = [0u8; 64];
+        let base = image.as_ptr() as usize;
+        unwind::add_image(base, image.len(), None);
+
+        let guest = new_engine(open_held);
+        // SAFETY: guest is a live engine. Its second and third slots are AddRef and Release.
+        let (add_ref, release) = unsafe { ((*guest).vtable.add(1).read(), (*guest).vtable.add(2).read()) };
+        assert_ne!(add_ref, host_method);
+        // SAFETY: these bridge stubs take the engine pointer and return a u32.
+        unsafe {
+            assert_eq!(native::call_win64(add_ref, &[guest as u64]) as u32, 2);
+            assert_eq!(native::call_win64(release, &[guest as u64]) as u32, 1);
+            assert_eq!(native::call_win64(release, &[guest as u64]) as u32, 0);
+        }
+
+        unwind::remove_image(base);
+    }
 
     /// An output that is the test: it keeps the render function to pull
     /// frames from, as the device would.
