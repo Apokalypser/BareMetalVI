@@ -584,10 +584,11 @@ fn lanes_alike(
         && !["cndmask", "addc", "subb", "_co_ci", "div_fmas", "16"].iter().any(|k| name.contains(k))
         && f.opsel & 8 == 0
         && !f.src.iter().any(|o| matches!(o, gfx10::Operand::Scalar { code, .. } if *code >= EXEC));
-    // `v_fmac_f32` and the like add to their destination: it is an operand too.
+    // `v_fmac_f32` and the like add to their destination: it is an operand too. In u16: an operand
+    // ending at v255 ends at 256.
     let source = |n: u8| {
         ["mac", "dot"].iter().any(|k| name.contains(k))
-            || f.src.iter().any(|o| matches!(*o, gfx10::Operand::Vector { reg, dwords } if (reg..reg + dwords).contains(&n)))
+            || f.src.iter().any(|o| matches!(*o, gfx10::Operand::Vector { reg, dwords } if (u16::from(reg)..u16::from(reg) + u16::from(dwords)).contains(&u16::from(n))))
     };
     depth > 0
         && db == b
@@ -1016,6 +1017,33 @@ mod tests {
         let swap = barriers_alike(&swapped);
         GROUP_LOOPS.set(false);
         assert!(!swap, "a swapped-in lane value is accepted as alike");
+    }
+
+    /// #308 review of #440: a vector operand ending at the last VGPR (`v255`, `v[254:255]`). Its
+    /// exclusive end is 256, past `u8`: it overflowed (a panic in debug builds, 0 in release).
+    #[test]
+    fn a_barrier_loop_counted_through_the_last_vgpr_is_reached_alike() {
+        let program = |copy: [u32; 2]| {
+            let mut w = copy.to_vec();
+            w.extend([
+                0x7E18_0502, // v_readfirstlane_b32 s12, v2
+                0xBE8D_0380, // s_mov_b32 s13, 0
+                0xBF8A_0000, // LOOP: s_barrier
+                0x808D_810D, // s_add_u32 s13, s13, 1
+                0xBF09_0C0D, // s_cmp_ge_u32 s13, s12
+                0xBF84_FFFC, // s_cbranch_scc0 LOOP
+                0xBF81_0000, // s_endpgm
+            ]);
+            w
+        };
+        GROUP_LOOPS.set(true);
+        // v_mov_b32 v255, s4; v_mov_b32 v2, v255
+        let one = barriers_alike(&program([0x7FFE_0204, 0x7E04_03FF]));
+        // v_cvt_f64_u32 v[254:255], s4; v_cvt_f32_f64 v2, v[254:255]
+        let two = barriers_alike(&program([0x7FFC_2C04, 0x7E04_1FFE]));
+        GROUP_LOOPS.set(false);
+        assert!(one);
+        assert!(two);
     }
 
     /// #308: the mask a barrier's branch tests is a join, the waves taking its two edges by a first
