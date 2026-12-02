@@ -228,7 +228,7 @@ struct PresetChip: View {
                 Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
             }
             .padding(.horizontal, 11).padding(.vertical, 7)
-            .foregroundStyle(selected ? Color.white : Color.white.opacity(0.82))
+            .foregroundStyle(selected ? theme.playInk : Color.white.opacity(0.82))
             .background(Capsule().fill(selected ? AnyShapeStyle(LinearGradient(colors: theme.play.map { $0.opacity(0.85) }, startPoint: .leading, endPoint: .trailing))
                                                 : AnyShapeStyle(theme.panel.opacity(hover ? 0.85 : 0.6))))
             .overlay(Capsule().strokeBorder(selected ? theme.neon.opacity(0.9) : .white.opacity(hover ? 0.35 : 0.18), lineWidth: selected ? 1.5 : 1))
@@ -265,8 +265,8 @@ struct PlayButton: View {
             }
             .frame(width: 250, height: 64)
         }
-        .buttonStyle(NeonPillStyle(colors: active ? theme.stop : theme.play, glow: active ? theme.stop[1] : theme.glow,
-                                   hovering: hover && !blocked))
+        .buttonStyle(NeonPillStyle(colors: active ? theme.stop : theme.play, ink: active ? .white : theme.playInk,
+                                   glow: active ? theme.stop[1] : theme.glow, hovering: hover && !blocked))
         .onHover { hover = $0 }
         .keyboardShortcut(.return, modifiers: [.command])
         .disabled(stopping || blocked)
