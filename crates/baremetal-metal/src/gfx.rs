@@ -59,10 +59,21 @@ struct ComputeBufferAccess {
     start: u64,
     end: u64,
     writes: bool,
+    /// The dispatch's pipeline (its state object's address).
+    pipeline: usize,
 }
 
 impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
+    /// Whether the two accesses must be ordered. With `same_pipeline_waves`, two accesses of one
+    /// pipeline never are: consecutive dispatches of one program that the title leaves without a
+    /// barrier write their own parts of a shared buffer. Guess (#745): the console runs such
+    /// dispatches overlapped too, so the title cannot rely on their order; in the cell's three
+    /// largest compute passes 90 to 98 % of the overlaps are of this kind. Two different
+    /// pipelines are still ordered (#329: a clear, then atomic adds of another program).
+    fn conflicts(self, other: Self, same_pipeline_waves: bool) -> bool {
+        if same_pipeline_waves && self.pipeline == other.pipeline {
+            return false;
+        }
         (self.writes || other.writes) && self.start < other.end && other.start < self.end
     }
 }
@@ -71,6 +82,7 @@ impl ComputeBufferAccess {
 /// Compare those ranges so that two heap entries for the same memory still order each other.
 fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
     let Some(heap) = d.heaps.resource else { return };
+    let pipeline = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
     let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
     for range in d.heap_access.ranges {
         for index in range.start..range.end.min(heap.count) {
@@ -79,7 +91,7 @@ fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Ve
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
             let size = u64::from(metadata as u32);
             if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
+                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes, pipeline });
             }
         }
     }
@@ -91,9 +103,10 @@ fn order_compute_buffers(
     wave: &mut Vec<ComputeBufferAccess>,
     next: &[ComputeBufferAccess],
     barrier_before: bool,
+    same_pipeline_waves: bool,
 ) -> bool {
     let barrier = barrier_before
-        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
+        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior, same_pipeline_waves)));
     if barrier {
         wave.clear();
     }
@@ -103,18 +116,41 @@ fn order_compute_buffers(
 
 #[test]
 fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
-    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
-    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
+    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true, pipeline: 1 };
+    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true, pipeline: 1 };
+    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true, pipeline: 1 };
     let read = ComputeBufferAccess { writes: false, ..clear };
     let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
+    assert!(!order_compute_buffers(&mut wave, &[clear], false, false));
+    assert!(!order_compute_buffers(&mut wave, &[adjacent], false, false));
+    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false, false));
+    assert!(order_compute_buffers(&mut wave, &[read], false, false));
+    assert!(!order_compute_buffers(&mut wave, &[read], false, false));
+    assert!(order_compute_buffers(&mut wave, &[], true, false));
+    assert!(!order_compute_buffers(&mut wave, &[clear], false, false));
+}
+
+/// With `BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES`, repeated dispatches of one pipeline over one
+/// buffer share a wave, while another pipeline over it (#329's clear then atomic adds) still
+/// starts a new one, after any number of the first pipeline's dispatches.
+#[test]
+fn one_pipelines_overlapping_dispatches_share_a_wave_but_another_pipeline_is_ordered() {
+    let slice = ComputeBufferAccess { start: 0x1000, end: 0x9000, writes: true, pipeline: 1 };
+    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true, pipeline: 2 };
+    let adds = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true, pipeline: 3 };
+    let read = ComputeBufferAccess { writes: false, pipeline: 4, ..slice };
+    let mut wave = Vec::new();
+    assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
+    assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
+    assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
+    assert!(order_compute_buffers(&mut wave, &[read], false, true));
+    assert!(!order_compute_buffers(&mut wave, &[read], false, true));
+    assert!(order_compute_buffers(&mut wave, &[clear], false, true));
+    assert!(order_compute_buffers(&mut wave, &[adds], false, true));
+    // Off, the same dispatches of one pipeline are ordered as before.
+    let mut wave = Vec::new();
+    assert!(!order_compute_buffers(&mut wave, &[slice], false, false));
+    assert!(order_compute_buffers(&mut wave, &[slice], false, false));
 }
 
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
@@ -5058,6 +5094,10 @@ impl Metal {
         let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
             std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
         });
+        static SAME_PIPELINE_WAVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let same_pipeline_waves = *SAME_PIPELINE_WAVES.get_or_init(|| {
+            std::env::var("BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES").as_deref() == Ok("1")
+        });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
         } else {
@@ -5077,7 +5117,7 @@ impl Metal {
                 if buffer_barriers {
                     dispatch_buffers.clear();
                     compute_buffer_accesses(d, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
+                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier, same_pipeline_waves);
                 }
                 carry_barrier = false;
                 active.push((d, barrier && !active.is_empty()));
