@@ -29,11 +29,12 @@ const OUT: (usize, usize) = (0, 2);
 /// The root slot of the upscaler's constants (#745).
 const CONSTANTS: usize = 3;
 
-/// One frame's upscaler constants.
+/// One frame's upscaler constants, and whether FidelityFX's chain was left out that frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Constants {
     pub jitter: [f32; 2],
     pub reset: bool,
+    pub left_out: bool,
 }
 
 /// Reads the constants: the jitter at +0x18 and the reset flag at +0x48 (#745).
@@ -42,6 +43,7 @@ fn decode(bytes: &[u8; 0x4c]) -> Constants {
     Constants {
         jitter: [f32::from_bits(word(0x18)), f32::from_bits(word(0x1c))],
         reset: word(0x48) != 0,
+        left_out: false,
     }
 }
 
@@ -64,9 +66,70 @@ pub(super) fn on() -> bool {
     asked().is_some()
 }
 
+/// FidelityFX's chain, from its first pass (the luminance pyramid) through its output pass: the
+/// programs it ran, in order, in pass traces of `7` and `9` world runs (#745). Nothing outside
+/// the chain read what it wrote but its output, which MetalFX's replaces under `9`.
+const CHAIN: [&str; 20] = [
+    "394ca16944415931",
+    "6655a3522e84f9d2",
+    MAIN,
+    "930673812f30c756",
+    "a58cc7eeb5ac532c",
+    "d95f558b98c9a026",
+    "7c216d5cb3638fb9",
+    "c26c45cd5d7c0381",
+    "760dc51da81464a8",
+    "aed4eaa06eb16007",
+    "53ec7735f2310af8",
+    "bb4bd8dabaeccc85",
+    "2a9c3a0930911a90",
+    "6962fe252045c29a",
+    "6d057adb08fc61d0",
+    "1a8df0d2a89d8502",
+    "08aeb5e5c0096fb6",
+    "af1d4ced219adb29",
+    "8696430e9d7dface",
+    OUTPUT,
+];
+
 thread_local! {
     /// The root the main pass read its inputs through, and the list it was recorded in.
     static INPUTS: RefCell<Option<(usize, Vec<Option<Root<Metal>>>)>> = const { RefCell::new(None) };
+    /// The list a FidelityFX chain began in and has not ended in.
+    static OPEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a dispatch of `hash` in list `key` is one of FidelityFX's that `9` leaves out, and
+/// the chain then open (`open` before): its first pass opens one in the list when `replace`
+/// (MetalFX wrote the output last time), and the chain's programs after it in the same list are
+/// left out through the output pass, which closes it. A chain is left out whole or not at all.
+fn chain_step(replace: bool, hash: &str, open: Option<usize>, key: usize) -> (bool, Option<usize>) {
+    match hash {
+        first if first == CHAIN[0] => (replace, replace.then_some(key)),
+        OUTPUT if open == Some(key) => (true, None),
+        _ if open == Some(key) && CHAIN.contains(&hash) => (true, open),
+        _ => (false, open),
+    }
+}
+
+/// Whether the compute dispatch about to be recorded in `l` is one of FidelityFX's that `9`
+/// leaves out: MetalFX's output replaces the chain's (#745). Only while MetalFX writes it: until
+/// its scaler is made, while one is remade, and after it could not run, FidelityFX runs.
+pub(super) fn skip(l: &MetalList) -> bool {
+    if asked() != Some(true) {
+        return false;
+    }
+    let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
+        return false;
+    };
+    let (skipped, open) = chain_step(
+        baremetal_metal::gfx::metalfx_upscale::running(),
+        &shader.hash,
+        OPEN.get(),
+        std::ptr::from_ref(l) as usize,
+    );
+    OPEN.set(open);
+    skipped
 }
 
 /// What a dispatch of the program `hash`, recorded in list `key`, does to the check when the
@@ -92,6 +155,7 @@ fn step(hash: &str, kept: Option<usize>, key: usize) -> Step {
 /// the same address cannot pair with it.
 pub(super) fn forget(key: usize) {
     INPUTS.with_borrow_mut(|kept| kept.take_if(|k| k.0 == key).map(drop));
+    OPEN.set(OPEN.get().filter(|&open| open != key));
 }
 
 /// The upscaler constants root CBV 3 of `root` points at, as title memory holds them now.
@@ -103,9 +167,10 @@ fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> 
     super::safe_read(*address as *const u8, &mut bytes).then(|| decode(&bytes))
 }
 
-/// After a dispatch was recorded in `l`: keeps the main pass's root, and after the output pass
-/// records MetalFX beside it, with the constants as they are when the pass is recorded.
-pub(super) fn after(l: &mut MetalList) {
+/// After a dispatch was recorded in `l` (or left out, [`skip`]): keeps the main pass's root, and
+/// after the output pass records MetalFX beside it, with the constants as they are when the pass
+/// is recorded.
+pub(super) fn after(l: &mut MetalList, left_out: bool) {
     if !on() {
         return;
     }
@@ -120,7 +185,7 @@ pub(super) fn after(l: &mut MetalList) {
             let (Some((_, inputs)), root) = (INPUTS.take(), l.list.compute_args().to_vec()) else {
                 return;
             };
-            if let Some(constants) = constants(&root) {
+            if let Some(constants) = constants(&root).map(|c| Constants { left_out, ..c }) {
                 l.list.cmds.push(Cmd::Upscale {
                     constants,
                     inputs,
@@ -137,6 +202,10 @@ pub(super) fn after(l: &mut MetalList) {
 fn compare_at_submission(recorded: Constants, now: Option<Constants>) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = now.map(|now| Constants {
+        left_out: recorded.left_out,
+        ..now
+    });
     let differ = now.is_some_and(|now| now != recorded);
     let n = COUNTS[usize::from(differ)].fetch_add(1, Relaxed) + 1;
     let [same, changed] = [&COUNTS[0], &COUNTS[1]].map(|c| c.load(Relaxed));
@@ -144,6 +213,8 @@ fn compare_at_submission(recorded: Constants, now: Option<Constants>) {
         tracing::info!(
             same,
             changed,
+            unbound = UNBOUND.load(Relaxed),
+            left_out_unwritten = baremetal_metal::gfx::metalfx_upscale::missed_so_far(),
             ?recorded,
             ?now,
             "metalfx check: constants at submission"
@@ -151,8 +222,25 @@ fn compare_at_submission(recorded: Constants, now: Option<Constants>) {
     }
 }
 
+/// Submissions whose inputs or output were not bound (#745: in world runs, the first minute of the
+/// world, from FidelityFX's first dispatch).
+static UNBOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a root parameter is, for the warning: none, constants, a view, or a table (its heap kind,
+/// first entry and size).
+fn shape<B: GraphicsBackend>(root: &Option<Root<B>>) -> String {
+    match root {
+        None => "unset".into(),
+        Some(Root::Constants(c)) => format!("constants {}", c.len()),
+        Some(Root::View(at)) => format!("view {at:#x}"),
+        Some(Root::Table(heap, start)) => {
+            format!("table {:?} {start} of {}", heap.kind, heap.count)
+        }
+    }
+}
+
 /// The pass for one recorded check, its textures found by `image(root, entry, write)` as the
-/// submission binds them; `None` (said once) when one is missing.
+/// submission binds them; `None` (said once, and counted) when one is missing.
 pub(super) fn pass<B: GraphicsBackend, T>(
     constants: Constants,
     inputs: &[Option<Root<B>>],
@@ -166,7 +254,12 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     else {
         static SAID: std::sync::Once = std::sync::Once::new();
         let said = "metalfx check: not every texture is bound (colour, depth, motion, output)";
-        SAID.call_once(|| tracing::warn!(?bound, "{said}"));
+        SAID.call_once(|| tracing::warn!(?bound, root = ?inputs.get(1).map(shape), "{said}"));
+        UNBOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if constants.left_out {
+            baremetal_metal::gfx::metalfx_upscale::missed();
+        }
+        baremetal_metal::gfx::metalfx_upscale::stop();
         return None;
     };
     compare_at_submission(constants, self::constants(root));
@@ -179,6 +272,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
         jitter,
         reset,
         replace,
+        left_out: constants.left_out,
     })
 }
 
@@ -209,7 +303,8 @@ mod tests {
             first,
             Constants {
                 jitter: [-0.0, -0.0],
-                reset: true
+                reset: true,
+                left_out: false,
             }
         );
         // A later frame: the R2 jitter (0.2451, 0.4302) and no reset.
@@ -220,7 +315,8 @@ mod tests {
             decode(&bytes),
             Constants {
                 jitter: [0.2451, 0.4302],
-                reset: false
+                reset: false,
+                left_out: false,
             }
         );
     }
@@ -241,6 +337,58 @@ mod tests {
         assert_eq!(step("0123456789abcdef", Some(1), 1), Step::Nothing);
     }
 
+    /// Under `9`, exactly FidelityFX's chain is left out: in one list, from its first pass through
+    /// its output pass, as a pass trace of a world run recorded it, with other programs before,
+    /// between and after; in another list, nothing. `7`, `9-check` and unset leave out nothing.
+    #[test]
+    fn nine_leaves_out_exactly_fidelityfxs_chain() {
+        let other = "0123456789abcdef";
+        let mut list: Vec<(&str, usize)> = vec![(other, 1), (MAIN, 2), (OUTPUT, 2)];
+        list.push(("394ca16944415931", 1));
+        for hash in CHAIN[1..10].iter().copied() {
+            list.push((hash, 1));
+        }
+        list.extend([(other, 1), ("6655a3522e84f9d2", 2), (OUTPUT, 2)]);
+        list.extend(CHAIN[10..].iter().map(|&hash| (hash, 1)));
+        list.extend([(MAIN, 1), (OUTPUT, 1), (other, 1)]);
+        for replace in [true, false] {
+            let mut open = None;
+            let skipped: Vec<usize> = (list.iter().enumerate())
+                .filter_map(|(n, &(hash, key))| {
+                    let (skip, now) = chain_step(replace, hash, open, key);
+                    open = now;
+                    skip.then_some(n)
+                })
+                .collect();
+            let chain: Vec<usize> = (3..13).chain(16..26).collect();
+            assert_eq!(
+                skipped,
+                if replace { chain } else { Vec::new() },
+                "replace {replace}"
+            );
+            assert_eq!(open, None, "the output pass closes the chain");
+        }
+    }
+
+    /// A chain is left out whole or not at all: whether MetalFX writes the output is read at its
+    /// first pass only, so a change while it is recorded does not split it.
+    #[test]
+    fn the_gate_is_read_at_the_chain_s_first_pass() {
+        let mut open = None;
+        let mut run = |running: bool, hash: &str| {
+            let (skip, now) = chain_step(running, hash, open, 1);
+            open = now;
+            skip
+        };
+        // MetalFX not running at the first pass: the whole chain runs, even if it starts meanwhile.
+        assert!(!run(false, CHAIN[0]));
+        assert!(CHAIN[1..].iter().all(|&hash| !run(true, hash)));
+        // Running at the first pass: the whole chain is left out, even if it stops meanwhile.
+        assert!(run(true, CHAIN[0]));
+        assert!(CHAIN[1..].iter().all(|&hash| run(false, hash)));
+        assert_eq!(open, None);
+    }
+
     /// A reset list's kept main pass is forgotten; another list's is not.
     #[test]
     fn a_reset_forgets_the_lists_main_pass() {
@@ -249,6 +397,12 @@ mod tests {
         assert_eq!(INPUTS.with_borrow(|k| k.as_ref().map(|k| k.0)), Some(1));
         forget(1);
         assert!(INPUTS.with_borrow(Option::is_none));
+        // An open chain too.
+        OPEN.set(Some(1));
+        forget(2);
+        assert_eq!(OPEN.get(), Some(1));
+        forget(1);
+        assert_eq!(OPEN.get(), None);
     }
 
     #[test]
@@ -268,6 +422,7 @@ mod tests {
         let constants = Constants {
             jitter: [0.25, -0.5],
             reset: true,
+            left_out: false,
         };
         let none: Vec<Option<Root<Metal>>> = vec![None; 4];
         let named = |root: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {

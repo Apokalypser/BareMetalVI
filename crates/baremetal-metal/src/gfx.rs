@@ -12,7 +12,7 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
-pub(crate) mod metalfx_upscale;
+pub mod metalfx_upscale;
 mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;

@@ -61,6 +61,7 @@ fn pass_with(m: &Metal, depth: [usize; 2], infinite: usize) -> UpscalePass<Rc<Te
         // The scaler's first frame resets its history itself.
         reset: false,
         replace: true,
+        left_out: false,
     }
 }
 
@@ -211,6 +212,7 @@ fn the_titles_jitter_builds_up_the_detail() {
             jitter: j,
             reset: n == 0,
             replace: true,
+            left_out: false,
         };
         let cb = queue.0.commandBuffer().expect("command buffer");
         upscale.encode(&m, &cb, &pass, None).expect("MetalFX runs");
@@ -270,4 +272,38 @@ fn infinite_colour_texels_do_not_black_out_the_picture() {
         "{grey} of {} texels are the picture",
         out.len()
     );
+}
+
+/// The native host leaves FidelityFX's dispatches out only while MetalFX writes the output: a
+/// frame MetalFX writes sets that, a frame it refuses clears it, and a refused frame whose
+/// FidelityFX dispatches were left out is counted.
+#[test]
+fn fidelityfx_is_left_out_only_while_metalfx_writes_the_output() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let encode = |pass: &UpscalePass<Rc<Texture>>| {
+        let cb = queue.0.commandBuffer().expect("command buffer");
+        m.encode_upscale(&cb, pass, None);
+        cb.commit();
+        cb.waitUntilCompleted();
+    };
+    stop();
+    encode(&pass(&m, IN));
+    assert!(running(), "MetalFX wrote the output");
+    let before = missed_so_far();
+    let refused = UpscalePass {
+        left_out: true,
+        ..pass(&m, [640, 360])
+    };
+    encode(&refused);
+    assert!(!running(), "a refused frame stops it");
+    assert_eq!(
+        missed_so_far(),
+        before + 1,
+        "and is counted when FidelityFX was left out"
+    );
+    stop();
+    assert!(!running());
 }
