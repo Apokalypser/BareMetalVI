@@ -236,6 +236,7 @@ impl Frame {
             motion_scale: [1.0, 1.0],
             depth_reversed: true,
             reset,
+            fence: None,
         }
     }
 }

@@ -14,7 +14,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLPixelFormat, MTLResource,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLFence, MTLPixelFormat, MTLResource,
     MTLStorageMode, MTLTexture, MTLTextureUsage,
 };
 use objc2_metal_fx::{MTLFXTemporalScaler, MTLFXTemporalScalerBase, MTLFXTemporalScalerDescriptor};
@@ -55,6 +55,11 @@ pub struct TemporalFrame<'a> {
     pub depth_reversed: bool,
     /// Drop the history: the first frame, a camera cut.
     pub reset: bool,
+    /// A fence for resources Metal does not track (through argument buffers or residency sets).
+    /// The temporal scaler's header says only that it synchronizes them; that MetalFX waits for
+    /// it before its work and updates it after is inferred from the other MetalFX scalers'
+    /// headers, to be confirmed (#745).
+    pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
 }
 
 /// A MetalFX temporal scaler and what it was made for.
@@ -171,7 +176,16 @@ impl TemporalScaler {
             s.setMotionVectorScaleY(frame.motion_scale[1]);
             s.setDepthReversed(frame.depth_reversed);
             s.setReset(frame.reset);
+            s.setFence(frame.fence);
             s.encodeToCommandBuffer(cb);
+            // The texture properties retain what they are set to: let the title's textures go
+            // (the command buffer holds what the encoded work uses).
+            s.setColorTexture(None);
+            s.setDepthTexture(None);
+            s.setMotionTexture(None);
+            s.setOutputTexture(None);
+            s.setExposureTexture(None);
+            s.setFence(None);
         }
         Ok(())
     }

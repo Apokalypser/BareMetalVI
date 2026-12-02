@@ -938,9 +938,22 @@ pub enum AmbientConstants {
     VolumeScale([u32; 1]),
 }
 
+/// MetalFX temporal upscaling beside the title's FidelityFX upscaler, its output compared with
+/// FidelityFX's (`BAREMETAL_UPSCALER=9-check`, #745): the inputs FidelityFX read, its output, and
+/// that frame's jitter (render pixels) and history reset.
+pub struct UpscalePass<T> {
+    pub color: T,
+    pub depth: T,
+    pub motion: T,
+    pub output: T,
+    pub jitter: [f32; 2],
+    pub reset: bool,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
+    Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
