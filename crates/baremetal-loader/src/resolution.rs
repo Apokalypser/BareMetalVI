@@ -97,23 +97,23 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9-check` is 7.
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7.
 pub fn asked_upscaler() -> Option<u32> {
     let spec = baremetal_core::switches::UPSCALER.var().ok()?;
     let kind = upscaler_kind(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX) or 9-check"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 9 or 9-check"
         );
     }
     kind
 }
 
-/// The kind the title's picker returns for `BAREMETAL_UPSCALER=spec`: FidelityFX for the MetalFX
-/// check, which runs beside it (#745).
+/// The kind the title's picker returns for `BAREMETAL_UPSCALER=spec`: FidelityFX for MetalFX's
+/// upscale and check, which run after it (#745).
 fn upscaler_kind(spec: &str) -> Option<u32> {
     let spec = spec.trim();
-    let kind = if spec == "9-check" { Some(7) } else { spec.parse().ok() };
+    let kind = if matches!(spec, "9" | "9-check") { Some(7) } else { spec.parse().ok() };
     kind.filter(|k| matches!(k, 6 | 7))
 }
 
@@ -489,7 +489,8 @@ mod tests {
         assert_eq!(upscaler_kind("6"), Some(6));
         assert_eq!(upscaler_kind(" 7 "), Some(7));
         assert_eq!(upscaler_kind("9-check"), Some(7));
-        for other in ["8", "9", "9check", "check", ""] {
+        assert_eq!(upscaler_kind("9"), Some(7));
+        for other in ["8", "99", "9check", "check", ""] {
             assert_eq!(upscaler_kind(other), None, "{other}");
         }
     }

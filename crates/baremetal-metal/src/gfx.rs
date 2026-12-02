@@ -12,6 +12,7 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
+pub(crate) mod metalfx_upscale;
 mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;
@@ -2682,7 +2683,7 @@ impl GraphicsBackend for Metal {
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Upscale(pass) => {
-                    self.encode_upscale_check(&cb, pass, order);
+                    self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
                 Pass::Ambient(pass) => {

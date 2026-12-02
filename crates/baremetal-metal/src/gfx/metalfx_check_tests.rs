@@ -156,6 +156,7 @@ fn pass(m: &Metal, n: u64, output: &Rc<Texture>) -> UpscalePass<Rc<Texture>> {
         output: output.clone(),
         jitter: j,
         reset: n == 0,
+        replace: false,
     }
 }
 
