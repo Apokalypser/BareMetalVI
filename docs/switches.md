@@ -44,6 +44,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_IDLE_CURSOR_HIDE` | bool | off | number | experimental | 1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16) |
 | `BAREMETAL_LIFT_DIR` | string | unset | value | experimental | Folder of the recompiled title units (&lt;name&gt;/lib&lt;name&gt;.dylib, rt/librt.dylib) for the arm64 host |
 | `BAREMETAL_LIFT_FIXED_BASE` | bool | off | only 1 | experimental | Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16) |
+| `BAREMETAL_LIFT_FPCR_AH` | enum | off | value | experimental | Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30) |
 | `BAREMETAL_LIFT_HOST_CPU` | bool | off | only 1 | experimental | 1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_HOST_LIB` | enum | off | value | experimental | Native host replacements for signature-matched guest library routines in arm64 lifts: 1 or on enables them, check runs both and traps on any mismatch (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16) |
