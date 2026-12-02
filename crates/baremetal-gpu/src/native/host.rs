@@ -608,6 +608,8 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
 enum Group {
     #[cfg(target_os = "macos")]
     Ambient(usize),
+    #[cfg(target_os = "macos")]
+    Upscale(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -4944,7 +4946,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -5241,7 +5243,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
             #[cfg(target_os = "macos")]
-            Cmd::Ambient { .. } => {}
+            Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
@@ -5468,6 +5470,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Clear { .. } => "clear",
                             #[cfg(target_os = "macos")]
                             Cmd::Ambient { .. } => "ambient",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Upscale { .. } => "upscale",
                             Cmd::Barrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
@@ -5530,6 +5534,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } => Group::Ambient(i),
+                #[cfg(target_os = "macos")]
+                Cmd::Upscale { .. } => Group::Upscale(i),
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
@@ -5612,11 +5618,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
             Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
         }).collect();
+        #[cfg(target_os = "macos")]
+        let upscale: Vec<_> = groups.iter().filter(|_| super::metalfx::on()).map(|group| {
+            let Group::Upscale(k) = group else { return None };
+            let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
+            super::metalfx::pass(*constants, inputs, root, |root, at, write| self.ambient_image(root, at, write))
+        }).collect();
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
                 #[cfg(target_os = "macos")]
-                Group::Ambient(a) => *a,
+                Group::Ambient(a) | Group::Upscale(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
@@ -5627,6 +5639,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Ambient(_) => {
                     let Some(pass) = ambient[n].as_ref() else { continue };
                     Pass::Ambient(pass)
+                }
+                #[cfg(target_os = "macos")]
+                Group::Upscale(_) => {
+                    let Some(Some(pass)) = upscale.get(n) else { continue };
+                    Pass::Upscale(pass)
                 }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
