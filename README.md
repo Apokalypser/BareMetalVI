@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Code frozen (2026-12-03).** Development of this repository has stopped. The core team rolled back to the last known stable version and continues from that stable base. Pull requests are closed.
+>
+> **You can still help by testing.** Open an [issue](https://github.com/BareMetalVI/BareMetalVI/issues) with the bug or tester report template. Attach your run log (`runs/<date>/baremetal.log`) and the output of `tools/macos/run-summary.sh`. Add your Mac model, memory, macOS version, console profile and settings, and where in the game it happened. Describe picture problems in words: no game files, dumps, shaders or screenshots of the game.
+
 <h1 align="center">BareMetalVI</h1>
 
 <p align="center">
