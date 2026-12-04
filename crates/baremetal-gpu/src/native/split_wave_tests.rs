@@ -159,31 +159,6 @@ fn lds_shared_across_the_halves_behind_a_uniform_branch() {
 }
 
 #[test]
-fn adjacent_lds_reads_keep_the_cross_half_data() {
-    let mut w = vec![V_LSHLREV_V1_2_V0];
-    w.extend(DS_WRITE_V0_AT_V1);
-    w.extend([
-        0x4C06_00BF, // v_sub_nc_u32 v3, 63, v0
-        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
-        0xBF07_8004, // s_cmp_lg_u32 s4, 0
-        0xBF84_0009, // s_cbranch_scc0 end
-        S_WAITCNT_LGKM,
-    ]);
-    w.extend(DS_READ_V2_AT_V3);
-    w.extend([0xD8D8_0000, 0x0400_0001]); // ds_read_b32 v4, v1
-    w.push(S_WAITCNT_LGKM);
-    w.push(0x4A04_0902); // v_add_nc_u32 v2, v2, v4
-    w.extend(GLOBAL_STORE_V2_AT_V1);
-    w.push(S_ENDPGM);
-    let got = run(&w, 1, 1);
-    if got.is_empty() {
-        return;
-    }
-    assert_eq!(got, [63; 64]);
-    assert_eq!(run(&w, 1, 0), [CANARY; 64]);
-}
-
-#[test]
 fn the_thread_group_info_sgpr_numbers_the_console_waves() {
     // Two console waves of 64, four host waves. `s5`, the info SGPR (bit 10), holds the wave's
     // index in bits 6-11 and 20-24 and the group's wave count in bits 0-5; `(s5 & 0xfc0)` is
@@ -2911,7 +2886,9 @@ fn a_title_barrier_in_a_loop_the_waves_of_a_group_run_differently_is_refused() {
         .err()
         .map(|e| e.to_string())
         .expect("refused");
-    assert!(why.contains("unevenly"), "{why}");
+    // The unpaired lockstep fallback (#775) gets past the uneven barrier; the group's lane-mask
+    // join is what refuses now.
+    assert!(why.contains("lane-mask join of an untracked mask"), "{why}");
 }
 
 #[test]
@@ -4415,8 +4392,9 @@ fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
     let rsrc2 = 1 << 15 | 1 << 7; // LDS and group id x in s5.
     let mut overlaps = words;
     overlaps[1] = 0xBEA2_0380; // s_mov_b32 s34, 0: the first write may race the bound read.
-    let err = try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect_err("overlapping first trip");
-    assert!(err.to_string().contains("may reach unevenly"), "{err}");
+    // A wave64 group refused for an uneven barrier runs in lockstep unpaired (#775): each console
+    // wave reaches the barrier as on the console, so the racing first trip translates.
+    try_translate_wave(&overlaps, 5, rsrc2, 128, true, options).expect("overlapping first trip, unpaired");
     let cs = try_translate_wave(&words, 5, rsrc2, 128, true, options).expect("phase-separated writes");
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);

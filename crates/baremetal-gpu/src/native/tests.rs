@@ -22,6 +22,8 @@ mod barrier_fence_tests;
 mod bvh_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
+#[path = "cvt_nan_tests.rs"]
+mod cvt_nan_tests;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
 #[path = "f16_fma_tests.rs"]
@@ -42,6 +44,8 @@ mod nan_tests;
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
 mod scaled_vertex_tests;
+#[path = "production_tests.rs"]
+mod production_tests;
 #[path = "shader_tests.rs"]
 mod shader_tests;
 #[path = "split_wave_tests.rs"]
@@ -2020,7 +2024,7 @@ fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
     l.copy_buffer_region(pool.va(64), pool.va(128), 12);
     l.set_graphics_pipeline(&pso, Topology::Triangles);
     l.set_graphics_root_constants(0, &[0f32, 1., 0., 1.].map(f32::to_bits));
-    l.set_render_targets(std::slice::from_ref(&color), None);
+    l.set_render_targets(&[color.clone()], None);
     l.clear_render_target(&color, [0.; 4]);
     l.set_vertex_buffer(0, 0xDEAD_0000);
     l.set_index_buffer(0xDEAD_0000, true);

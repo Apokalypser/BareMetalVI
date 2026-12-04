@@ -340,7 +340,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
-        rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -432,6 +432,7 @@ fn lower_ps(
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -477,6 +478,7 @@ fn lower_vs(
         rect_list,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     }, true)
 }
 
@@ -1228,6 +1230,64 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
     }
 }
 
+/// A 32-lane program samples with a sampler from the sampler heap (`s[24:27]`), then in an if on
+/// a run-time value the whole wave shares reuses one of the sampler's registers for a compare's
+/// lane mask, joins it with what the skip edge leaves there (the sampler's dword) and spills the
+/// join to a VGPR lane, read back as a mask: the world compute programs' shape (#102). No table
+/// holds a sampler's console words, and HLSL cannot read a sampler's bits as a number, so on the
+/// skip edge the mask is undefined: dword 3 there brings 0 and the program translates. Dword 2
+/// (`s26`) is not served yet and stays refused, by name.
+#[test]
+fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |r: u32| {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0002, // s_cbranch_scc1 JOIN
+            0xD4C4_0000 | r,
+            0x0002_0088, // v_cmp_gt_u32 s<r>, 8, v0
+            0xD761_0003, // JOIN:
+            0x0001_0000 | r, // v_writelane_b32 v3, s<r>, 0
+            0xD760_001D,
+            0x0001_0103, // v_readlane_b32 s29, v3, 0
+            0xD501_0002,
+            0x0075_E480, // v_cndmask_b32 v2, 0, 1.0, s29
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        // A raw UAV at table dword 0; the heaps (s6, s7) are found from their loads.
+        let part = fspx(&bytes_of(&code), 8 << 1, [32, 1, 1], true, &[fspx_resource(3, 3, 0, 0, 4, 0)]);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // The host's options: 32-lane waves, as in the sweep.
+    let options = Options { wave32_host: true, ..Default::default() };
+    let made = translate_with(&program(27), options);
+    assert!(made.is_ok(), "{:?}", made.err());
+    let err = translate_with(&program(26), options).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[2]),
+        "{err:?}"
+    );
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride, record count and type word and an image's size fields and give every
 /// other field as 0: a program that can see a bit of those is refused naming the field, and one
@@ -1634,7 +1694,7 @@ fn descriptor_words_at_an_index_translate() {
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: false, volume_uav_range: false, view_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
         })
         .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
         assert!(l.view_addresses, "{label}");
@@ -1725,7 +1785,7 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
         })
     };
     let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
@@ -2791,6 +2851,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3252,6 +3313,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3346,6 +3408,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -4020,13 +4083,13 @@ const NEIGHBOUR_LDS: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
-/// `BAREMETAL_SHADER_OPT` bit 8192 (#745, B3.3): for a wave64 group of one console wave with LDS
+/// `BAREMETAL_SHADER_OPT` bit 512 (#745, B3.3): for a wave64 group of one console wave with LDS
 /// and no atomic, the translation is lockstep's where that writes fewer group barriers, else the
 /// fast path's as before. Here lockstep's guards cost one barrier more than the fast path's
 /// exchange (2 against 1), so the fast path stays; a two-wave group, a program without LDS and
 /// one with an LDS atomic are not looked at.
 #[test]
-fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_8192() {
+fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_512() {
     let emit = |words: &[u32], threads: u32, lds: bool, bits: u32| {
         super::lower::SHADER_OPT_BITS.set(Some(bits));
         let shader = emit_wave64_cs(words, threads, lds);
@@ -4043,16 +4106,16 @@ fn one_split_wave_with_lds_keeps_the_translation_with_fewer_barriers_with_bit_81
     assert_ne!(fast.as_ref().unwrap().dxil, lockstep.unwrap().dxil, "the two translations differ");
     let fast = fast.unwrap().dxil;
     assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 0), fast, "without the bit: the fast path");
-    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 8192), fast, "with the bit: still the fast path");
+    assert_eq!(emit(NEIGHBOUR_LDS, 64, true, 512), fast, "with the bit: still the fast path");
 
     // ds_add_u32 v1, v0 in place of the write: an LDS atomic is not looked at.
     let atomic = [&NEIGHBOUR_LDS[..1], &[0xD800_0000, 0x0000_0001], &NEIGHBOUR_LDS[3..]].concat();
     for (words, threads, lds) in [(NEIGHBOUR_LDS, 128, true), (LOCKSTEP_READLANE, 64, false), (&atomic[..], 64, true)] {
-        assert_eq!(emit(words, threads, lds, 8192), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
+        assert_eq!(emit(words, threads, lds, 512), emit(words, threads, lds, 0), "{threads} lanes, lds {lds}");
     }
 }
 
-/// Bit 8192's choice: lockstep only with strictly fewer group barriers, both counted.
+/// Bit 512's choice: lockstep only with strictly fewer group barriers, both counted.
 #[test]
 fn lockstep_wins_only_with_fewer_barriers() {
     assert!(super::lockstep_wins(Some(96), Some(152)));
@@ -4062,11 +4125,11 @@ fn lockstep_wins_only_with_fewer_barriers() {
     assert!(!super::lockstep_wins(Some(0), None));
 }
 
-/// The predicate behind bit 8192 ([`super::lower::lockstep_first`]) and the count behind its choice
+/// The predicate behind bit 512 ([`super::lower::lockstep_first`]) and the count behind its choice
 /// ([`super::counting_barriers`]): a program the rule takes, with the bit, is the program of the
 /// two with fewer barriers, whichever that is.
 #[test]
-fn bit_8192_takes_the_program_with_fewer_barriers_of_the_two() {
+fn bit_512_takes_the_program_with_fewer_barriers_of_the_two() {
     let n = NEIGHBOUR_LDS.len() - 1;
     // Four branches on lanes below 40, each storing again: lockstep tests each whole mask.
     let branch = [
@@ -4085,7 +4148,7 @@ fn bit_8192_takes_the_program_with_fewer_barriers_of_the_two() {
         })
     });
     let want = if super::lockstep_wins(l, f) { lock.unwrap().dxil } else { fast.unwrap().dxil };
-    super::lower::SHADER_OPT_BITS.set(Some(8192));
+    super::lower::SHADER_OPT_BITS.set(Some(512));
     let (got, barriers) = super::counting_barriers(|| emit_wave64_cs(&words, 64, true));
     super::lower::SHADER_OPT_BITS.set(None);
     assert_eq!(got.unwrap().dxil, want);
@@ -5109,6 +5172,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         mesh_stride: 0,
         mesh_fit: Default::default(),
         bvh_no_hit: false,
+        builder_fenced: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,

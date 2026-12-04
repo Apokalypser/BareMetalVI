@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
 use anyhow::{Context, Result};
+use baremetal_core::trace_counters::totals_clock;
 use baremetal_hle::modules::xmem_physical::{Observer, PoolInfo};
 use baremetal_hle::{HleResolver, HostPolicy};
 use baremetal_loader::native::dll::{self, TitleDll, WithTitleDlls};
-use baremetal_loader::native::{self, NativeImage, teb};
+use baremetal_loader::native::{self, NativeImage, load_time, teb};
 use baremetal_loader::resolution;
 use baremetal_loader::{BindReport, ImportResolver, Provenance, Resolution, UnimplementedPolicy};
 use baremetal_pe::ImportSymbol;
@@ -232,11 +233,17 @@ pub fn run(
     title_args: &[String],
     headless: bool,
 ) -> Result<u32> {
+    let loading = totals_clock();
     let resolution = execute.then(resolution::Requested::from_switches);
     baremetal_gpu::clock::initialize();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let bytes = load_time::TOTALS
+        .timed(load_time::READ, || std::fs::read(exe))
+        .with_context(|| format!("reading {}", exe.display()))?;
+    let hash = load_time::TOTALS
+        .timed(load_time::HASH, || blake3::hash(&bytes))
+        .to_hex()
+        .to_string();
     let known = baremetal_game::identify(&hash);
     match known {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -323,12 +330,18 @@ pub fn run(
     }
     let chain = WithTitleDlls { inner: resolver };
     let mut stubbed_from = Vec::new();
+    let binding = totals_clock();
     for d in &dlls {
         let report = bind(&d.name, &d.image, &chain, policy, list_imports)?;
         stubbed_from.extend(report.missing.into_iter().map(|m| m.dll));
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     let report = bind(&exe_name, &image, &chain, policy, list_imports)?;
+    load_time::TOTALS.add_since(load_time::IMPORTS, binding);
+    load_time::TOTALS.add_since(load_time::TOTAL, loading);
+    if let Some(line) = load_time::TOTALS.line() {
+        tracing::warn!("{line}");
+    }
     println!(
         "bound          {} hle, {} host, {} title, {} stubbed ({} title dlls)",
         report.hle,

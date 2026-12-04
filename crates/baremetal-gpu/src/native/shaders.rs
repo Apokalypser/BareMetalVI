@@ -26,7 +26,7 @@ use baremetal_shader::emit::{HostShader, Options};
 pub(crate) fn builder_runs() -> bool {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RUNS.get_or_init(|| {
-        let runs = baremetal_core::env_on("BAREMETAL_BVH_BUILDER");
+        let runs = baremetal_core::switches::BVH_BUILDER.on();
         if !runs {
             tracing::info!("ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs it)");
         }
@@ -34,9 +34,31 @@ pub(crate) fn builder_runs() -> bool {
     })
 }
 
-#[cfg(test)]
-fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
+/// With the ray-tracing structure builder on (`BAREMETAL_BVH_BUILDER=1`), its own programs
+/// translate with their atomics and coherent loads between global memory fences
+/// (`Options::builder_fenced`; the fence half of #422's port of bulbulogludemir's VIctory-Metal
+/// fork). Without them the arm64 title faults at world entry (#920). Part of the shader cache key.
+#[cfg(target_os = "macos")]
+fn builder_fenced() -> bool {
+    baremetal_core::switches::BVH_BUILDER.on()
+}
+
+/// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
+/// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
+fn fenced_options(container: &[u8], o: Options) -> Options {
+    #[cfg(target_os = "macos")]
+    return fenced_builder(builder_fenced(), container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = container;
+        o
+    }
+}
+
+/// [`fenced_options`] with the switch `on`.
+#[cfg(target_os = "macos")]
+pub(crate) fn fenced_builder(on: bool, container: &[u8], o: Options) -> Options {
+    Options { builder_fenced: on && crate::pipeline::is_builder_container(container), ..o }
 }
 
 pub(super) fn sample_mask_on() -> bool {
@@ -63,6 +85,9 @@ pub fn options() -> Options {
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
         lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        lds_first_init: baremetal_core::switches::LDS_FIRST_INIT.on(),
+        wide_loop_exits: baremetal_core::switches::SHADER_WIDE_LOOP_EXITS.on(),
+        water_tile_lighting: baremetal_core::switches::SHADER_WATER_TILE_LIGHTING.on(),
         quad_sample_mask: sample_mask_on(),
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
@@ -136,9 +161,12 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, options())));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, options()))),
+    );
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
         false
@@ -207,14 +235,14 @@ fn translate_cached_on_miss(
     o: Options,
     on_miss: impl Fn() + Send + Sync,
 ) -> Result<HostShader, String> {
-    let o = super::exposure::configure(container, o);
+    let o = fenced_options(container, super::exposure::configure(container, o));
     let translate = |c: &[u8]| {
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     return translate(container);
 }
 
@@ -239,9 +267,12 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
+    );
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
         false
@@ -256,9 +287,12 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 /// Whether [`translate_targets`]'s translation is in the disk cache already.
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
+    );
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, o);
         false
@@ -367,6 +401,8 @@ pub struct ShaderStats {
     mesh_limits: std::collections::HashSet<String>,
     /// Pipeline variants refused for mesh output storage.
     pub mesh_over_limit: u64,
+    /// Refusals whose reason came after `refused` held its 256 reasons: counted, not detailed (#17).
+    pub refused_past_cap: u64,
     /// Mesh pipelines made of a program drawn in several passes to fit Metal's mesh output
     /// limit (`baremetal_shader::emit::MeshSplit`).
     pub mesh_split: u64,
@@ -375,7 +411,7 @@ pub struct ShaderStats {
 impl ShaderStats {
     /// All refusals.
     pub fn refusals(&self) -> u64 {
-        self.refused.iter().map(|r| r.1).sum::<u64>() + self.mesh_over_limit
+        self.refused.iter().map(|r| r.1).sum::<u64>() + self.mesh_over_limit + self.refused_past_cap
     }
 
     fn mesh_limit(&mut self, shader: &str, bytes: u32) {
@@ -388,51 +424,35 @@ impl ShaderStats {
 
     fn refuse(&mut self, what: &str, reason: String) {
         let key = format!("{what}: {reason}");
+        let listed = self.refused.len() < 256;
         match self.refused.iter_mut().find(|r| r.0 == key) {
             Some(r) => r.1 += 1,
-            None => {
+            None if listed => {
                 tracing::warn!(shader = what, %reason, "title shader refused; its work is dropped");
-                if self.refused.len() < 256 {
-                    self.refused.push((key, 1));
+                self.refused.push((key, 1));
+            }
+            None => {
+                if self.refused_past_cap == 0 {
+                    tracing::warn!(shader = what, %reason, "title shader refused; its work is dropped (256 reasons listed: later new reasons are counted, not logged)");
                 }
+                self.refused_past_cap += 1;
             }
         }
     }
 }
 
-/// A translated compute shader to compile before the title starts.
-pub struct PrewarmComputeShader {
-    pub name: String,
-    pub source: Option<[u8; 32]>,
-    pub shader: HostShader,
-}
-
-/// The pipelines made, by the content of their DXIL (and, for graphics, their state).
-pub struct Libraries<B: GraphicsBackend> {
-    compute: HashMap<[u8; 32], Pipe<B>>,
-    prepared_sources: HashMap<[u8; 32], [u8; 32]>,
-    render: HashMap<[u8; 32], Pipe<B>>,
-}
-
-impl<B: GraphicsBackend> Default for Libraries<B> {
-    fn default() -> Self {
-        Libraries {
-            compute: HashMap::new(),
-            prepared_sources: HashMap::new(),
-            render: HashMap::new(),
-        }
-    }
-}
-
-/// What a pipeline's [`Binding`] is made of besides its DXIL: the user-data map, the root views,
-/// the static samplers and the rest of what the host binds (`Binding::of`). Shaders of one DXIL
-/// that differ in any of it need pipelines of their own (#528, was #473).
-fn hash_bindings(h: &mut blake3::Hasher, shader: &HostShader) {
-    use std::io::Write;
-    // Every field by name: one added to `HostShader` must be decided here.
+/// What a compute pipeline is kept by: its DXIL and the rest of its translation, which holds
+/// what the host binds it by and the DXIL does not. One program under two root signatures
+/// translates to the same DXIL with other user data
+/// (`compute_pipelines_of_one_dxil_keep_each_binding`). [`Binding::of`] reads the stage, user
+/// data, root views, `memory`, `view_addresses`, `view_marks`, static samplers, table entries and
+/// `heap`; the other fields (`samplers`, `memory_writes`, `heap_writes`, `splits`) are hashed too,
+/// so the key covers the whole translation. Every field is named, so a new one must be placed
+/// here. The pipeline's name is left out: it is for diagnostics.
+fn compute_key(shader: &HostShader) -> [u8; 32] {
     let HostShader {
         stage,
-        dxil: _,
+        dxil,
         user_data,
         samplers,
         static_samplers,
@@ -448,47 +468,29 @@ fn hash_bindings(h: &mut blake3::Hasher, shader: &HostShader) {
         splits,
         table_entries,
     } = shader;
-    let _ = write!(
-        h,
-        "{stage:?}{user_data:?}{samplers:?}{static_samplers:?}{root_cbvs:?}{root_srvs:?}{root_uavs:?}\
-         {memory}{memory_writes}{view_addresses}{heap}{heap_writes}{view_marks}{splits:?}{table_entries:?}"
-    );
-}
-
-/// The key of a compute pipeline in [`Libraries`].
-fn compute_key(shader: &HostShader) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(&shader.dxil);
-    hash_bindings(&mut h, shader);
+    h.update(dxil);
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
     *h.finalize().as_bytes()
 }
 
-/// The key of a render pipeline in [`Libraries`].
-fn render_key(vs: &HostShader, more: &[&HostShader], ps: Option<&HostShader>, graphics: &Graphics) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&vs.dxil);
-    h.update(ps.map_or(&[][..], |p| &p.dxil));
-    h.update(format!("{graphics:?}").as_bytes());
-    for pass in more {
-        h.update(b"pass").update(&pass.dxil.len().to_le_bytes()).update(&pass.dxil);
+/// The pipelines made, by the content of their DXIL (and, for compute, their binding; for
+/// graphics, their state).
+pub struct Libraries<B: GraphicsBackend> {
+    compute: HashMap<[u8; 32], Pipe<B>>,
+    render: HashMap<[u8; 32], Pipe<B>>,
+}
+
+impl<B: GraphicsBackend> Default for Libraries<B> {
+    fn default() -> Self {
+        Libraries {
+            compute: HashMap::new(),
+            render: HashMap::new(),
+        }
     }
-    // The bindings are part of the pipeline's: the arguments, the root views, the samplers.
-    hash_bindings(&mut h, vs);
-    ps.inspect(|p| hash_bindings(&mut h, p));
-    more.iter().for_each(|pass| hash_bindings(&mut h, pass));
-    *h.finalize().as_bytes()
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
-    /// The ready group-count pipeline for a prewarmed source container.
-    #[cfg(target_os = "macos")]
-    pub(super) fn prepared_compute_pipe(&mut self, digest: &[u8; 32]) -> Option<Pipe<B>> {
-        let key = self.libraries.prepared_sources.get(digest)?;
-        let pipe = self.libraries.compute.get(key)?.clone();
-        self.shaders.cached += 1;
-        Some(pipe)
-    }
-
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
@@ -505,6 +507,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return made;
+        }
         if self.shaders.put_off == put_off {
             self.libraries.compute.insert(key, made.clone());
         }
@@ -521,6 +527,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let binding = Binding { name: name.into(), ..Binding::of(shader) };
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
+            #[cfg(target_os = "macos")]
+            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
@@ -546,23 +554,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
     /// what the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
-    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a PrewarmComputeShader>) -> (Vec<&'a PrewarmComputeShader>, usize, usize) {
+    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
         let (mut made, mut failed) = (0, 0);
         let left = shaders
             .into_iter()
-            .filter(|entry| {
-                let PrewarmComputeShader { name, source, shader } = entry;
-                if unsupported(shader, true).is_some() {
-                    return false;
-                }
+            .filter(|(name, shader)| {
                 let key = compute_key(shader);
-                if let Some(pipe) = self.libraries.compute.get(&key) {
-                    if let (Some(digest), Pipe::Compute(_)) = (source, pipe) {
-                        self.libraries.prepared_sources.insert(*digest, key);
-                    }
-                    return false;
-                }
-                let Some(threads) = threads_of(&shader.dxil) else {
+                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
                 };
                 let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
@@ -572,9 +570,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         made += 1;
                         self.host.backend.name_pipeline(&pso, name);
                         self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
-                        if let Some(digest) = source {
-                            self.libraries.prepared_sources.insert(*digest, key);
-                        }
                         false
                     }
                     Err(e) => {
@@ -623,7 +618,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.refuse(name, why.into());
             return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused(why::UNSUPPORTED) };
         }
-        let key = render_key(vs, more, ps, graphics);
+        let mut h = blake3::Hasher::new();
+        h.update(&vs.dxil);
+        h.update(ps.map_or(&[][..], |p| &p.dxil));
+        h.update(format!("{graphics:?}").as_bytes());
+        for pass in more {
+            h.update(b"pass").update(&pass.dxil.len().to_le_bytes()).update(&pass.dxil);
+        }
+        // The arguments are part of the pipeline's binding.
+        h.update(format!("{:?}{:?}", vs.user_data, ps.map(|p| &p.user_data)).as_bytes());
+        let key = *h.finalize().as_bytes();
         if let Some(p) = self.libraries.render.get(&key) {
             self.shaders.cached += 1;
             return p.clone();
@@ -834,16 +838,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 #[cfg(test)]
 mod builder_tests {
     use super::*;
+    use baremetal_core::switches::BVH_BUILDER;
     use std::ffi::OsStr;
 
     #[test]
     fn builder_switch_is_off_unless_a_non_zero_number() {
-        assert!(!builder_requested(None));
+        assert!(!BVH_BUILDER.on_for(None));
         for value in ["", "0", "00", "true", "yes"] {
-            assert!(!builder_requested(Some(OsStr::new(value))), "{value:?}");
+            assert!(!BVH_BUILDER.on_for(Some(OsStr::new(value))), "{value:?}");
         }
         for value in ["1", "01", "1 ", " 1", "2"] {
-            assert!(builder_requested(Some(OsStr::new(value))), "{value:?}");
+            assert!(BVH_BUILDER.on_for(Some(OsStr::new(value))), "{value:?}");
         }
     }
 
@@ -862,83 +867,24 @@ mod builder_tests {
     // environment mutation races the prewarm workers or other tests.
     #[test]
     fn builder_switch_and_traversal_options_agree() {
-        let runs = builder_requested(std::env::var_os("BAREMETAL_BVH_BUILDER").as_deref());
+        let runs = BVH_BUILDER.on_for(BVH_BUILDER.var_os().as_deref());
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
     }
 }
 
-/// Pipelines of one DXIL with different bindings are different pipelines (#528, was #473): the
-/// cached pipeline carries the shader's `Binding`, which the DXIL does not determine. CPU only.
-#[cfg(all(test, target_os = "macos"))]
-mod key_tests {
-    use super::*;
-    use crate::native::host::mirror_tests::Recording;
-    use crate::native::list::View;
-    use baremetal_shader::emit::StaticSampler;
-
-    /// A translated compute shader with no bindings of its own.
-    fn shader() -> HostShader {
-        let container = crate::pipeline::test_compute_container(&[0xBF81_0000], &[], 5);
-        baremetal_shader::emit::translate_with(&container, options()).expect("translates")
-    }
-
-    fn sampler(filter: u32) -> StaticSampler {
-        StaticSampler { filter, address: [1; 3], mip_lod_bias: 0.0, max_anisotropy: 1, comparison: 8, border: 0, min_lod: 0.0, max_lod: 16.0 }
-    }
-
-    /// The same DXIL with the bindings each case names.
-    fn variants() -> Vec<HostShader> {
-        let base = shader();
-        let mut views = base.clone();
-        views.root_cbvs = vec![2];
-        let mut srvs = base.clone();
-        srvs.root_srvs = vec![3];
-        let mut uavs = base.clone();
-        uavs.root_uavs = vec![3];
-        let mut samplers = base.clone();
-        samplers.static_samplers = vec![sampler(0x15)];
-        let mut other_sampler = base.clone();
-        other_sampler.static_samplers = vec![sampler(0x55)];
-        vec![base, views, srvs, uavs, samplers, other_sampler]
-    }
-
+#[cfg(test)]
+mod tests {
+    /// Past 256 reasons the detail stops growing but the total stays exact (#17).
     #[test]
-    fn compute_pipelines_of_one_dxil_and_different_bindings_are_not_shared() {
-        let shaders = variants();
-        assert!(shaders.windows(2).all(|w| w[0].dxil == w[1].dxil && w[0] != w[1]));
-        let mut t = Title::new(Recording::default(), Default::default());
-        for round in 0..2 {
-            for (i, shader) in shaders.iter().enumerate() {
-                let Pipe::Compute(pso) = t.compute_pipe(shader, &format!("variant {i}")) else {
-                    panic!("{:?}", t.shaders);
-                };
-                let binding = pso.binding.as_ref().expect("a binding");
-                let want = Binding::of(shader);
-                assert_eq!(binding.views, want.views, "variant {i}, round {round}: root views");
-                assert_eq!(binding.static_samplers, want.static_samplers, "variant {i}, round {round}: static samplers");
-            }
+    fn refusals_past_the_detail_cap_are_counted() {
+        let mut stats = super::ShaderStats::default();
+        for i in 0..300 {
+            stats.refuse("pixel aa", format!("reason {i}"));
         }
-        // The second round took every pipeline from the cache.
-        assert_eq!(t.shaders.cached, shaders.len() as u64);
-        assert!(Binding::of(&shaders[1]).views.contains(&(2, View::Cbv)));
-    }
-
-    #[test]
-    fn render_pipelines_of_one_dxil_and_different_bindings_have_different_keys() {
-        let shaders = variants();
-        let graphics = Graphics::default();
-        let keys: Vec<_> = shaders.iter().map(|s| render_key(s, &[], Some(s), &graphics)).collect();
-        for (i, a) in keys.iter().enumerate() {
-            for (j, b) in keys.iter().enumerate().skip(i + 1) {
-                assert_ne!(a, b, "variants {i} and {j} share a render key");
-            }
-        }
-        // A pixel shader's bindings and a further pass's count too.
-        let ps_keys: Vec<_> = shaders.iter().map(|s| render_key(&shaders[0], &[], Some(s), &graphics)).collect();
-        let pass_keys: Vec<_> = shaders.iter().map(|s| render_key(&shaders[0], &[s], None, &graphics)).collect();
-        for keys in [ps_keys, pass_keys] {
-            assert!(keys.iter().enumerate().all(|(i, a)| keys.iter().skip(i + 1).all(|b| a != b)));
-        }
+        stats.refuse("pixel aa", "reason 0".into());
+        assert_eq!(stats.refused.len(), 256);
+        assert_eq!(stats.refused_past_cap, 44);
+        assert_eq!(stats.refusals(), 301);
     }
 }

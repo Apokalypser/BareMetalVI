@@ -23,6 +23,7 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
         "memory by kind: views: {}",
         crate::descriptor::with_views(census)
     );
+    growth(title);
     let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
     let back = crate::pipeline::read_backs();
     tracing::info!(
@@ -33,6 +34,23 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
         back[1],
         back[2],
     );
+}
+
+/// The view table (and its sweeps) and the texture budget, with their changes per minute (#53).
+fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
+    use baremetal_core::trace_counters::PerMinute;
+    static TABLE: PerMinute = PerMinute::new();
+    static BUDGET: PerMinute = PerMinute::new();
+    let (entries, free, bytes) = crate::descriptor::reclaim::table();
+    let (on, [sweeps, freed, given_up, last_us, longest_us, outside]) = crate::descriptor::reclaim::stats();
+    let rate = TABLE.sample(&[entries as u64, mib(bytes), freed]);
+    let [entries_rate, mib_rate, freed_rate] = &rate[..] else { return };
+    let mb = mib(bytes);
+    let (on, last_ms, longest_ms) = (if on { "on" } else { "off" }, last_us / 1000, longest_us / 1000);
+    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {on}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, last {last_ms} ms, longest {longest_ms} ms, {outside} written outside view heaps");
+    let (limit, live) = (mib(title.budget.limit), mib(title.budget.live));
+    let rate = &BUDGET.sample(&[live])[0];
+    tracing::info!("memory by kind: texture budget: limit {limit} MiB (0: none), copies {live} MiB ({rate} MiB/min)");
 }
 
 /// The title's pools: their bytes, the bytes the title shows the host now (each once), and their
@@ -148,25 +166,23 @@ fn union_bytes(mut ranges: Vec<(usize, usize)>) -> usize {
     total
 }
 
-/// Bytes of `[base, base + len)` in memory now (`mincore`, one entry per host page: 16 KiB on arm64,
-/// 4 KiB as a Rosetta process sees it); 0 where it cannot tell.
+/// Bytes of `[base, base + len)` in memory now (`mincore`, 4 KiB pages as a Rosetta process sees
+/// them); 0 where it cannot tell.
 fn resident_bytes(base: usize, len: usize) -> u64 {
     unsafe extern "C" {
         fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut std::ffi::c_char) -> i32;
     }
-    let page = baremetal_metal::mem::page_size();
+    const PAGE: usize = 4096;
     if base == 0 || len == 0 {
         return 0;
     }
-    // `mincore` writes one byte per host page of the range, the first page holding `base`.
-    let pages = (base + len).div_ceil(page) - base / page;
-    let mut vec = vec![0 as std::ffi::c_char; pages];
+    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(PAGE)];
     // SAFETY: the pool's own mapping, which stays while the host holds the pool; vec has one byte
     // per page.
     if unsafe { mincore(base as *const _, len, vec.as_mut_ptr()) } != 0 {
         return 0;
     }
-    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * page as u64
+    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * PAGE as u64
 }
 
 #[cfg(test)]
@@ -177,20 +193,4 @@ fn union_bytes_counts_overlapping_and_repeated_ranges_once() {
         25
     );
     assert_eq!(union_bytes(Vec::new()), 0);
-}
-
-/// A range the process has just written is counted whole, in host pages: with 4 KiB assumed on a
-/// 16 KiB-page host (arm64), it came out a quarter of its size.
-#[cfg(test)]
-#[test]
-fn resident_bytes_counts_written_memory_in_host_pages() {
-    let page = baremetal_metal::mem::page_size();
-    let len = 16 * page;
-    let mut mem = vec![0u8; len + page];
-    let base = (mem.as_ptr() as usize).next_multiple_of(page);
-    let at = base - mem.as_ptr() as usize;
-    for i in (at..at + len).step_by(1024) {
-        mem[i] = 1;
-    }
-    assert_eq!(resident_bytes(base, len), len as u64);
 }

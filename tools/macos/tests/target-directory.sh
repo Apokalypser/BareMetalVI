@@ -2,10 +2,6 @@
 # Game-free regressions using real Cargo configuration and stock macOS Bash 3.2.
 # Run: /bin/bash tools/macos/tests/target-directory.sh
 set -euo pipefail
-# The cases below set a variable in front of a call (`VAR=1 run_script ...`) and expect
-# it to end with the call. A shell in POSIX mode keeps it instead, so the next launch
-# inherits it (POSIXLY_CORRECT=1 set, or bash invoked with --posix or as sh).
-set +o posix
 scripts=$(cd "$(dirname "$0")/.." && pwd)
 sysroot=$(rustc --print sysroot)
 real_cargo="$sysroot/bin/cargo"
@@ -45,11 +41,18 @@ FIXTURE
   printf 'not a game\n' > "$input"
   printf '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n' > "$repo/Cargo.toml"
   printf 'fn main() {}\n' > "$repo/src/main.rs"
-  # A finished lift (lift-all.sh writes .inputs last) in run-native.sh's default folder.
-  lift="$HOME/Library/Application Support/BareMetalVI Launcher/lift/${repo//\//_}"
-  mkdir -p "$lift"
-  : > "$lift/.inputs"
+  lift=$(finished_lift "$input")
   cd "$root"
+}
+
+# A finished lift (lift-all.sh writes .inputs last) in run-native.sh's default folder for $1.
+finished_lift() {
+  local dir
+  dir=$(source "$repo/tools/macos/native-binary.sh" && default_lift_dir "$1")
+  mkdir -p "$dir"
+  (source "$repo/tools/macos/native-binary.sh" && lift_settings) > "$dir/.settings"
+  : > "$dir/.inputs"
+  printf '%s\n' "$dir"
 }
 
 fixture() {
@@ -466,6 +469,7 @@ test_launch_preferences() {
   mkdir -p "$settings" "$game"
   fixture "$default"
   printf 'fixture\n' > "$game/game_TESTmaster.exe"
+  finished_lift "$game/game_TESTmaster.exe" >/dev/null
 
   run_script run-native.sh
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
@@ -609,7 +613,8 @@ lift_stub() {
 #!/bin/bash
 printf '%s\n' "$@" > "$RECORD.lift"
 [[ -z "${LIFT_STATUS:-}" ]] || exit "$LIFT_STATUS"
-mkdir -p "$2" && : > "$2/.inputs"
+source "$(dirname "$0")/native-binary.sh"
+mkdir -p "$2" && lift_settings > "$2/.settings" && : > "$2/.inputs"
 STUB
 }
 lift_env_fixture() {
@@ -649,6 +654,86 @@ test_lifted_option() {
   cmp "$RECORD.lift" "$root/expected" || fail "--lifted did not lift into its folder"
 }
 
+# The lift records what it baked in (#7): a run asking for the same settings says nothing,
+# one asking for others is warned, in the terminal and in its log.
+test_lift_settings() {
+  lift_env_fixture
+  run_script run-native.sh --lifted "$lift" "$input"
+  [[ "$rc" == 0 ]] && ! grep -q 'Warning' "$root/output" || fail "warned about a matching lift"
+  BAREMETAL_OUTPUT=1920x1080 run_script run-native.sh --lifted "$lift" "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$lift" ]] || fail "a mismatched lift did not run"
+  contains 'was made with BAREMETAL_OUTPUT=1280x720'
+  contains 'asks for BAREMETAL_OUTPUT=1920x1080'
+  grep -qF '# warning: the lift' "$repo"/runs/*/baremetal.log || fail "the run log does not carry the warning"
+  rm "$lift/.settings"
+  run_script run-native.sh --lifted "$lift" "$input"
+  contains 'does not record its baked settings'
+}
+# The default folder is keyed by game build and baked settings: another checkout reuses
+# the lift, other settings get their own folder.
+test_lift_shared_between_checkouts() {
+  lift_stub
+  lift_env_fixture
+  local other="$root/elsewhere/second checkout"
+  mkdir -p "$other"
+  cp -R "$repo/." "$other/"
+  repo="$other"
+  lift_env_fixture
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$lift" && ! -e "$RECORD.lift" ]] || fail "the second checkout did not reuse the lift"
+  BAREMETAL_UPSCALER=7 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") != "$lift" && -e "$RECORD.lift" ]] || fail "other settings reused the lift"
+  printf 'another build\n' >> "$input"
+  rm "$RECORD.lift"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") != "$lift" && -e "$RECORD.lift" ]] || fail "another game build reused the lift"
+}
+# A lift of the old layout (keyed by checkout path) seeds the new key as a clone, which is
+# relifted; the original stays for the launcher.
+test_lift_migration() {
+  lift_stub
+  lift_env_fixture
+  rm -r "$lift"
+  local legacy
+  legacy="$HOME/Library/Application Support/BareMetalVI Launcher/lift/${repo//\//_}"
+  mkdir -p "$legacy/sample"
+  : > "$legacy/.inputs"
+  printf 'forty minutes\n' > "$legacy/sample/libsample.dylib"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "$lift" ]] || fail "the run did not use the keyed folder"
+  contains "earlier lift in $legacy"
+  [[ -d "$lift" && ! -L "$lift" && $(cat "$lift/sample/libsample.dylib") == 'forty minutes' ]] || fail "the old lift was not cloned"
+  [[ -e "$RECORD.lift" && -f "$lift/.settings" ]] || fail "the clone was not relifted"
+  [[ -f "$legacy/.inputs" && -f "$legacy/sample/libsample.dylib" && ! -e "$legacy/.settings" ]] || fail "the old lift was changed"
+}
+# A migration stopped before lift-all.sh finishes (Ctrl-C, failed build) must not leave a folder
+# that passes for a finished lift: the clone loses the old stamp, so the next run lifts again.
+test_lift_migration_interrupted() {
+  lift_stub
+  lift_env_fixture
+  rm -r "$lift"
+  local legacy
+  legacy="$HOME/Library/Application Support/BareMetalVI Launcher/lift/${repo//\//_}"
+  mkdir -p "$legacy"
+  : > "$legacy/.inputs"
+  printf 'BAREMETAL_OUTPUT=3840x2160\n' > "$legacy/.settings"
+  LIFT_STATUS=3 run_script run-native.sh "$input"
+  [[ "$rc" == 1 && ! -e "$RECORD" ]] || fail "launched after an interrupted migration (status $rc)"
+  [[ -d "$lift" && ! -e "$lift/.inputs" && ! -e "$lift/.settings" ]] || fail "the interrupted clone kept the old stamp"
+  rm "$RECORD.lift"
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 && -e "$RECORD.lift" && $(cat "$RECORD") == "$lift" ]] || fail "the next run did not lift again"
+}
+# Values that patch the same bytes share a lift (resolution.rs): 1 and 1.0, upscaler 9 and 7.
+test_lift_settings_key() {
+  local a b
+  a=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=1 BAREMETAL_UPSCALER=9 default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=' 1.0' BAREMETAL_UPSCALER=7 default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "equal patches got different lift folders"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=0.75 BAREMETAL_UPSCALER=7 default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "another render scale reused the lift folder"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
@@ -656,7 +741,8 @@ if [[ $# == 0 ]]; then
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
     launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
-    lift_when_missing lift_failure lifted_option
+    lift_when_missing lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
+    lift_migration_interrupted lift_settings_key
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

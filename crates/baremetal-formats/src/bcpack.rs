@@ -307,45 +307,38 @@ struct Lane {
 }
 
 impl Lane {
-    // Keep fragment setup out of the loop that advances every lane.
-    #[cold]
-    fn step_header(&mut self) {
-        let Some(b) = self.latch.take() else {
-            return;
-        };
-        self.need = true;
-        match self.phase {
-            0 => {
-                // The top two bits shrink the alphabet; width >= 3.
-                let group = self.width - (b >> 6);
-                self.model = group * 16 + (b & 15);
-                self.reset = b & 0x10 != 0;
-                self.long = b & 0x20 != 0;
-                self.left = 0;
-                self.phase = 1;
-            }
-            1 if self.long => {
-                self.left = b.into();
-                self.phase = 2;
-            }
-            1 => {
-                self.left = u32::from(b) + 1;
-                self.phase = 3;
-            }
-            _ => {
-                self.left = (u32::from(b) << 8 | self.left) + 257;
-                self.phase = 3;
-            }
-        }
-    }
-
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    #[inline(always)]
-    fn step(&mut self, t: &Tables) {
+    fn step(&mut self, t: &Tables) -> Result<(), Error> {
         if self.phase != 3 {
-            self.step_header();
-            return;
+            let Some(b) = self.latch.take() else {
+                return Ok(());
+            };
+            self.need = true;
+            match self.phase {
+                0 => {
+                    // The top two bits shrink the alphabet; width >= 3.
+                    let group = self.width - (b >> 6);
+                    self.model = group * 16 + (b & 15);
+                    self.reset = b & 0x10 != 0;
+                    self.long = b & 0x20 != 0;
+                    self.left = 0;
+                    self.phase = 1;
+                }
+                1 if self.long => {
+                    self.left = b.into();
+                    self.phase = 2;
+                }
+                1 => {
+                    self.left = u32::from(b) + 1;
+                    self.phase = 3;
+                }
+                _ => {
+                    self.left = (u32::from(b) << 8 | self.left) + 257;
+                    self.phase = 3;
+                }
+            }
+            return Ok(());
         }
         let mut x = self.x;
         if x < LOW
@@ -386,6 +379,7 @@ impl Lane {
                 self.x = 0;
             }
         }
+        Ok(())
     }
 }
 
@@ -434,7 +428,7 @@ fn lanes(
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t);
+                lane.step(t)?;
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
@@ -1524,7 +1518,7 @@ mod tests {
                             left: 1,
                             ..Default::default()
                         };
-                        lane.step(&t);
+                        lane.step(&t).unwrap();
                         let (sym, next) = reference_decode(&t, model, x);
                         assert_eq!(
                             (lane.out, lane.x),

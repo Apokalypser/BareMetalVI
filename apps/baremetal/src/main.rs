@@ -9,22 +9,13 @@
 mod build_git;
 mod census;
 mod console;
-#[cfg(target_os = "macos")]
-mod idle_cursor;
 mod inspect;
 #[cfg(target_os = "macos")]
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
-#[cfg(target_os = "macos")]
-mod open_files;
-#[cfg(windows)]
-mod prebuild;
 mod run;
 mod shader;
-#[cfg(windows)]
-mod translate;
-#[cfg(not(windows))]
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;
@@ -41,7 +32,7 @@ use console::{Console, ConsoleRequest};
 #[command(
     name = "baremetal",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on macOS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -193,11 +184,28 @@ fn save_pipelines_at_exit() {
 /// Adds and writes what the pipeline archives still have queued, waiting at most 8 s (5 s of adds,
 /// then the write) on a thread of its own, so an exit cannot hang on it (#217). Pipelines still
 /// queued after that are lost and compiled again next run. Once per process, whichever exit path
-/// gets there first.
+/// gets there first. The run's totals are logged first ([`log_run_totals`]).
 #[cfg(target_os = "macos")]
 fn save_pipelines_before_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(save_pipelines_now);
+    ONCE.call_once(|| {
+        log_run_totals();
+        save_pipelines_now();
+    });
+}
+
+/// `BAREMETAL_TRACE_FRAME_TIME`: what the whole run did, once at exit (#2): DirectStorage's
+/// totals and the largest footprint the process had (the kernel's maximum, not a sample).
+#[cfg(target_os = "macos")]
+fn log_run_totals() {
+    if !baremetal_core::trace_counters::totals_on() {
+        return;
+    }
+    if let Some(line) = baremetal_hle::modules::dstorage::TOTALS.line() {
+        tracing::warn!("{line}");
+    }
+    let peak_mb = baremetal_platform::mem::footprint_peak() >> 20;
+    tracing::warn!("run totals: peak_footprint_mb={peak_mb}");
 }
 
 #[cfg(target_os = "macos")]
@@ -317,11 +325,6 @@ fn stop_gpu_on_signals() {
     }
 }
 
-/// Diagnostics: the heap bytes Rust code holds, for the statistics.
-#[cfg(all(windows, feature = "diagnostics"))]
-#[global_allocator]
-static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
-
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
 /// is set, so older scripts and notes keep working.
 fn old_switch_names() {
@@ -339,16 +342,9 @@ fn main() -> Result<()> {
     old_switch_names();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
-    open_files::raise();
-    #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
     #[cfg(target_os = "macos")]
     save_pipelines_at_exit();
-    // The audio recorder `run` starts for `BAREMETAL_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if baremetal_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
@@ -375,10 +371,6 @@ fn main() -> Result<()> {
             cache: true,
             ..
         } => {
-            #[cfg(windows)]
-            {
-                translate::warm(paths, jobs, pipelines)
-            }
             // The native host's warm-up goes from the containers earlier runs
             // kept, and its Metal libraries and pipelines are made in the run.
             #[cfg(target_os = "macos")]
@@ -390,7 +382,7 @@ fn main() -> Result<()> {
                 );
                 warm::native(jobs)
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             {
                 anyhow::ensure!(!pipelines, "pipeline warm-up needs a Windows host");
                 translate_native::run(paths, false, jobs, true)
@@ -406,12 +398,6 @@ fn main() -> Result<()> {
             mesh_pairs,
             sets,
         } => {
-            #[cfg(windows)]
-            {
-                anyhow::ensure!(mesh_pairs.is_none() && sets.is_none(), "--mesh-pairs and --sets are for the native host");
-                translate::run(paths, validate, pipelines, list, jobs)
-            }
-            #[cfg(not(windows))]
             {
                 if let Some(pairs) = mesh_pairs {
                     return translate_native::mesh_pairs(&pairs, paths);

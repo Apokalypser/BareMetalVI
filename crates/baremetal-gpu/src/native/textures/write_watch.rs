@@ -83,18 +83,15 @@ impl Writes {
     }
 }
 
-/// Pool ID, byte offset in the pool and byte count for a GPU write.
-pub(in crate::native) type GpuRange = (usize, u64, u64);
-
 #[derive(Default)]
 pub(in crate::native) struct GpuWrites {
-    pending: std::collections::VecDeque<(u64, Vec<GpuRange>)>,
+    pending: std::collections::VecDeque<(u64, Vec<(usize, u64, u64)>)>,
     pending_ranges: usize,
     overflow: bool,
 }
 
 impl GpuWrites {
-    pub(in crate::native) fn submitted(&mut self, mark: u64, ranges: Vec<GpuRange>) {
+    pub(in crate::native) fn submitted(&mut self, mark: u64, ranges: Vec<(usize, u64, u64)>) {
         if ranges.is_empty() {
             return;
         }
@@ -120,7 +117,7 @@ impl GpuWrites {
     pub(in crate::native) fn capture<B: GraphicsBackend>(
         pools: &PoolTable,
         cmds: &[&Cmd<B>],
-    ) -> Vec<GpuRange> {
+    ) -> Vec<(usize, u64, u64)> {
         if mode() == Mode::Off {
             return Vec::new();
         }
@@ -179,7 +176,7 @@ pub fn note_texture_copy(at: usize, len: usize) {
     }
 }
 
-fn note_gpu_writes(ranges: &[GpuRange]) {
+fn note_gpu_writes(ranges: &[(usize, u64, u64)]) {
     let mut writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     for &(pool, offset, size) in ranges {
         writes.push(Some(pool), offset as usize, (offset + size) as usize);
@@ -206,7 +203,7 @@ pub(super) struct TextureState {
 }
 
 impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
-    pub(super) fn collect_texture_writes(&mut self, dirty: &mut HashSet<usize>) {
+    pub(super) fn collect_texture_writes(&mut self, dirty: &mut FastSet<usize>) {
         let mode = mode();
         if mode == Mode::Off {
             return;
@@ -244,8 +241,8 @@ impl Audit {
         &mut self,
         mode: Mode,
         mut writes: Writes,
-        textures: &mut HashMap<usize, Tracked<B>>,
-        dirty: &mut HashSet<usize>,
+        textures: &mut Textures<B>,
+        dirty: &mut FastSet<usize>,
         hot: &mut Vec<usize>,
         serial: u64,
     ) {
@@ -498,7 +495,7 @@ mod tests {
             memory.as_ptr() as usize + 100,
             memory.as_ptr() as usize + 104,
         );
-        let mut dirty = HashSet::new();
+        let mut dirty = FastSet::default();
         title.write_audit.collect(
             Mode::Check,
             writes,
@@ -527,7 +524,7 @@ mod tests {
         texture.write_watch.covered = true;
         texture.hot_until = 0;
         watch(|w| w.event_covered.insert(0));
-        let mut dirty = HashSet::new();
+        let mut dirty = FastSet::default();
         title.write_audit.collect(
             Mode::On,
             Writes {

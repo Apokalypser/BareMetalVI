@@ -261,62 +261,10 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// # Safety
 /// The image stays mapped and no thread runs its code yet. On macOS it
 /// must still be writable, before `NativeImage::finalize`.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     // SAFETY: the caller's promise.
     unsafe { write_together(base, size, &[(site, code)]) }
-}
-
-/// Writes each code over its site, all of them or none: every site's bytes
-/// are compared and every range made writable before any is copied, so a
-/// mismatch or a refusal at one site leaves the others as they were too.
-///
-/// # Safety
-/// The image stays mapped and no thread runs its code yet. On macOS it
-/// must still be writable, before `NativeImage::finalize`.
-#[cfg(windows)]
-pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    for (site, code) in parts {
-        if code.len() > site.bytes.len() {
-            return Patched::Failed("replacement longer than the bytes compared");
-        }
-        // SAFETY: the caller's promise.
-        let found = unsafe { matches(base, size, site) };
-        if found != Patched::Done {
-            return found;
-        }
-    }
-    // (address, length, protection before)
-    let mut opened: Vec<(usize, usize, u32)> = Vec::with_capacity(parts.len());
-    // SAFETY: inside the image (checked); made writable for this and put
-    // back, the last opened first (two sites may share a page); nothing
-    // runs it yet.
-    unsafe {
-        for (site, code) in parts {
-            let at = base + site.at;
-            let mut old = 0;
-            if VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                for &(at, len, old) in opened.iter().rev() {
-                    let mut was = 0;
-                    VirtualProtect(at as *const _, len, old, &mut was);
-                }
-                return Patched::Failed("Windows would not make it writable");
-            }
-            opened.push((at, code.len(), old));
-        }
-        for (site, code) in parts {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), (base + site.at) as *mut u8, code.len());
-        }
-        for &(at, len, old) in opened.iter().rev() {
-            let mut was = 0;
-            VirtualProtect(at as *const _, len, old, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
-        }
-    }
-    Patched::Done
 }
 
 /// Native images are already writable before finalization. Validate the entire
@@ -361,7 +309,7 @@ impl Requested {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn groups(self) -> Vec<(Group, String)> {
         let mut asked = Vec::new();
         // The pool check and resized output must agree.
@@ -386,14 +334,14 @@ impl Requested {
 }
 
 /// Sites written together, each with its replacement.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
 /// Applies the switches for the offline patcher.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and writable. No thread runs its code yet.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     // SAFETY: the caller's promise.
     unsafe { apply_requested(base, size, Requested::from_switches()) };
@@ -404,7 +352,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet. On macOS it must still be writable, before `NativeImage::finalize`.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
     for (group, value) in asked.groups() {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
@@ -563,231 +511,4 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_site_is_written_only_over_its_bytes() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
-        };
-        // SAFETY: fresh memory of our own, read-only to code as the image's is.
-        unsafe {
-            let place =
-                VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, 0x40) as *mut u8;
-            assert!(!place.is_null());
-            let site = Site {
-                at: 0x100,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), place.add(0x100), site.bytes.len());
-            let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            assert_eq!(
-                write(place as usize, 0x1000, &site, &own_scale_code(0.5)),
-                Patched::Done
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x106), 4),
-                0.5f32.to_le_bytes()
-            );
-            // Already changed: its bytes differ now, nothing is written again.
-            assert_eq!(
-                write(place as usize, 0x1000, &site, &own_scale_code(0.75)),
-                Patched::Differs
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x106), 4),
-                0.5f32.to_le_bytes()
-            );
-            let far = Site {
-                at: 0xffa,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            assert!(matches!(
-                write(place as usize, 0x1000, &far, &own_scale_code(0.5)),
-                Patched::Failed(_)
-            ));
-            // Written together: the second site's bytes differ, so the
-            // first one is left as it was too.
-            let first = Site {
-                at: 0x200,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            let second = Site {
-                at: 0x300,
-                what: "test",
-                bytes: POOL_CHECK.bytes,
-            };
-            let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                0x40,
-                &mut old,
-            );
-            std::ptr::copy_nonoverlapping(
-                first.bytes.as_ptr(),
-                place.add(0x200),
-                first.bytes.len(),
-            );
-            std::ptr::write_bytes(place.add(0x300), 0x90, second.bytes.len());
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            let scale = own_scale_code(0.5);
-            let check = pool_check_code();
-            assert_eq!(
-                write_together(
-                    place as usize,
-                    0x1000,
-                    &[(&first, &scale), (&second, &check)]
-                ),
-                Patched::Differs
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x200), first.bytes.len()),
-                first.bytes
-            );
-            // With both as expected, both are written.
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                0x40,
-                &mut old,
-            );
-            std::ptr::copy_nonoverlapping(
-                second.bytes.as_ptr(),
-                place.add(0x300),
-                second.bytes.len(),
-            );
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            assert_eq!(
-                write_together(
-                    place as usize,
-                    0x1000,
-                    &[(&first, &scale), (&second, &check)]
-                ),
-                Patched::Done
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x200), scale.len()),
-                scale.as_slice()
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x300), check.len()),
-                check.as_slice()
-            );
-            VirtualFree(place.cast(), 0, MEM_RELEASE);
-        }
-    }
-
-    /// Windows refuses to make the second site writable (a read-only view
-    /// of a section): `write_together` reports it, and both sites keep
-    /// their bytes and protection. evan-kolberg's way of making the refusal
-    /// happen under Wine (#278).
-    #[cfg(windows)]
-    #[test]
-    fn a_refused_site_leaves_the_group_as_it_was() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE,
-            MEM_RESERVE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE,
-            UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
-        };
-        let protection = |at: usize| {
-            // SAFETY: plain data.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: a valid out pointer of the given size.
-            let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-            assert_ne!(n, 0);
-            info.Protect
-        };
-        // SAFETY: memory of our own, released at the end.
-        unsafe {
-            // The first site: a private page, read-only as the image's code.
-            let first = VirtualAlloc(
-                std::ptr::null(),
-                0x1000,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            ) as *mut u8;
-            assert!(!first.is_null());
-            std::ptr::copy_nonoverlapping(OWN_SCALE.bytes.as_ptr(), first, OWN_SCALE.bytes.len());
-            let mut old = 0;
-            assert_ne!(
-                VirtualProtect(first.cast(), 0x1000, PAGE_READONLY, &mut old),
-                0
-            );
-            // The second: a section seeded through a writable view, then seen
-            // through a read-only one, which cannot be made writable.
-            let section = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                0x1000,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            let writer = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0x1000);
-            assert!(!writer.Value.is_null());
-            std::ptr::copy_nonoverlapping(
-                POOL_CHECK.bytes.as_ptr(),
-                writer.Value.cast::<u8>(),
-                POOL_CHECK.bytes.len(),
-            );
-            UnmapViewOfFile(writer);
-            let reader = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0x1000);
-            let second = reader.Value as *mut u8;
-            assert!(!second.is_null());
-
-            // One "image" from the lower of the two to past the higher.
-            let base = (first as usize).min(second as usize);
-            let size = (first as usize).max(second as usize) + 0x1000 - base;
-            let a = Site {
-                at: first as usize - base,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            let b = Site {
-                at: second as usize - base,
-                what: "test",
-                bytes: POOL_CHECK.bytes,
-            };
-            let (scale, check) = (own_scale_code(0.5), pool_check_code());
-            assert!(matches!(
-                write_together(base, size, &[(&a, &scale), (&b, &check)]),
-                Patched::Failed(_)
-            ));
-            assert_eq!(
-                std::slice::from_raw_parts(first, OWN_SCALE.bytes.len()),
-                OWN_SCALE.bytes
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(second, POOL_CHECK.bytes.len()),
-                POOL_CHECK.bytes
-            );
-            assert_eq!(protection(first as usize), PAGE_READONLY);
-            assert_eq!(protection(second as usize), PAGE_READONLY);
-
-            UnmapViewOfFile(reader);
-            CloseHandle(section);
-            VirtualFree(first.cast(), 0, MEM_RELEASE);
-        }
-    }
 }

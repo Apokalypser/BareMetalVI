@@ -646,6 +646,8 @@ pub extern "system" fn _get_fmode(out: *mut i32) -> i32 {
 }
 
 /// The environment block at process start: `NAME=value` strings, then null.
+/// Frozen from the host's environment here, while the title's own table (`system::env_entry`) is
+/// copied at its first use; `_putenv` changes only that table, not this block (as before, #26).
 fn environment() -> (usize, usize) {
     static BLOCK: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *BLOCK.get_or_init(|| {
@@ -695,13 +697,9 @@ pub extern "system" fn __p__wenviron() -> *mut usize {
     WENVIRON.ptr()
 }
 
-/// The value of `name`, found as Windows does: ignoring case.
+/// The value of `name` in the title's environment, found as Windows does: ignoring case.
 fn env_value(name: &str) -> Option<String> {
-    std::env::var(name).ok().or_else(|| {
-        std::env::vars()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
-    })
+    crate::host_posix::system::env_entry(name).map(|(_, v)| v)
 }
 
 /// One leaked copy per distinct value, so repeated calls do not grow.
@@ -813,24 +811,8 @@ fn set_env(name: &str, value: &str) -> i32 {
     if name.is_empty() || name.contains('=') {
         return bad_param(EINVAL);
     }
-    // Remove every case-insensitive match first so Windows semantics hold on
-    // macOS's case-sensitive environment.
-    let matching: Vec<std::ffi::OsString> = std::env::vars_os()
-        .filter_map(|(k, _)| {
-            k.to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(name))
-                .then_some(k)
-        })
-        .collect();
-    // SAFETY: the host process's environment, set the way the title asks.
-    unsafe {
-        for key in matching {
-            std::env::remove_var(key);
-        }
-        if !value.is_empty() {
-            std::env::set_var(name, value);
-        }
-    }
+    // An empty value removes the variable, as `_putenv` does on Windows.
+    crate::host_posix::system::put_guest_env(name, (!value.is_empty()).then_some(value));
     0
 }
 
@@ -960,11 +942,38 @@ mod tests {
     }
 
     #[test]
+    fn getenv_does_not_panic_on_a_host_entry_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"TEST_UCRT_\xFF");
+        // SAFETY: the test sets and removes its own variable; tests run one at a time.
+        unsafe { std::env::set_var(name, std::ffi::OsStr::from_bytes(b"v\xFF")) };
+        // The title's environment is built by `host_env` whichever test reads it first, so it is
+        // checked directly here, not only through a getenv that may find the table already built.
+        let env = crate::host_posix::system::host_env();
+        // A panic here would abort: getenv is an `extern "system"` function.
+        let missing = getenv(c"TEST_UCRT_MISSING_26".as_ptr().cast()).is_null();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
+        assert!(missing);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "TEST_UCRT_\u{FFFD}" && v == "v\u{FFFD}")
+        );
+        // A host variable the title has not touched reads through.
+        assert_eq!(
+            crate::host_posix::system::env_entry("PATH").map(|(_, v)| v),
+            std::env::var("PATH").ok()
+        );
+    }
+
+    #[test]
     fn the_environment_is_case_insensitive_and_settable() {
         assert_eq!(
             _putenv_s(c"BAREMETAL_UCRT_T".as_ptr().cast(), c"v1".as_ptr().cast()),
             0
         );
+        // The title's environment is its own; the host's is left alone (#26).
+        assert!(std::env::var_os("BAREMETAL_UCRT_T").is_none());
         // SAFETY: NUL-terminated results.
         unsafe {
             assert_eq!(

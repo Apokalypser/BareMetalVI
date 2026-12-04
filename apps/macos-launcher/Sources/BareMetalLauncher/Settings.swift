@@ -104,10 +104,7 @@ struct SettingsData: Codable {
         var values = quick.switches()
         // An omitted switch lets the runtime use its saved HUD preference.
         values["BAREMETAL_STATS_HUD"] = quick.hud ? "1" : "0"
-        values = values.merging(switchValues) { _, own in own }
-        // The run's App Nap guard (#771): held off unless the Switches page chose a value.
-        if values["BAREMETAL_NATIVE_NO_APPNAP"] == nil { values["BAREMETAL_NATIVE_NO_APPNAP"] = "1" }
-        return values
+        return values.merging(switchValues) { _, own in own }
     }
 
     // Settings files from older launcher builds lack the newer keys: take the defaults for them.
@@ -191,21 +188,8 @@ final class SettingsStore {
         history = (try? Data(contentsOf: historyFile)).flatMap { try? decoder.decode([RunRecord].self, from: $0) } ?? []
     }
 
-    private let launchRepository = Repository.resolve(
-        savedPath: nil,
-        startingAt: [Bundle.main.bundleURL, Bundle.main.executableURL?.deletingLastPathComponent()].compactMap { $0 }
-    )
-
-    var repository: URL? {
-        if let savedPath = data.repository {
-            return Repository.resolve(savedPath: savedPath, startingAt: [])
-        }
-        return launchRepository
-    }
-
-    var usableRepository: URL? {
-        guard let repository, Repository.isCheckout(repository) else { return nil }
-        return repository
+    var repository: URL {
+        data.repository.map { URL(fileURLWithPath: $0) } ?? Shell.builtFromRepository
     }
     var worktreeRoot: URL {
         data.worktreeRoot.map { URL(fileURLWithPath: $0) } ?? Shell.supportDirectory.appendingPathComponent("worktrees")
@@ -217,7 +201,7 @@ final class SettingsStore {
     var shippedPresets: [LauncherPreset] = []
 
     func loadPresets() {
-        shippedPresets = LauncherPreset.shipped(repository: usableRepository)
+        shippedPresets = LauncherPreset.shipped(repository: repository)
         // A saved built-in selection follows the shipped definition after an update.
         if let preset = activePreset, preset.builtIn,
            data.quick != preset.quick || data.switchValues != preset.switches {

@@ -2,9 +2,10 @@
 //! macOS host: the COM objects a title calls, over the mixer, out through
 //! CoreAudio.
 //!
-//! `IXAudio2` and its voices have vtables of runtime thunks for calls from
-//! lifted title code. The title's `IXAudio2VoiceCallback` is called from a
-//! thread of ours, off the audio
+//! `IXAudio2` and its voices are objects whose vtables hold bridge stubs, so
+//! title code calls them directly: every method is `extern "efiapi"` (floats
+//! arrive in their Windows registers) behind a stub that swaps GS. The title's
+//! `IXAudio2VoiceCallback` is called from a thread of ours, off the audio
 //! thread, with the buffer notices the mixer reports.
 //!
 //! shortcut: PCM and float sources only, add other formats when a title needs them through XAudio2.
@@ -16,19 +17,18 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 
-#[cfg(not(test))]
 use baremetal_loader::native;
-
-use crate::modules::xgameruntime::HRESULT;
 
 use super::coreaudio::{self, Opener, Output};
 use super::lock;
 use super::mixer::{
     self, Buffer, Event, Format, MASTER, Mixer, Notice, VoiceId,
 };
+
+type HRESULT = i32;
 
 const S_OK: HRESULT = 0;
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
@@ -273,38 +273,21 @@ impl Inner {
 
 // Objects.
 
-/// A shared audio method table. Keep the host entries and guest stubs separate
-/// so creating a host object before the title loads cannot cache a host table for it.
-pub(super) struct MethodTable {
-    host: Box<[usize]>,
-    guest: OnceLock<Vec<usize>>,
-}
-
-impl MethodTable {
-    pub(super) fn as_ptr(&self) -> *const usize {
-        if !baremetal_rt::is_loaded() {
-            return self.host.as_ptr();
-        }
-        self.guest
-            .get_or_init(|| {
-                crate::title::host_callbacks(&self.host).expect("allocating audio method stubs")
-            })
-            .as_ptr()
+/// A table of methods as the title calls them: stubs, which swap GS and the
+/// ABI, except in tests, which call the methods themselves.
+pub(super) fn table(methods: &[usize]) -> Vec<usize> {
+    if cfg!(test) {
+        return methods.to_vec();
     }
-}
-
-pub(super) fn table(methods: &[usize]) -> MethodTable {
-    MethodTable {
-        host: methods.into(),
-        guest: OnceLock::new(),
-    }
+    let targets: Vec<(usize, bool)> = methods.iter().map(|&m| (m, true)).collect();
+    crate::title::host_callbacks(&targets).expect("allocating the XAudio2 method stubs")
 }
 
 macro_rules! methods {
     ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
-static ENGINE_TABLE: LazyLock<MethodTable> = LazyLock::new(|| {
+static ENGINE_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| {
     table(&methods![
         engine_query_interface,
         engine_add_ref,
@@ -350,7 +333,7 @@ macro_rules! voice_methods {
     };
 }
 
-static SOURCE_TABLE: LazyLock<MethodTable> = LazyLock::new(|| {
+static SOURCE_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| {
     table(&voice_methods![
         source_start,
         source_stop,
@@ -365,9 +348,9 @@ static SOURCE_TABLE: LazyLock<MethodTable> = LazyLock::new(|| {
     ])
 });
 
-static SUBMIX_TABLE: LazyLock<MethodTable> = LazyLock::new(|| table(&voice_methods![]));
+static SUBMIX_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| table(&voice_methods![]));
 
-static MASTER_TABLE: LazyLock<MethodTable> =
+static MASTER_TABLE: LazyLock<Vec<usize>> =
     LazyLock::new(|| table(&voice_methods![master_channel_mask]));
 
 fn new_engine(opener: Opener) -> *mut Engine {
@@ -595,7 +578,7 @@ fn first_send(inner: &Inner, sends: *const u8) -> Option<VoiceId> {
     }
 }
 
-fn voice_object(inner: &Arc<Inner>, vtable: &'static MethodTable, id: VoiceId, kind: Kind, format: Format) -> *mut Voice {
+fn voice_object(inner: &Arc<Inner>, vtable: &'static [usize], id: VoiceId, kind: Kind, format: Format) -> *mut Voice {
     Box::into_raw(Box::new(Voice {
         vtable: vtable.as_ptr(),
         inner: inner.clone(),

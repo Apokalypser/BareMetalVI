@@ -45,12 +45,56 @@ launcher_settings_dir() {
   printf '%s/Library/Application Support/BareMetalVI\n' "$HOME"
 }
 
-# The lift folder of a checkout: the same folder the launcher keeps for it
-# (apps/macos-launcher, BuildInfo.liftDirectory), so both share one lift.
+lift_root() {
+  printf '%s/Library/Application Support/BareMetalVI Launcher/lift\n' "$HOME"
+}
+
+# The switches lift_input bakes into the lifted title (apps/baremetal/examples/lift_input.rs:
+# the watchdog patch and resolution::apply_asked), with lift-all.sh's defaults. lift-all.sh
+# records them in <lift>/.settings; a run that asks for other values needs another lift.
+# Each value is written as the patch reads it (resolution.rs, switches/list.rs), so values that
+# patch the same bytes share a key: 1 and 1.0, upscaler 7, 9 and 9-check. Empty: not patched.
+lift_settings() {
+  local output scale upscaler watchdog=1
+  local ws='[[:space:]]*' float='^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$'
+  output=$(printf '%s' "${BAREMETAL_OUTPUT:-1280x720}" | tr -d '[:space:]' | tr X x)
+  case $output in 1920x1080|2560x1440|1280x720|1664x936|3840x2160) ;; *) output= ;; esac
+  scale=$(printf '%s' "${BAREMETAL_RENDER_SCALE:-}" | tr -d '[:space:]')
+  # The f32 the patch writes, in the 9 digits that name it.
+  if [[ $scale =~ $float ]]; then
+    scale=$(/usr/bin/perl -e '$s = unpack("f", pack("f", $ARGV[0])); printf("%.9g", $s) if $s >= 0.5 && $s <= 1' "$scale")
+  else
+    scale=
+  fi
+  upscaler=${BAREMETAL_UPSCALER:-6}
+  if [[ $upscaler =~ ^${ws}9(-check)?${ws}$ ]]; then
+    upscaler=7
+  elif [[ $upscaler =~ ^${ws}[+]?0*([67])${ws}$ ]]; then
+    upscaler=${BASH_REMATCH[1]}
+  else
+    upscaler=
+  fi
+  [[ ${BAREMETAL_NO_HANG_WATCHDOG-} != 0 ]] || watchdog=0
+  printf 'BAREMETAL_OUTPUT=%s\n' "$output"
+  printf 'BAREMETAL_RENDER_SCALE=%s\n' "$scale"
+  printf 'BAREMETAL_UPSCALER=%s\n' "$upscaler"
+  printf 'BAREMETAL_NO_HANG_WATCHDOG=%s\n' "$watchdog"
+}
+
+# run-native.sh's lift folder: keyed by the game build (the executable's SHA-256) and the
+# baked settings, never by checkout, so every checkout and worktree shares one lift.
 # The lift holds game-derived code, so it stays outside every repository.
 default_lift_dir() {
-  local checkout="$1"
-  printf '%s/Library/Application Support/BareMetalVI Launcher/lift/%s\n' "$HOME" "${checkout//\//_}"
+  local build settings
+  build=$(/usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print substr($1, 1, 12)}') || return 1
+  settings=$(lift_settings | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 8)}') || return 1
+  [[ -n "$build" && -n "$settings" ]] || return 1
+  printf '%s/%s-%s\n' "$(lift_root)" "$build" "$settings"
+}
+
+# The folder a checkout used before (and the launcher still keeps, BuildInfo.liftDirectory).
+checkout_lift_dir() {
+  printf '%s/%s\n' "$(lift_root)" "${1//\//_}"
 }
 
 valid_app_name() {

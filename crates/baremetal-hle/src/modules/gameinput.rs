@@ -25,7 +25,6 @@ use crate::{HleExport, HleModule};
 // `BAREMETAL_STICK_DEADZONE`), off by default.
 #[path = "gameinput_slow.rs"]
 mod slow;
-#[cfg(not(windows))]
 #[path = "gameinput_mouse_look.rs"]
 mod mouse_look;
 
@@ -70,17 +69,11 @@ const DEVICES: usize = PADS + 3;
 
 // Mouse buttons (`GameInputMouseButtons`) and position flags; the host window that feeds them
 // is macOS only.
-#[cfg_attr(windows, allow(dead_code))]
 const MOUSE_LEFT: u32 = 0x1;
-#[cfg_attr(windows, allow(dead_code))]
 const MOUSE_RIGHT: u32 = 0x2;
-#[cfg_attr(windows, allow(dead_code))]
 const MOUSE_MIDDLE: u32 = 0x4;
-#[cfg_attr(windows, allow(dead_code))]
 const MOUSE_BUTTON4: u32 = 0x8;
-#[cfg_attr(windows, allow(dead_code))]
 const MOUSE_BUTTON5: u32 = 0x10;
-#[cfg_attr(windows, allow(dead_code))]
 const RELATIVE_POSITION: u32 = 0x2;
 
 /// Readings kept per device for next/previous lookups.
@@ -193,7 +186,6 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 /// Combines `extra` (from keyboard or `BAREMETAL_KEYS`) onto `base` (a physical host pad).
-#[cfg(any(not(windows), test, feature = "diagnostics"))]
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -453,9 +445,7 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// The input latch and stick dead zone.
     slow: slow::Slow,
-    #[cfg(not(windows))]
     mouse_sensitivity: Option<f64>,
-    #[cfg(not(windows))]
     stand_in_base: Option<PadState>,
     /// Whether the keyboard drives a stand-in pad while no real one is connected
     /// (`BAREMETAL_MOUSE=only` drops it).
@@ -503,9 +493,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 slow: slow::Slow::default(),
-                #[cfg(not(windows))]
                 mouse_sensitivity: None,
-                #[cfg(not(windows))]
                 stand_in_base: None,
                 stand_in: true,
             }),
@@ -530,7 +518,6 @@ impl Hub {
             let mut state = hub.state();
             state.slow = slow::Slow::from_env();
             state.stand_in = baremetal_core::switches::MOUSE.var().as_deref() != Ok("only");
-            #[cfg(not(windows))]
             if mouse_look_on() {
                 state.mouse_sensitivity = Some(mouse_sensitivity());
             }
@@ -628,7 +615,6 @@ impl State {
         }
         let fallback = (!any_pad && self.stand_in).then(|| stand_in_pad(&keys, &self.slow));
         let fallback = self.slow.latch(FALLBACK, fallback, now);
-        #[cfg(not(windows))]
         let update_fallback = if self.mouse_sensitivity.is_some() {
             if fallback.is_none() || live_pad_active() {
                 lock(&LIVE_MOUSE).look.clear();
@@ -638,8 +624,6 @@ impl State {
         } else {
             true
         };
-        #[cfg(windows)]
-        let update_fallback = true;
         if update_fallback {
             self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
         }
@@ -647,7 +631,6 @@ impl State {
         events
     }
 
-    #[cfg(not(windows))]
     fn sample_mouse_look(&mut self, devices: &[Device; DEVICES]) {
         let (Some(sensitivity), Some(base)) = (self.mouse_sensitivity, self.stand_in_base) else {
             return;
@@ -717,7 +700,6 @@ impl State {
 
 /// The virtual key of a scripted key name: a letter, a digit, or `Enter`,
 /// `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
-#[cfg(any(not(windows), feature = "diagnostics", test))]
 fn key_named(key: &str) -> Option<u8> {
     Some(match key.trim() {
         "Enter" => 0x0D,
@@ -734,7 +716,6 @@ fn key_named(key: &str) -> Option<u8> {
 }
 
 /// How long a scripted key is held.
-#[cfg(any(not(windows), feature = "diagnostics", test))]
 const HELD: Duration = Duration::from_millis(200);
 
 /// Debugging aid: `BAREMETAL_KEYS=<seconds>:<key>,...` holds each key for
@@ -744,7 +725,6 @@ const HELD: Duration = Duration::from_millis(200);
 /// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
 /// appended to that file while the game runs (one key name) is held 0.2 s from
 /// when the host reads it ([`LiveKeys`]).
-#[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
         let list = baremetal_core::switches::KEYS.var().unwrap_or_default();
@@ -771,7 +751,6 @@ fn scripted() -> Vec<u8> {
 /// complete line naming a key ([`key_named`]) is held for [`HELD`] from then.
 /// Lines already in the file when the run starts are skipped, so one file can
 /// serve several runs.
-#[cfg(any(not(windows), feature = "diagnostics", test))]
 struct LiveKeys {
     path: std::path::PathBuf,
     read: u64,
@@ -779,7 +758,6 @@ struct LiveKeys {
     pressed: Vec<(Instant, u8)>,
 }
 
-#[cfg(any(not(windows), feature = "diagnostics", test))]
 impl LiveKeys {
     fn new(path: std::path::PathBuf) -> Self {
         let read = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -829,7 +807,6 @@ impl LiveKeys {
 
 /// Snapshot of a connected macOS `GCExtendedGamepad` (Xbox, DualSense, or MFi),
 /// mapped into `GameInput`'s Xbox button layout and analog axes.
-#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ControllerSnapshot {
     pub a: bool,
@@ -860,7 +837,6 @@ pub struct ControllerSnapshot {
     pub right_y: f32,
 }
 
-#[cfg(not(windows))]
 fn pad_from_snapshot(s: ControllerSnapshot) -> PadState {
     let mut buttons = 0u32;
     for (on, bit) in [
@@ -896,7 +872,6 @@ fn pad_from_snapshot(s: ControllerSnapshot) -> PadState {
 }
 
 /// Live physical controller state on macOS, updated by the window's event loop.
-#[cfg(not(windows))]
 static LIVE_PAD: Mutex<PadState> = Mutex::new(PadState {
     buttons: 0,
     left_trigger: 0.0,
@@ -908,19 +883,16 @@ static LIVE_PAD: Mutex<PadState> = Mutex::new(PadState {
 });
 
 /// Updates the live macOS controller state from a `GCExtendedGamepad` snapshot.
-#[cfg(not(windows))]
 pub fn set_live_pad(snapshot: ControllerSnapshot) {
     *lock(&LIVE_PAD) = pad_from_snapshot(snapshot);
 }
 
 /// Clears the live macOS controller state (on disconnect or window focus loss).
-#[cfg(not(windows))]
 pub fn release_live_pad() {
     *lock(&LIVE_PAD) = PadState::default();
 }
 
 /// A real controller takes priority above idle stick and trigger noise.
-#[cfg(not(windows))]
 fn live_pad_active() -> bool {
     let pad = lock(&LIVE_PAD);
     pad.buttons != 0
@@ -933,23 +905,15 @@ fn live_pad_active() -> bool {
 /// The controller's sticks go through the dead zone first (`BAREMETAL_STICK_DEADZONE`).
 fn stand_in_pad(keys: &[KeyState], slow: &slow::Slow) -> PadState {
     let kb = fallback(keys);
-    #[cfg(not(windows))]
     {
         merge_pad(slow.dead_zone_pad(*lock(&LIVE_PAD)), kb)
-    }
-    #[cfg(windows)]
-    {
-        let _ = slow;
-        kb
     }
 }
 
 /// Keys held down in the host window (macOS), kept by its event loop.
-#[cfg(not(windows))]
 static LIVE: Mutex<std::collections::BTreeSet<u8>> = Mutex::new(std::collections::BTreeSet::new());
 
 /// A key went down or up in the host window; `vk` is a Windows virtual key.
-#[cfg(not(windows))]
 pub fn set_live_key(vk: u8, down: bool) {
     let mut live = lock(&LIVE);
     if down {
@@ -960,24 +924,20 @@ pub fn set_live_key(vk: u8, down: bool) {
 }
 
 /// The window lost focus: no key is held any more.
-#[cfg(not(windows))]
 pub fn release_live_keys() {
     lock(&LIVE).clear();
 }
 
 /// Whether virtual key `vk` is currently held in the live macOS key set.
-#[cfg(not(windows))]
 pub fn is_live_key_down(vk: u8) -> bool {
     lock(&LIVE).contains(&vk)
 }
 
 /// The mouse in the host window (macOS), kept by its event loop.
-#[cfg(not(windows))]
 struct LiveMouse {
     raw: MouseState,
     look: mouse_look::MouseLook,
 }
-#[cfg(not(windows))]
 static LIVE_MOUSE: Mutex<LiveMouse> = Mutex::new(LiveMouse {
     raw: MouseState {
         buttons: 0,
@@ -994,7 +954,6 @@ static LIVE_MOUSE: Mutex<LiveMouse> = Mutex::new(LiveMouse {
 
 /// A mouse button went down or up in the host window. `button` is AppKit's number: 0 left,
 /// 1 right, 2 middle, 3 and 4 the side buttons; others are ignored.
-#[cfg(not(windows))]
 pub fn set_live_mouse_button(button: i64, down: bool) {
     let bit = match button {
         0 => MOUSE_LEFT,
@@ -1016,7 +975,6 @@ pub fn set_live_mouse_button(button: i64, down: bool) {
 }
 
 /// The mouse moved by (`dx`, `dy`) in the host window; down is positive, as in Windows.
-#[cfg(not(windows))]
 pub fn add_live_mouse_motion(dx: f64, dy: f64) {
     let mut mouse = lock(&LIVE_MOUSE);
     mouse.raw.x = mouse.raw.x.saturating_add(dx.round() as i64);
@@ -1028,7 +986,6 @@ pub fn add_live_mouse_motion(dx: f64, dy: f64) {
 
 /// The wheel turned by (`dx`, `dy`) notches in the host window. A notch counts 120, the
 /// Windows wheel step.
-#[cfg(not(windows))]
 pub fn add_live_mouse_wheel(dx: f64, dy: f64, momentum: bool) {
     let mut mouse = lock(&LIVE_MOUSE);
     mouse.raw.wheel_x = mouse.raw.wheel_x.saturating_add((dx * 120.0).round() as i64);
@@ -1039,7 +996,6 @@ pub fn add_live_mouse_wheel(dx: f64, dy: f64, momentum: bool) {
 }
 
 /// The window lost focus or let go of the mouse: no button is held. The totals stay.
-#[cfg(not(windows))]
 pub fn release_live_mouse() {
     let mut mouse = lock(&LIVE_MOUSE);
     mouse.raw.buttons = 0;
@@ -1047,7 +1003,6 @@ pub fn release_live_mouse() {
 }
 
 /// The mouse readings are on (`BAREMETAL_MOUSE`), read once.
-#[cfg(not(windows))]
 pub fn mouse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1058,7 +1013,6 @@ pub fn mouse_on() -> bool {
 }
 
 /// Mouse input mapped to the stand-in pad, if its device is enabled.
-#[cfg(not(windows))]
 pub fn mouse_look_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1067,7 +1021,6 @@ pub fn mouse_look_on() -> bool {
     })
 }
 
-#[cfg(not(windows))]
 fn mouse_sensitivity() -> f64 {
     let switch = baremetal_core::switches::MOUSE_LOOK_SENSITIVITY;
     switch
@@ -1080,7 +1033,6 @@ fn mouse_sensitivity() -> f64 {
 
 /// PS/2 Set-1 scan code (with `0xE000` extended prefix, matching Windows
 /// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`) for standard virtual keys.
-#[cfg(not(windows))]
 fn vk_to_scan_code(vk: u8) -> u32 {
     match vk {
         0x1B => 0x01, // Esc
@@ -1167,7 +1119,6 @@ fn vk_to_scan_code(vk: u8) -> u32 {
 }
 
 /// `scripted` (`BAREMETAL_KEYS`) and the live keys, OR-ed: each key once.
-#[cfg(not(windows))]
 fn held(mut vks: Vec<u8>) -> Vec<KeyState> {
     vks.extend(lock(&LIVE).iter());
     vks.sort_unstable();
@@ -1181,12 +1132,6 @@ fn held(mut vks: Vec<u8>) -> Vec<KeyState> {
         .collect()
 }
 
-#[cfg(windows)]
-fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
-}
-
-#[cfg(not(windows))]
 fn host() -> Box<dyn Source> {
     struct Nothing;
     impl Source for Nothing {
@@ -1290,7 +1235,6 @@ extern "system" fn current_reading(
             Some(i) => newest(i).map(|_| i),
         }
     };
-    #[cfg(not(windows))]
     if handed == Some(FALLBACK) && !out.is_null() {
         state.sample_mouse_look(&hub.devices);
     }
@@ -1728,8 +1672,6 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
-            #[cfg(target_os = "macos")]
-            baremetal_gpu::frame::note_input_sample();
             true
         }
         _ => false,
@@ -1740,8 +1682,6 @@ extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bo
         Value::Mouse(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
-            #[cfg(target_os = "macos")]
-            baremetal_gpu::frame::note_input_sample();
             true
         }
         _ => false,
@@ -1789,170 +1729,6 @@ pub(crate) fn module() -> HleModule {
             name: "#1",
             address: crate::fn_addr!(GameInputCreate),
         }],
-    }
-}
-
-/// Host input: XInput pads, the keyboard while our process has focus.
-#[cfg(windows)]
-mod host {
-    use std::time::{Duration, Instant};
-
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
-    };
-    use windows_sys::Win32::UI::Input::XboxController::{
-        XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
-        XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
-
-    use super::*;
-
-    /// Asking XInput about an empty slot is slow; look again this often.
-    const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
-
-    const BUTTONS: [(u16, u32); 14] = [
-        (XINPUT_GAMEPAD_START, MENU),
-        (XINPUT_GAMEPAD_BACK, VIEW),
-        (XINPUT_GAMEPAD_A, A),
-        (XINPUT_GAMEPAD_B, B),
-        (XINPUT_GAMEPAD_X, X),
-        (XINPUT_GAMEPAD_Y, Y),
-        (XINPUT_GAMEPAD_DPAD_UP, UP),
-        (XINPUT_GAMEPAD_DPAD_DOWN, DOWN),
-        (XINPUT_GAMEPAD_DPAD_LEFT, LEFT),
-        (XINPUT_GAMEPAD_DPAD_RIGHT, RIGHT),
-        (XINPUT_GAMEPAD_LEFT_SHOULDER, LEFT_SHOULDER),
-        (XINPUT_GAMEPAD_RIGHT_SHOULDER, RIGHT_SHOULDER),
-        (XINPUT_GAMEPAD_LEFT_THUMB, LEFT_STICK),
-        (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
-    ];
-
-    /// Raw values, no dead zone: titles apply their own.
-    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
-        PadState {
-            buttons: BUTTONS
-                .iter()
-                .filter(|(host, _)| pad.wButtons & host != 0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
-            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
-            left_x: stick(pad.sThumbLX),
-            left_y: stick(pad.sThumbLY),
-            right_x: stick(pad.sThumbRX),
-            right_y: stick(pad.sThumbRY),
-        }
-    }
-
-    #[derive(Default)]
-    pub(super) struct Host {
-        empty_until: [Option<Instant>; PADS],
-    }
-
-    fn key_state(vk: u8) -> KeyState {
-        KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            virtual_key: vk,
-            // shortcut: no characters (code point 0); the
-            // title reads scan codes and virtual keys only.
-            ..Default::default()
-        }
-    }
-
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
-            let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
-            }
-            self.empty_until[slot] = None;
-            Some(convert(&state.Gamepad))
-        }
-
-        fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter().map(key_state).collect()
-        }
-
-        #[cfg(any(test, feature = "diagnostics"))]
-        fn scripted_keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
-            {
-                scripted().into_iter().map(key_state).collect()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                Vec::new()
-            }
-        }
-
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
-        }
-    }
-
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        let mut process = 0;
-        // SAFETY: plain queries; a null window gives process 0.
-        unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
-        }
-    }
-
-    #[test]
-    fn host_pads_convert_to_console_pads() {
-        let pad = XINPUT_GAMEPAD {
-            wButtons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_DPAD_LEFT,
-            bLeftTrigger: 255,
-            sThumbLX: -32768,
-            sThumbLY: 32767,
-            ..Default::default()
-        };
-        let state = convert(&pad);
-        assert_eq!(state.buttons, A | MENU | LEFT);
-        assert_eq!(
-            (
-                state.left_trigger,
-                state.left_x,
-                state.left_y,
-                state.right_x
-            ),
-            (1.0, -1.0, 1.0, 0.0)
-        );
     }
 }
 
@@ -2326,10 +2102,8 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    #[cfg(not(windows))]
     #[test]
     fn mouse_look_waits_for_a_stand_in_read_and_yields_to_a_live_controller() {
         let _guard = lock(&LIVE_TEST_LOCK);
@@ -2374,7 +2148,6 @@ mod tests {
         assert_eq!(read().right_x, 0.0);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn live_keys_drive_the_pad_while_held_and_merge_with_scripted() {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2400,7 +2173,6 @@ mod tests {
         assert_eq!(pad_of(vec![b'X']), PadState { buttons: X, ..Default::default() });
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn live_keys_report_ps2_scan_codes_through_hub_readings() {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2438,7 +2210,6 @@ mod tests {
         release(pr2);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn controller_snapshot_maps_all_buttons_and_analog_axes() {
         let snap = ControllerSnapshot {
@@ -2491,7 +2262,6 @@ mod tests {
 
     /// A DualShock 4 (or DualSense) touchpad click is View, as Share is; with
     /// neither pressed, View stays up.
-    #[cfg(not(windows))]
     #[test]
     fn playstation_touchpad_click_is_view() {
         let touch = ControllerSnapshot {
@@ -2514,7 +2284,6 @@ mod tests {
         assert_eq!(pad_from_snapshot(ControllerSnapshot::default()).buttons, 0);
     }
 
-    #[cfg(not(windows))]
     /// `BAREMETAL_STICK_DEADZONE` reaches the macOS controller, the one host pad this port has.
     #[test]
     fn live_controller_stick_inside_the_dead_zone_reads_centred() {
@@ -2537,7 +2306,6 @@ mod tests {
         assert_eq!(p.right_y, -1.0);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn live_controller_merges_with_keyboard_and_clears_on_release() {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2596,7 +2364,6 @@ mod tests {
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         // On macOS the stand-in pad also carries the live controller, which
         // `live_controller_merges_with_keyboard_and_clears_on_release` sets.
-        #[cfg(not(windows))]
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (hub, host) = fake();
         let log = Log::default();

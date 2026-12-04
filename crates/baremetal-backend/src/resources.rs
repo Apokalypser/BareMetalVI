@@ -337,6 +337,17 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// The entry words [`Self::write_buffer`] would write for these arguments, for a host that
+    /// keeps them (`BAREMETAL_ENTRY_CACHE`); `None` where the backend cannot split the two.
+    fn buffer_words(&self, buffer: &Self::Buffer, title: *const u8, size: u32) -> Option<[u64; 3]> {
+        let _ = (buffer, title, size);
+        None
+    }
+    /// [`Self::write_buffer`] with the words [`Self::buffer_words`] gave for the same arguments.
+    fn write_buffer_words(&self, heap: &Self::Heap, index: usize, buffer: &Self::Buffer, words: [u64; 3], size: u32) {
+        let _ = (heap, index, buffer, words, size);
+        unreachable!("buffer_words gave no words")
+    }
     /// Writes distinct raw buffer slots in increasing index order.
     fn write_buffer_batch(&self, heap: &Self::Heap, entries: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {
         for e in entries {
@@ -646,8 +657,6 @@ pub struct StencilState {
 /// Rasterizer state beyond culling (`D3D12_RASTERIZER_DESC`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Raster {
-    /// Use fragment alpha when determining sample coverage.
-    pub alpha_to_coverage: bool,
     pub front_ccw: bool,
     pub wireframe: bool,
     pub depth_clip: bool,
@@ -658,7 +667,6 @@ pub struct Raster {
 impl Default for Raster {
     fn default() -> Self {
         Raster {
-            alpha_to_coverage: false,
             front_ccw: false,
             wireframe: false,
             depth_clip: true,
@@ -1043,12 +1051,6 @@ pub trait GraphicsBackend: ResourceBackend {
     /// unordered access views (light volumes rasterized into a buffer of light masks, say). The
     /// default says no: such a draw is dropped.
     fn render_pipeline_targetless(&self, _p: &Self::RenderPipeline) -> bool {
-        false
-    }
-    /// Whether attaching `a` and attaching `b` to a render pass write the same texels in the same
-    /// format: one texture object, or two views of one texture over the same levels and slices
-    /// (#745 C1.2). The default compares nothing and says no.
-    fn same_attachment(&self, _a: &Self::Texture, _b: &Self::Texture) -> bool {
         false
     }
 }

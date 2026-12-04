@@ -1053,14 +1053,46 @@ pub extern "system" fn GetCommandLineA() -> *const u8 {
     LINE.as_ptr()
 }
 
-/// The variable `name` of the process environment, which the C runtime's `getenv` reads too:
+/// The host's environment as the title first sees it; entries that are not UTF-8 are converted
+/// with losses rather than panicking.
+pub(crate) fn host_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The title's environment (#26): a copy of the host's taken at first use. The title's sets and
+/// removes change only this copy, so they never reach the host's environment, where our own
+/// switches are read and where `set_var` is unsafe once threads run.
+static GUEST_ENV: LazyLock<Mutex<Vec<(String, String)>>> = LazyLock::new(|| Mutex::new(host_env()));
+
+/// The variable `name` of the title's environment, which the C runtime's `getenv` reads too:
 /// its own name and its value, matched ignoring case as Windows does.
-fn env_entry(name: &str) -> Option<(String, String)> {
-    std::env::var(name).ok().map(|v| (name.to_string(), v)).or_else(|| {
-        std::env::vars_os()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-    })
+pub(crate) fn env_entry(name: &str) -> Option<(String, String)> {
+    let env = lock(&GUEST_ENV);
+    env.iter()
+        .find(|(k, _)| k == name)
+        .or_else(|| env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+        .cloned()
+}
+
+/// Sets `name` in the title's environment (an existing variable of any case keeps its name), or
+/// removes every variable of that name in any case for `None`. The caller checks the name.
+pub(crate) fn put_guest_env(name: &str, value: Option<&str>) {
+    let mut env = lock(&GUEST_ENV);
+    let key = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_string(), |(k, _)| k.clone());
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    if let Some(v) = value {
+        env.push((key, v.to_string()));
+    }
 }
 
 /// `GetEnvironmentVariable`'s result for `value` and the title's buffer of `size` units: the
@@ -1083,27 +1115,12 @@ fn put_env_value<T: Copy + Default>(value: Option<Vec<T>>, buf: *mut T, size: u3
 
 /// Sets `name` (an existing variable of any case) to `value`, or removes it for `None`.
 fn set_env(name: &str, value: Option<&str>) -> i32 {
-    // The host's environment takes no `=` in a name (Windows' hidden `=C:` ones included).
+    // No `=` in a name, as on Windows (its hidden `=C:` ones included).
     if name.is_empty() || name.contains('=') {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // One title writer at a time, so the name matched ignoring case is still the one set (two
-    // threads setting `Foo` and `FOO` would otherwise make two variables).
-    static WRITING: Mutex<()> = Mutex::new(());
-    let _writing = lock(&WRITING);
-    let key = env_entry(name).map_or_else(|| name.to_string(), |(k, _)| k);
-    // shortcut: std::env locks around each of its calls, so this cannot race the C runtime's
-    // getenv (std::env too) or GetEnvironmentVariable; host C code that calls libc's getenv
-    // while a title thread sets a variable still can. Move to a title-private environment if a
-    // crash ever points there.
-    // SAFETY: the process environment, changed as the title asks, as `_putenv` does.
-    unsafe {
-        match value {
-            Some(v) => std::env::set_var(&key, v),
-            None => std::env::remove_var(&key),
-        }
-    }
+    put_guest_env(name, value);
     1
 }
 
@@ -1330,7 +1347,7 @@ pub extern "system" fn CreateMutexExW(
 }
 
 pub extern "system" fn ReleaseMutex(handle: *mut c_void) -> i32 {
-    let mutex = match lock(&super::HANDLES).get(&(handle as usize)) {
+    let mutex = match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Mutex(m)) => Some(m.clone()),
         _ => None,
     };
@@ -1481,7 +1498,7 @@ fn until(due: i64) -> Duration {
 }
 
 fn timer_of(handle: *mut c_void) -> Option<Arc<TimerObject>> {
-    match lock(&super::HANDLES).get(&(handle as usize)) {
+    match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Timer(t)) => Some(t.clone()),
         _ => None,
     }
@@ -3230,8 +3247,15 @@ mod tests {
             (n, buf)
         };
         assert_eq!(SetEnvironmentVariableA(name.as_ptr(), c"abc".as_ptr().cast()), 1);
-        // The C runtime's getenv reads the same environment.
-        assert_eq!(std::env::var("BAREMETAL_TEST_ENV_5E2B").as_deref(), Ok("abc"));
+        // The title's set stays in its own environment, which the C runtime's getenv reads
+        // too, and never reaches the host's (#26).
+        assert!(std::env::var_os("BAREMETAL_TEST_ENV_5E2B").is_none());
+        assert_eq!(
+            env_entry("BAREMETAL_TEST_ENV_5E2B")
+                .map(|(_, v)| v)
+                .as_deref(),
+            Some("abc")
+        );
         assert_eq!(get(8), (3, *b"abc\0xxxx"));
         // Too small for the value and its NUL: the room needed, nothing written.
         assert_eq!(get(3), (4, *b"xxxxxxxx"));
@@ -3243,8 +3267,11 @@ mod tests {
         // Another case names the same variable.
         let value: Vec<u16> = "xyzw".encode_utf16().chain([0]).collect();
         assert_eq!(SetEnvironmentVariableW(wide.as_ptr(), value.as_ptr()), 1);
-        assert_eq!(std::env::var("BAREMETAL_TEST_ENV_5E2B").as_deref(), Ok("xyzw"));
-        assert!(std::env::var("baremetal_test_env_5e2b").is_err());
+        assert_eq!(
+            env_entry("baremetal_test_env_5e2b"),
+            Some(("BAREMETAL_TEST_ENV_5E2B".into(), "xyzw".into()))
+        );
+        assert!(std::env::var_os("BAREMETAL_TEST_ENV_5E2B").is_none());
         assert_eq!(SetEnvironmentVariableA(name.as_ptr(), c"".as_ptr().cast()), 1);
         assert_eq!(get(8), (0, *b"\0xxxxxxx"));
         // A null value removes it.

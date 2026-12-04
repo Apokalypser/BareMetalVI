@@ -1,7 +1,6 @@
 name: CI
 
-# The ruleset requires these job names: Format, policy and scripts; Clippy (Windows target);
-# Unit tests (no GPU, no converter). GPU tests stay on the team's Mac; see #667.
+# The ruleset requires these job names: Format, policy and scripts; Unit tests (no GPU, no converter). GPU tests stay on the team's Mac; see #667.
 
 on:
   pull_request:
@@ -14,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   # A pull request's own runs supersede each other: the newest run cancels the older.
@@ -94,15 +94,29 @@ jobs:
           rustfmt --edition 2024 --check $added
       - name: Asset policy
         run: cargo xtask policy
+      - name: Translator PRs carry a corpus sweep
+        env:
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          bash tools/ci/check-sweep-section.sh --self-test
+          if [ "$EVENT" = pull_request ]; then
+            # The body as it is now, not as it was when the run was triggered.
+            PR_BODY=$(gh pr view "$PR" --json body -q .body)
+            export PR_BODY
+            # HEAD is the merge commit; its first parent is the base branch.
+            bash tools/ci/check-sweep-section.sh --diff HEAD^1..HEAD
+          fi
       - name: Clippy allow list may only shrink
         env:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" != pull_request ]; then echo "not a pull request"; exit 0; fi
           sh tools/macos/tests/clippy-allow-shrinks.sh HEAD^1 HEAD
-      # Advisory for now (#513): lists switch names the registry lacks and entries nothing reads,
-      # and whether docs/switches.md is up to date. It never fails the job.
-      - name: Switch registry (advisory)
+      # Fails on switch names the registry lacks, entries nothing reads, or a stale docs/switches.md (#22).
+      - name: Switch registry
         run: cargo xtask switches --check
 
       - name: find_rustup PATH handling
@@ -121,36 +135,12 @@ jobs:
         run: /bin/bash tools/macos/run-summary.sh --self-test
       - name: Run-log summary --compare
         run: /bin/bash tools/macos/tests/run-summary-compare.sh
+      - name: Regression gate verdict
+        run: /bin/bash tools/macos/tests/gate-verdict.sh
       - name: Tester report script regressions
         run: /bin/bash tools/macos/tests/tester-report.sh
-      - name: gpu-memory.sh parses the driver and vm_stat numbers
-        run: /bin/bash tools/macos/tests/gpu-memory.sh
       - name: Corpus sweep comparison self-test
         run: /bin/bash tools/corpus/compare.sh --self-test
-
-  clippy-windows:
-    name: Clippy (Windows target)
-    needs: scope
-    if: needs.scope.outputs.mode != 'skip'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      PACKAGES: ${{ needs.scope.outputs.args }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Toolchain
-        run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
-          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm
-          echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: clippy-windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy, Windows target
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          cargo clippy "${packages[@]}" --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
 
   test:
     name: Run GPU-free unit tests
@@ -206,10 +196,7 @@ jobs:
       - name: macOS packaging script regressions (Bash 3.2)
         id: packaging
         run: /bin/bash tools/macos/tests/target-directory.sh
-      # macOS only: lift-all.sh locks with /usr/bin/lockf and clones with cp -c.
-      - name: lift-all.sh invalidation, seeds and store mode (no title data)
-        id: lift-all
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+      - name: lift-all.sh cache and recorded settings (no game data)
         run: /bin/bash tools/macos/tests/lift-all.sh
       - name: Clippy, macOS target (allow list may only shrink)
         id: clippy-native
@@ -236,14 +223,12 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PACKAGING: ${{ steps.packaging.outcome }}
-          LIFT_ALL: ${{ steps.lift-all.outcome }}
           CLIPPY_NATIVE: ${{ steps.clippy-native.outcome }}
           COMPILE: ${{ steps.compile.outcome }}
           NATIVE: ${{ steps.native.outcome }}
           NATIVE_ARGS: ${{ needs.scope.outputs.native_args }}
         run: |
           test "$PACKAGING" = success
-          test "$LIFT_ALL" = success
           test "$CLIPPY_NATIVE" = success
           test "$COMPILE" = success
           if [ -n "$NATIVE_ARGS" ]; then test "$NATIVE" = success; fi

@@ -61,16 +61,82 @@ metrics! {
     HoldSubmit => ("hold_submit", Ms),
     HoldSync => ("hold_sync", Ms),
     HoldTimer => ("hold_timer", Ms),
+    SyncJobs => ("sync_jobs", Ms),
+    SyncApplyProbes => ("sync_apply_probes", Ms),
+    SyncUpload => ("sync_upload", Ms),
+    SyncBegin => ("sync_begin", Ms),
+    SyncPoolAliases => ("sync_pool_aliases", Ms),
+    SyncBudget => ("sync_budget", Ms),
+    SyncNamed => ("sync_named", Ms),
+    SyncNamedListScan => ("sync_named_list_scan", Ms),
+    SyncNamedScanTexIdx => ("sync_named_scan_tex_idx", Ms),
+    SyncNamedScanTables => ("sync_named_scan_tables", Ms),
+    SyncNamedScanBufs => ("sync_named_scan_bufs", Ms),
+    SyncNamedFrameNames => ("sync_named_frame_names", Ms),
+    SyncNamedScanHeld => ("sync_named_scan_held", Ms),
+    HeldRevalRecords => ("held_reval_records", Ms),
+    HeldRevalWords => ("held_reval_words", Ms),
+    HeldRevalBufs => ("held_reval_bufs", Ms),
+    HeldRevalRecordCount => ("held_reval_record_count", Count),
+    HeldRevalBytes => ("held_reval_bytes", Count),
+    HeldHashRecordDisagreements => ("held_hash_record_disagreements", Count),
+    HeldHashBufferDisagreements => ("held_hash_buffer_disagreements", Count),
+    SyncNamedEnsure => ("sync_named_ensure", Ms),
+    BakeHeldScanned => ("bake_held_scanned", Count),
+    BakeHeldSkipped => ("bake_held_skipped", Count),
+    BakeHeldRevalidated => ("bake_held_revalidated", Count),
+    BakeHeldChanged => ("bake_held_changed", Count),
+    BakeSkipMissed => ("bake_skip_missed", Count),
+    BakeHeldMissedSegs => ("bake_held_missed_segs", Count),
+    BakeHeldRace => ("bake_held_race", Count),
+    BakeHeldTwiceDiffers => ("bake_held_twice_differs", Count),
+    BakeHeldTwiceMissed => ("bake_held_twice_missed", Count),
+    BakeMemoHits => ("bake_memo_hits", Count),
+    BakeMemoMissed => ("bake_memo_missed", Count),
+    BakeScanFastBufs => ("bake_scan_fast_bufs", Count),
+    BakeScanRawViewHits => ("bake_scan_raw_view_hits", Count),
+    BakeScanFastMismatch => ("bake_scan_fast_mismatch", Count),
+    EnsureFastHits => ("ensure_fast_hits", Count),
+    EnsureFastNonVvie => ("ensure_fast_non_vvie", Count),
+    EnsureFastNegHits => ("ensure_fast_neg_hits", Count),
+    EnsureFastMismatch => ("ensure_fast_mismatch", Count),
+    MemoryTableFastBuilds => ("memory_table_fast_builds", Count),
+    MemoryTableFastReused => ("memory_table_fast_reused", Count),
+    MemoryTableFastMismatch => ("memory_table_fast_mismatch", Count),
+    NoteWrittenFastHits => ("note_written_fast_hits", Count),
+    NoteWrittenFastMismatch => ("note_written_fast_mismatch", Count),
+    ResourceRegistryHits => ("resource_registry_hits", Count),
+    ResourceRegistryMismatch => ("resource_registry_mismatch", Count),
+    DrainDeferredFastOps => ("drain_deferred_fast_ops", Count),
+    DrainDeferredFastSkipped => ("drain_deferred_fast_skipped", Count),
+    TwinFastHits => ("twin_fast_hits", Count),
+    TwinFastMismatch => ("twin_fast_mismatch", Count),
+    EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
+    SyncSnapshot => ("sync_snapshot", Ms),
+    SubmitPrepTitle => ("submit_segments", Ms),
     HoldList => ("hold_list", Ms),
     HoldMirror => ("hold_mirror", Ms),
     HoldFence => ("hold_fence", Ms),
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
+    HoldListTargets => ("hold_list_targets", Ms),
+    HoldListClearRtv => ("hold_list_clear_rtv", Ms),
+    HoldListClearDsv => ("hold_list_clear_dsv", Ms),
+    HoldListCopyResource => ("hold_list_copy_resource", Ms),
+    HoldListCopyRegion => ("hold_list_copy_region", Ms),
+    SubmitQueueDepth => ("submit_queue_depth", Count),
+    SubmitBusy => ("submit_busy", Ms),
+    SubmitEnqueue => ("submit_enqueue", Ms),
+    DrainDeferred => ("drain_deferred", Ms),
+    DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
+    SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
+    PipeOfflock => ("pipe_offlock", Ms),
+    PipeOfflocks => ("pipe_offlocks", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -80,15 +146,42 @@ metrics! {
     Executes => ("executes", Count),
     Prep => ("prep", Ms),
     Cmds => ("cmds", Count),
+    PrepDispatch => ("prep_dispatch", Ms),
+    PrepDispatches => ("prep_dispatches", Count),
+    PrepDraw => ("prep_draw", Ms),
+    PrepDraws => ("prep_draws", Count),
+    PrepOtherCmd => ("prep_other", Ms),
+    PrepOthers => ("prep_others", Count),
+    PrepForget => ("prep_forget", Ms),
+    PrepResolve => ("prep_resolve", Ms),
+    PrepTrace => ("prep_trace", Ms),
+    PrepRemirror => ("prep_remirror", Ms),
+    PrepTyped => ("prep_typed", Ms),
+    PrepTranslated => ("prep_translated", Ms),
+    PrepMemory => ("prep_memory", Ms),
+    PrepViewAddr => ("prep_view_addr", Ms),
+    GuestSlots => ("guest_slots", Count),
+    GuestFallback => ("guest_fallback", Count),
+    PrepPairs => ("prep_pairs", Ms),
+    PrepLocks => ("prep_locks", Ms),
+    PrepRootArgs => ("prep_root_args", Ms),
+    PrepRanges => ("prep_ranges", Ms),
+    PrepNoteWritten => ("prep_note_written", Ms),
+    NoteWrittenMemoMismatch => ("note_written_memo_mismatch", Count),
+    EntriesPageLiveMismatch => ("entries_page_live_mismatch", Count),
+    PrepMore => ("prep_more", Ms),
     Mirror => ("mirror", Ms),
     Mirrors => ("mirrors", Count),
     PoolLast => ("pool_last", Count),
     PoolSearch => ("pool_search", Count),
+    PoolMapSignatureCompared => ("pool_map_signature_compared", Count),
+    PoolMapSignatureMismatch => ("pool_map_signature_mismatch", Count),
     BufferFast => ("buffer_fast", Count),
     BufferRetained => ("buffer_retained", Count),
     TableClean => ("table_clean", Count),
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
+    TableEntriesScanned => ("table_entries_scanned", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
@@ -106,6 +199,17 @@ metrics! {
     MissDeadView => ("miss_dead_view", Count),
     MissUnregistered => ("miss_unregistered", Count),
     MirrorQuick => ("mirror_quick", Count),
+    QuickBufferCleanupCompared => ("quick_buffer_cleanup_compared", Count),
+    QuickBufferCleanupMismatch => ("quick_buffer_cleanup_mismatch", Count),
+    GuestMatch => ("guest_match", Count),
+    GuestMismatch => ("guest_mismatch", Count),
+    GuestGpuDiffers => ("guest_gpu_differs", Count),
+    GuestSizeDiffers => ("guest_size_differs", Count),
+    GuestCpuPending => ("guest_cpu_pending", Count),
+    GuestPendingDead => ("guest_pending_dead", Count),
+    GuestPendingUnregistered => ("guest_pending_unregistered", Count),
+    GuestPendingDeferred => ("guest_pending_deferred", Count),
+    GuestPendingNever => ("guest_pending_never", Count),
     RecordLoads => ("record_loads", Count),
     RegionQueries => ("region_queries", Count),
     CacheWorking => ("cache_working", Count),
@@ -124,6 +228,8 @@ metrics! {
     TexbufMade => ("texbuf_made", Count),
     TexbufCached => ("texbuf_cached", Count),
     EntrySame => ("entry_same", Count),
+    EntryCacheHits => ("entry_cache_hits", Count),
+    EntryCacheMissed => ("entry_cache_missed", Count),
     SetCommits => ("set_commits", Count),
     SetAdds => ("set_adds", Count),
     SetRemoves => ("set_removes", Count),
@@ -155,6 +261,49 @@ metrics! {
     PassesBlit => ("passes_blit", Count),
     PassesClear => ("passes_clear", Count),
     Dispatches => ("dispatches", Count),
+    BarrierCalls => ("barrier_calls", Count),
+    BarrierCallsKept => ("barrier_calls_kept", Count),
+    BarrierTransitionCalls => ("barrier_transition_calls", Count),
+    BarrierTransition => ("barrier_transition", Count),
+    BarrierTransitionKept => ("barrier_transition_kept", Count),
+    BarrierAliasingCalls => ("barrier_aliasing_calls", Count),
+    BarrierAliasing => ("barrier_aliasing", Count),
+    BarrierAliasingKept => ("barrier_aliasing_kept", Count),
+    BarrierUavCalls => ("barrier_uav_calls", Count),
+    BarrierUav => ("barrier_uav", Count),
+    BarrierUavKept => ("barrier_uav_kept", Count),
+    BarrierOtherCalls => ("barrier_other_calls", Count),
+    BarrierOther => ("barrier_other", Count),
+    BarrierOtherKept => ("barrier_other_kept", Count),
+    BarrierEnhancedCalls => ("barrier_enhanced_calls", Count),
+    BarrierSyncCalls => ("barrier_sync_calls", Count),
+    BarrierMarkersRecorded => ("barrier_markers_recorded", Count),
+    BarrierMarkersSubmitted => ("barrier_markers_submitted", Count),
+    ComputeDispatches => ("compute_dispatches", Count),
+    ComputeBarriersTitle => ("compute_barriers_title", Count),
+    ComputeBarriersList => ("compute_barriers_list", Count),
+    ComputeBarriersSynthetic => ("compute_barriers_synthetic", Count),
+    ComputeHazardRaw => ("compute_hazard_barriers_raw", Count),
+    ComputeHazardWaw => ("compute_hazard_barriers_waw", Count),
+    ComputeHazardWar => ("compute_hazard_barriers_war", Count),
+    ComputeHazardExact => ("compute_hazard_barriers_exact", Count),
+    ComputeHazardConservative => ("compute_hazard_barriers_conservative", Count),
+    ComputeHazardWholeBuffer => ("compute_hazard_barriers_whole_buffer", Count),
+    ComputeHazardHeapUnknown => ("compute_hazard_barriers_heap_unknown", Count),
+    ComputeHazardAllWrites => ("compute_hazard_barriers_all_writes", Count),
+    ComputeHazardRawBindless => ("compute_hazard_barriers_raw_bindless", Count),
+    ComputeHazardCoveredSynthetic => ("compute_hazard_barriers_covered_synthetic", Count),
+    ComputeHazardCoveredTitle => ("compute_hazard_barriers_covered_title", Count),
+    ComputeHazardSamePipeline => ("compute_hazard_barriers_same_pipeline", Count),
+    ComputeHazardIdentical => ("compute_hazard_barriers_identical", Count),
+    ComputeHazardPartial => ("compute_hazard_barriers_partial", Count),
+    ComputeHazardBarriersDropped => ("compute_hazard_barriers_dropped", Count),
+    ComputeBarriersSkippable => ("compute_barriers_skippable", Count),
+    ComputeBarriersFull => ("compute_barriers_full", Count),
+    ComputeBarriersBuffers => ("compute_barriers_buffers", Count),
+    ComputeBarriersVerifyDiff => ("compute_barriers_verify_diff", Count),
+    ComputeBarrierPassBoundaries => ("compute_barrier_pass_boundaries", Count),
+    RenderBarrierPassBoundaries => ("render_barrier_pass_boundaries", Count),
     Draws => ("draws", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
@@ -184,27 +333,8 @@ metrics! {
     MemoryTables => ("memory_tables", Count),
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),
-    FrameCpuLead => ("frame_cpu_lead", Count),
-    FrameAdmitted => ("frame_admitted", Count),
-    FrameRetired => ("frame_retired", Count),
-    FrameAdmissionFull => ("frame_admission_full", Count),
-    FrameAdmission => ("frame_admission", Ms),
-    FrameInputSamples => ("frame_input_samples", Count),
-    FrameInputToPresent => ("input_to_cpu_present", Ms),
-    PacketPrep => ("packet_prep", Ms),
-    PacketCommands => ("packet_commands", Count),
-    // #745 C4.1: Metal's allocated memory at the frame's largest commit, and the CPU copies to
-    // and from private render targets (`BAREMETAL_PRIVATE_TARGETS`), which wait for a blit.
-    AllocMib => ("alloc_mib", Count),
-    PrivateStage => ("private_stage", Ms),
-    PrivateStages => ("private_stages", Count),
-    // #745 C5.1: compute passes encoded on a second queue (`BAREMETAL_SIDE_QUEUE`).
-    SidePasses => ("side_passes", Count),
-    // #745 C1.2: render pass boundaries between draws on the same texture levels through
-    // different view objects (one pass with `BAREMETAL_MERGE_SAME_TARGETS=1`), and render passes
-    // on the targets of the render pass before them with other passes between.
-    RpSameSubresource => ("rp_same_subresource", Count),
-    RpRepeatTargets => ("rp_repeat_targets", Count),
+    CopyBack => ("copy_back", Ms),
+    CopyBackBytes => ("copy_back_bytes", Count),
 }
 
 impl Metric {
@@ -273,6 +403,11 @@ impl fmt::Display for Snapshot {
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,
             }
+        }
+        let full = self.values[Metric::ComputeBarriersFull as usize];
+        let dispatches = self.values[Metric::Dispatches as usize];
+        if dispatches > 0 {
+            write!(f, " compute_barriers_full_pct={:.2}", 100.0 * full as f64 / dispatches as f64)?;
         }
         write!(f, " gpu_span={:.1}", self.gpu_span as f64 / 1_000_000.0)
     }
@@ -380,11 +515,12 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
 
-/// Called immediately before the TITLE guard unlocks.
-pub fn lock_released(timing: LockTiming, kind: Metric) {
+/// Called immediately before the TITLE guard unlocks. `drained` nanoseconds of the hold were
+/// billed to their own counters, so `kind` does not get them.
+pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     let ns = nanos(timing.held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
-    TOTAL.add(kind, ns);
+    TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
 }
 
@@ -591,6 +727,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_compute_barrier_fraction_uses_the_existing_dispatch_count() {
+        let counters = Counters::new();
+        counters.add(Metric::Dispatches, 8);
+        counters.add(Metric::ComputeDispatches, 4);
+        counters.add(Metric::ComputeBarriersFull, 1);
+        counters.add(Metric::ComputeBarriersBuffers, 2);
+        assert!(counters.snapshot().to_string().contains(" compute_barriers_full_pct=12.50 "));
+    }
+
+    #[test]
     fn report_tags_the_completed_phase_and_excludes_intervals_that_overlap_warmup() {
         let started = Instant::now();
         let snapshot = Counters::new().snapshot();
@@ -693,6 +839,18 @@ mod tests {
     }
 
     #[test]
+    fn baseline_counters_sum_and_print_in_their_units() {
+        let counters = Counters::new();
+        counters.add(Metric::CopyBack, 1_000_000);
+        counters.add(Metric::CopyBack, 200_000);
+        counters.add(Metric::CopyBackBytes, 65_536);
+        counters.add(Metric::CopyBackBytes, 4096);
+        let line = counters.snapshot().to_string();
+        let expected = " copy_back=1.2 copy_back_bytes=69632 ";
+        assert!(line.contains(expected), "{line}");
+    }
+
+    #[test]
     fn idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own() {
         // [commit, start, end] in seconds, out of order as completion handlers report them.
         let mut cbs = [
@@ -725,14 +883,17 @@ mod tests {
             Args,
             MoreRecords,
             Texbuf,
+            CopyBack,
         ];
         for metric in timed {
             assert!(Timer::new(metric).started().is_none());
         }
+        count(CopyBackBytes, 4096);
         let table = Timer::counted(MemoryTable, MemoryTables);
         assert!(table.started().is_none());
         drop(table);
-        for metric in timed.into_iter().chain([MemoryTable, MemoryTables]) {
+        let counted = [MemoryTable, MemoryTables, CopyBackBytes];
+        for metric in timed.into_iter().chain(counted) {
             assert_eq!(TOTAL.values[metric as usize].load(Relaxed), 0);
         }
     }

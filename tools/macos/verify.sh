@@ -6,8 +6,8 @@
 #
 #   quick  the test suites: hle/loader/app, shader, baremetal-rt, baremetal-metal and
 #          baremetal-gpu (all native arm64 on a Mac)
-#   full   quick + cargo xtask policy + the CI clippy gates: macOS target (with the allow list
-#          in tools/macos/clippy-allow.txt, which may only shrink) and Windows target (default)
+#   full   quick + cargo xtask policy + the CI clippy gate: macOS target (with the allow list
+#          in tools/macos/clippy-allow.txt, which may only shrink)
 #          In full mode the metal and gpu suites run with BAREMETAL_REQUIRE_GPU=1, so a missing
 #          Metal Shader Converter fails them instead of skipping silently.
 #
@@ -44,13 +44,8 @@ echo "== native baremetal verification gate ($GATE) =="
 # Converter; without its dylib they fail with an indirect panic that looks
 # like a GPU bug, so fail fast on the prerequisite first on a Mac (#379).
 # (GPTK's bundled copy of the dylib is not a substitute for Apple's.)
-MSC="${BAREMETAL_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}"
-if [ "$(uname)" = "Darwin" ] && [ ! -f "$MSC" ]; then
-    echo "FAIL: no Metal Shader Converter at $MSC"
-    echo "install Apple's Metal Shader Converter (https://developer.apple.com/metal/metal-shader-converter/)"
-    echo "or set BAREMETAL_MSC_DYLIB to its libmetalirconverter.dylib"
-    exit 1
-fi
+. tools/macos/prereqs.sh
+if [ "$(uname)" = "Darwin" ]; then msc_require; fi
 
 # One test thread for suite-hle and suite-gpu: their tests share process-wide
 # memory state, and running them in parallel segfaults (#148).
@@ -76,10 +71,8 @@ run_gate "suite-gpu" sh -c \
 if [ "$GATE" = "full" ]; then
     run_gate "policy" sh -c \
         "$RUNNER cargo xtask policy"
-    # The same script and allow list as the macOS step of the CI "Clippy (Windows target)" job.
+    # The same script and allow list as the macOS clippy step of the CI "macOS compilation, Clippy and tests" job.
     run_gate "clippy-mac" sh -c "$RUNNER sh tools/macos/clippy-macos.sh"
-    run_gate "clippy-win" sh -c \
-        "$RUNNER cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings"
 fi
 
 echo "== gate $([ $fail -eq 0 ] && echo PASSED || echo FAILED) =="

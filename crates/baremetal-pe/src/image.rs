@@ -459,27 +459,6 @@ mod tests {
     include!("../tests/fixtures/image.rs");
 
     #[test]
-    #[cfg(windows)]
-    fn parses_own_test_binary() {
-        let data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let info = ImageInfo::parse(&data).unwrap();
-        assert_eq!(info.machine, MACHINE_AMD64);
-        assert!(!info.is_dll());
-        assert!(info.entry_rva != 0);
-        assert!(info.has_exception_table, "x64 images always carry .pdata");
-        assert!(info.sections.iter().any(|s| s.name.starts_with(".text")));
-        let kernel32 = info
-            .imports
-            .iter()
-            .find(|m| m.dll.eq_ignore_ascii_case("kernel32.dll"))
-            .expect("Rust std imports kernel32");
-        assert!(kernel32.entries.iter().all(|e| e.iat_slot_rva != 0));
-        // Rust std uses static TLS, so a TLS directory must be present (its
-        // callback array may legitimately be empty).
-        assert!(info.tls.is_some());
-    }
-
-    #[test]
     fn rva_to_file_offset_maps_entry_point() {
         let data = test_executable();
         let info = ImageInfo::parse(&data).unwrap();

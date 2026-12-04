@@ -13,7 +13,7 @@ use baremetal_formats::texture::Swizzle;
 use baremetal_metal::mem::{Alias, page_size};
 
 /// A pool of `pages` pages in the title's pool table, under `id` ([`super::take_pool_id`]).
-fn pool(id: usize, pages: usize) -> Option<Pool> {
+pub(super) fn pool(id: usize, pages: usize) -> Option<Pool> {
     super::take_pool_id(id);
     // Needs a device; the title is made on first use.
     with_title(|_| ())?;
@@ -45,12 +45,12 @@ fn pool(id: usize, pages: usize) -> Option<Pool> {
 }
 
 /// What `x`, `y` hold in mip `mip` of the test texture.
-fn texel(mip: u32, x: u32, y: u32) -> [u8; 4] {
+pub(super) fn texel(mip: u32, x: u32, y: u32) -> [u8; 4] {
     [x as u8, y as u8, mip as u8 * 40, 255]
 }
 
 /// Tiles a texture's mips into `pool` memory at `at`, texel by `texel`.
-fn tile(pool: &Pool, at: usize, layout: &baremetal_formats::texture::Layout) {
+pub(super) fn tile(pool: &Pool, at: usize, layout: &baremetal_formats::texture::Layout) {
     let mut bytes = vec![0u8; layout.size as usize];
     for mip in 0..layout.mips.len() as u32 {
         let m = &layout.mips[mip as usize];
@@ -64,7 +64,7 @@ fn tile(pool: &Pool, at: usize, layout: &baremetal_formats::texture::Layout) {
     pool.write(at, &bytes);
 }
 
-fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
+pub(super) fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
     with_title(|t| {
         let tex = t.texture_of(key).or_else(|| t.host.texture_at(key)).expect("a host texture");
         let mut out = vec![0u8; w * h * 4];
@@ -1653,7 +1653,7 @@ fn check_present_planes(
     let frames = if single.is_none() { 3 } else { 1 };
     for _ in 0..frames {
         let planes = match single { Some(0) => vec![bottom], Some(1) => vec![top], _ => vec![bottom, top] };
-        glue::present(q, &planes, 0);
+        glue::present(q, &planes);
     }
     glue::queue_signal(q, done, 1);
     assert_eq!(glue::frames_presented(), before, "present bypassed the wait and clears");
@@ -3624,13 +3624,10 @@ fn the_least_recently_used_textures_go_first_until_the_excess_is_freed() {
 fn the_texture_budget_is_off_unless_set() {
     use crate::native::textures::{MIN_TEXTURE_BUDGET, suggested_texture_budget, texture_budget};
     const MIB: u64 = 1 << 20;
-    assert_eq!(texture_budget(None, 4096 * MIB), 0, "off by default");
-    assert_eq!(texture_budget(Some("2048"), 4096 * MIB), 2048 * MIB);
-    assert_eq!(texture_budget(Some("0"), 4096 * MIB), 0, "0: no budget");
-    assert_eq!(texture_budget(Some("lots"), 4096 * MIB), 0, "invalid: no budget");
-    assert_eq!(texture_budget(Some("17592186044416"), 4096 * MIB), 0, "overflow: no budget");
-    assert_eq!(texture_budget(Some("auto"), 4096 * MIB), 3072 * MIB);
-    assert_eq!(texture_budget(Some("auto"), 2048 * MIB), 2048 * MIB);
+    assert_eq!(texture_budget(None), 0, "off by default");
+    assert_eq!(texture_budget(Some("2048")), 2048 * MIB);
+    assert_eq!(texture_budget(Some("0")), 0, "0: no budget");
+    assert_eq!(texture_budget(Some("lots")), 0, "not a number: no budget");
     // An M4 with 16 GB, Series S (#8).
     assert_eq!(suggested_texture_budget(12124 * MIB, 7776 * MIB), 4348 * MIB);
     // Series X on the same Mac: the title alone is past the working set.
@@ -4501,6 +4498,174 @@ fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
     drop(views);
 }
 
+/// `BAREMETAL_ENSURE_MEMO=1`: an entry the full pass left shown and uploaded is answered from
+/// its memo; a rewritten record, a texture registered again at its key, or 16 submissions send it
+/// through the full pass again, which ends with it shown.
+#[test]
+fn the_ensure_memo_answers_an_unchanged_entry_and_gives_way_to_each_change() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    t.sync_textures();
+    assert_eq!(t.uploads_of(key), 1);
+    let hits = |t: &mut Title<baremetal_metal::metal::Metal>| t.ensure_sources_in(&heap, &[0], "test", 1, crate::native::textures::bake::Work::Draws, Some(false)).memo_hits;
+    assert_eq!(hits(&mut t), 0, "the first pass is a full one");
+    assert_eq!(hits(&mut t), 1, "the second is answered by the memo");
+    let entry = t.host.entry_record(&heap, 0);
+    // The same view of the first mip only: another record, the same texture.
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5], view[7]) = (words[8], 4, 1, 1);
+    (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, at);
+    assert_ne!(t.host.entry_record(&heap, 0), entry, "a new record at the entry");
+    assert_eq!(hits(&mut t), 0, "a rewritten record");
+    assert_eq!(heap.shows_at(0), Some(key));
+    assert_eq!(hits(&mut t), 1);
+    let replacement = t.host.texture(&t.info_of(key).unwrap().desc().unwrap()).unwrap();
+    t.host.register_texture(key, &replacement);
+    assert_eq!(hits(&mut t), 0, "the texture registered again");
+    assert_eq!(heap.shows_at(0), Some(key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 0, Some(key)).1, "mir=ok");
+    assert_eq!(hits(&mut t), 1);
+    t.sync_serial += 16;
+    assert_eq!(hits(&mut t), 0, "16 submissions on");
+    assert!(t.heap_read_lately(key));
+    assert_eq!(hits(&mut t), 1);
+    drop(views);
+}
+
+/// `BAREMETAL_BAKE_HELD_ONCE=1`: a held segment already scanned is not read again, and its
+/// indices are still found.
+#[test]
+fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
+    use super::super::textures::bake::{HeapDrawScan, HeldHashMode};
+    use crate::native::list::{Binding, NativeList, View as ListView};
+    use crate::hold::Item;
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 8).unwrap();
+    let mut cb = [0u8; 16];
+    cb[..4].copy_from_slice(&3u32.to_le_bytes());
+    pool.write(0xc000, &cb);
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "held_once".into(),
+        heap: true,
+        views: vec![(0, ListView::Cbv)],
+        ..Default::default()
+    })));
+    list.set_graphics_root_view(0, pool.va(0xc000));
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+    let scan_once = |t: &mut Title<baremetal_metal::metal::Metal>| {
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+        scan.found().0
+    };
+    let scanned_at = |t: &Title<baremetal_metal::metal::Metal>| t.held_scanned.values().map(|e| e.1).collect::<Vec<_>>();
+    assert_eq!(scan_once(&mut t), [3]);
+    let at_first = scanned_at(&t);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [3], "the same indices");
+    assert_eq!(scanned_at(&t), at_first, "not scanned again");
+    t.sync_serial += 63;
+    assert_eq!(scan_once(&mut t), [3]);
+    assert_ne!(scanned_at(&t), at_first, "scanned again once 64 submissions old");
+    // A rewrite of the constant buffer the segment reads is noticed: rescanned, new index found.
+    let at_second = scanned_at(&t);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [3]);
+    assert_eq!(scanned_at(&t), at_second, "untouched: not scanned again");
+    cb[..4].copy_from_slice(&5u32.to_le_bytes());
+    pool.write(0xc000, &cb);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [5], "the new index");
+    assert_ne!(scanned_at(&t), at_second, "rewritten: scanned again");
+    drop(views);
+}
+
+#[test]
+fn held_wide_hash_revalidates_table_records_and_buffers() {
+    use crate::hold::Item;
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::{Binding, View as ListView};
+    use crate::native::memory::PoolTable;
+    use crate::native::textures::bake::{HeapDrawScan, HeldHashMode};
+    use std::{rc::Rc, sync::Arc};
+
+    for mode in [HeldHashMode::Legacy, HeldHashMode::Wide, HeldHashMode::Verify] {
+        let memory = Arc::new(PoolTable::default());
+        let mut bytes = [0u32; 1024];
+        bytes[1023] = 3;
+        let data = bytes.as_mut_ptr();
+        let va = 0x10000;
+        let pool = PoolInfo { id: 1, base: data as usize, len: size_of_val(&bytes), memory_entry: None };
+        memory.mapped(va, pool.len, &pool, 0);
+        let mut t = Title::new(Recording::default(), memory.clone());
+        let mut views = [0u32; 8 * 8];
+        let records = views.as_mut_ptr();
+        let heap = t.host.heap(HeapKind::Resource, records as u64, 8).unwrap();
+
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            heap: true,
+            views: vec![(1, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_view(1, va as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+
+        let scan = |t: &mut Title<Recording>| {
+            t.sync_serial += 1;
+            let mut scan = HeapDrawScan::new(memory.clone());
+            t.scan_held_in(&mut scan, Some(false), None, mode);
+            (scan.found().0, t.held_scanned.values().next().unwrap().1)
+        };
+        assert_eq!(scan(&mut t), (vec![3], 1));
+        assert_eq!(scan(&mut t), (vec![3], 1), "unchanged: cache hit");
+        // SAFETY: the array is still live, and the preceding scan has finished reading it.
+        unsafe { data.add(1023).write(4) };
+        assert_eq!(scan(&mut t), (vec![4], 3), "last dword changed");
+        // SAFETY: the last record's generation is the third dword of its eight-dword slot.
+        unsafe { records.add(7 * 8 + 2).write(1) };
+        assert_eq!(scan(&mut t), (vec![4], 4), "a changed record invalidates the scan");
+        assert_eq!(scan(&mut t), (vec![4], 4), "new dependencies are cached");
+    }
+}
+
 /// `BAREMETAL_PLACED_SHARE=1`: a placed BC7 sRGB view over the memory of a BC7 object the GPU wrote
 /// (an encoder's result copied in) shows the object's host texture, whichever came first; title
 /// memory there never holds the GPU's result.
@@ -5156,58 +5321,248 @@ fn the_heir_of_a_gpu_written_copy_keeps_it() {
     });
 }
 
-/// `BAREMETAL_TARGETS_IN_TITLE` (#500, #8): a single-level 2D colour render target is made over its
-/// own title memory, so the host keeps no copy of it, and what lands in the host texture is in
-/// that memory, rows a linear pitch apart.
 #[test]
-fn a_render_target_is_made_over_its_title_memory() {
-    use super::super::textures::switch;
-    let Some(pool) = pool(9170, 8) else { return };
-    let _on = switch::force(switch::TARGETS_IN_TITLE);
-    let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::SW_64KB_D.0, 1);
-    let key = res as usize;
-    let (made, in_title, copies) = with_title(|t| {
-        let before = t.copy_bytes();
-        let made = t.realize(key);
-        (made, t.in_title(key), t.copy_bytes() - before)
-    })
-    .unwrap();
-    assert!(made && in_title, "made over its title memory");
-    assert_eq!(copies, 0, "no host copy counted");
-    let texels: Vec<u8> = (0..64 * 32 * 4).map(|i| (i % 251) as u8).collect();
-    with_title(|t| {
-        let tex = t.texture_of(key).expect("a host texture");
-        t.host.backend.upload_texture(&tex, 0, 0, &texels, 64 * 4, texels.len());
-    });
-    let pitch = with_title(|t| t.title_pitch(key)).unwrap().expect("a pitch");
-    for y in [0usize, 1, 31] {
-        assert_eq!(pool.read::<u8>(y * pitch, 64 * 4), texels[y * 256..(y + 1) * 256], "row {y}");
+fn bake_scan_fast_and_ensure_fast_match_legacy() {
+    use super::super::textures::bake::{FastMode, HeapDrawScan, Work};
+    use crate::descriptor::View;
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem, StageTextureIndex};
+    use baremetal_backend::resources::{
+        Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream,
+    };
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    let key_tex = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let res_tex = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_tex = crate::resource::texture_desc(res_tex).unwrap();
+    placed_srv(pool.va(0), &words_tex, at + 40 * 32);
+
+    // Slot 41: a Constant buffer view (non-texture record).
+    crate::descriptor::record(at + 41 * 32, View::Constant(pool.va(0xc000), 256));
+    // Slot 42: a registered non-texture buffer Shader view.
+    let buf_key = at as usize ^ 0x4411;
+    t.host.register_buffer(buf_key, pool.va(0xd000), 256);
+    crate::descriptor::record(at + 42 * 32, View::Shader(buf_key, None));
+
+    // CBV + multi-slot StageTextureIndex naming 40, 41, 42, 43 (43 is empty/unrecorded).
+    let mut cb_bytes = [0u8; 256];
+    cb_bytes[0x10..0x14].copy_from_slice(&40u32.to_le_bytes());
+    cb_bytes[0x14..0x18].copy_from_slice(&41u32.to_le_bytes());
+    cb_bytes[0x18..0x1c].copy_from_slice(&42u32.to_le_bytes());
+    cb_bytes[0x1c..0x20].copy_from_slice(&43u32.to_le_bytes());
+    pool.write(0xc000, &cb_bytes);
+    let mut tbl_bytes = [0u8; 256];
+    tbl_bytes[0..4].copy_from_slice(&40u32.to_le_bytes());
+    tbl_bytes[16..20].copy_from_slice(&42u32.to_le_bytes());
+    pool.write(0xd000, &tbl_bytes);
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_root_table(0, &heap, 0);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "bake_fast_test".into(),
+        heap: true,
+        texture_indices: vec![StageTextureIndex {
+            base_view: None,
+            stride: 16,
+            wide: false,
+            table: 0,
+            entry: 42,
+            constants: 1,
+            dword: 0,
+            mask: !3,
+            byte_offset: 0,
+        }],
+        ps_heap_access: Some(StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            bounded: vec![StageHeapElem::Table { slot: 0, offset: 41, writes: false }],
+        }),
+        ..Default::default()
+    })));
+    list.set_graphics_root_constants(1, &[0]);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    let mut legacy = HeapDrawScan::new_fast(t.host.memory(), false);
+    legacy.visit_native_list(&t, &list);
+    let mut fast = HeapDrawScan::new_fast(t.host.memory(), true);
+    fast.visit_native_list(&t, &list);
+    assert_eq!(fast.found_sorted_by_work(), legacy.found_sorted_by_work());
+
+    let idx_list = vec![40, 41, 42, 43];
+    let s1 = t.ensure_sources_with_fast(&heap, &idx_list, "test", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s1.textures, 1);
+    assert_eq!(s1.memo_hits, 0);
+    // Second call hits dense positive + negative caches.
+    t.unloaded.clear();
+    if let Some(tr) = t.textures.get_mut(&key_tex) {
+        tr.uploads = 1;
     }
-    with_title(|t| {
-        t.host.release_resource(key);
-        t.texture_released(key);
-    });
+    let s2 = t.ensure_sources_with_fast(&heap, &idx_list, "test", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s2.textures, 1);
+    assert_eq!(s2.memo_hits, 0);
+    let s3 = t.ensure_sources_with_fast(&heap, &idx_list, "test", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s3.textures, 1);
+    assert_eq!(s3.memo_hits, 1);
+
+    // Replacing slot 41 with a texture invalidates NonTextureRecord automatically because record changes.
+    placed_srv(pool.va(0), &words_tex, at + 41 * 32);
+    let s4 = t.ensure_sources_with_fast(&heap, &idx_list, "test", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s4.textures, 2);
+
+    drop(views);
 }
 
-/// Without the switch, and with it for a target the host cannot show over memory (levels below
-/// the top), the render target keeps its own host texture.
 #[test]
-fn a_render_target_keeps_its_copy_without_the_switch_or_with_levels() {
-    use super::super::textures::switch;
-    let Some(pool) = pool(9171, 8) else { return };
-    let off = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::SW_64KB_D.0, 1);
-    with_title(|t| {
-        assert!(t.realize(off as usize));
-        assert!(!t.in_title(off as usize), "off by default");
-        t.host.release_resource(off as usize);
-        t.texture_released(off as usize);
-    });
-    let _on = switch::force(switch::TARGETS_IN_TITLE);
-    let mips = crate::resource::test_texture_at(pool.va(65536), (64, 32), 4, 28, Swizzle::SW_64KB_D.0, 1);
-    with_title(|t| {
-        assert!(t.realize(mips as usize));
-        assert!(!t.in_title(mips as usize), "a mip chain keeps its copy");
-        t.host.release_resource(mips as usize);
-        t.texture_released(mips as usize);
-    });
+fn guest_vsharp_decoded_in_bake_scan_and_skipped_in_ensure() {
+    use super::super::textures::bake::{FastMode, HeapDrawScan, Work};
+    use crate::descriptor::{View, record_with_guest};
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};
+    use baremetal_backend::resources::{
+        Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream,
+    };
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.host.set_guest_mode_on_for_tests();
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    let key_tex = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let res_tex = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_tex = crate::resource::texture_desc(res_tex).unwrap();
+    placed_srv(pool.va(0), &words_tex, at + 10 * 32);
+
+    // Slot 11: guest-backed buffer SRV (`record_with_guest` writes valid V# check word in bytes 12..32).
+    let buf_key = at as usize ^ 0x5511;
+    t.host.register_buffer(buf_key, pool.va(0xe000), 256);
+    record_with_guest(at + 11 * 32, View::Shader(buf_key, None), true);
+    let mut param_bytes = [0u8; 256];
+    param_bytes[0..4].copy_from_slice(&10u32.to_le_bytes());
+    pool.write(0xe000, &param_bytes);
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_root_table(0, &heap, 0);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "guest_vsharp_bake_test".into(),
+        heap: true,
+        table_entries: vec![(0, 16)],
+        ps_heap_access: Some(StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            bounded: vec![StageHeapElem::Table { slot: 0, offset: 11, writes: false }],
+        }),
+        ..Default::default()
+    })));
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    // Guest V# parameter buffer is decoded directly during fast scan and yields texture slot 10.
+    let mut fast = HeapDrawScan::new_fast(t.host.memory(), true);
+    fast.visit_native_list(&t, &list);
+    let found = fast.found_sorted_by_work();
+    assert_eq!(found[0].len(), 1);
+    assert!(found[0][0].1.contains(&10));
+
+    // resources_named_from_tables skips the guest V# buffer and keeps the placed texture key.
+    let named = t.host.resources_named(std::iter::once(&list));
+    assert!(named.contains(&key_tex));
+    assert!(!named.contains(&buf_key));
+
+    // ensure_sources_with_fast ensures slot 10 and caches/skips guest slot 11 cleanly.
+    let s1 = t.ensure_sources_with_fast(&heap, &[10, 11], "guest_test", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s1.textures, 1);
+    let s2 = t.ensure_sources_with_fast(&heap, &[10, 11], "guest_test", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s2.textures, 1);
+
+    // The same span bound first without and then with slot 11 as an sbuf: the second draw scans
+    // only the newly set offset, and still finds index 10 through it.
+    let binding = |name: &str, bounded| {
+        Rc::new(Binding {
+            name: name.into(),
+            heap: true,
+            table_entries: vec![(0, 16)],
+            ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+            ..Default::default()
+        })
+    };
+    let mut two = NativeList::default();
+    two.set_heaps(Some(&heap), None);
+    two.set_graphics_root_table(0, &heap, 0);
+    two.set_graphics_pipeline(&pso, Topology::Triangles);
+    two.set_graphics_binding(Some(binding("guest_no_sbuf", vec![])));
+    two.draw_instanced(3, 1, 0, 0).unwrap();
+    let mut only_first = HeapDrawScan::new_fast(t.host.memory(), true);
+    only_first.visit_native_list(&t, &two);
+    assert!(only_first.found_sorted_by_work()[0].iter().all(|(_, ix)| !ix.contains(&10)));
+    two.set_graphics_binding(Some(binding(
+        "guest_sbuf",
+        vec![StageHeapElem::Table { slot: 0, offset: 11, writes: false }],
+    )));
+    two.draw_instanced(3, 1, 0, 0).unwrap();
+    let mut both = HeapDrawScan::new_fast(t.host.memory(), true);
+    both.visit_native_list(&t, &two);
+    assert!(both.found_sorted_by_work()[0].iter().any(|(_, ix)| ix.contains(&10)));
+    drop(views);
+}
+
+#[test]
+fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let k1 = budget_texture(&mut t, &pool, 0, 0, 0x33);
+    let k2 = budget_texture(&mut t, &pool, 0x10000, 0, 0x44);
+    let jobs = t.jobs(vec![k1, k2]);
+    let prepared = crate::native::textures::prepare(&jobs);
+    let pending = t.begin_sync_apply(prepared);
+    assert!(pending.has_uploads());
+    assert!(t.upload_in_flight);
+    t.pump();
+    crate::native::textures::execute_sync_uploads(&pending);
+    t.finish_sync_apply(pending);
+    assert!(!t.upload_in_flight);
+    assert_eq!(t.uploads_of(k1), 1);
+    assert_eq!(t.uploads_of(k2), 1);
 }

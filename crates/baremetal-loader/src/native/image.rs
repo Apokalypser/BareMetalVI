@@ -13,7 +13,7 @@ use baremetal_pe::layout::{self, dir};
 use baremetal_pe::{ExportInfo, ImageInfo, ImportSymbol};
 use baremetal_platform::mem::{self, Protect};
 
-use super::seh;
+use super::{load_time, seh};
 
 struct MappedMeta {
     base: usize,
@@ -127,7 +127,8 @@ impl NativeImage {
             len,
             info,
         };
-        if let Err(err) = image.copy_sections(bytes).and_then(|()| image.relocate(bytes)) {
+        let sections = load_time::TOTALS.timed(load_time::SECTIONS, || image.copy_sections(bytes));
+        if let Err(err) = sections.and_then(|()| image.relocate(bytes)) {
             // SAFETY: fresh mapping not yet exposed to unwind tables or title code.
             let _ = unsafe { mem::release(image.base as *mut u8, image.len) };
             return Err(err);

@@ -133,11 +133,6 @@ struct HomeView: View {
             }
             .padding(.top, 20)
 
-            if model.needsRepository {
-                RepositorySetupView()
-                    .padding(.top, 22)
-            }
-
             if model.needsGameFolder {
                 if let message = model.gameFolderMessage {
                     Label(message, systemImage: "exclamationmark.triangle.fill")
@@ -145,7 +140,7 @@ struct HomeView: View {
                         .foregroundStyle(theme.inkPrimary)
                         .padding(.top, 22)
                 }
-            } else if !model.needsRepository {
+            } else {
                 buildLine
                     .padding(.top, 22)
             }

@@ -204,7 +204,7 @@ pub mod arm64 {
         }
     }
 
-    /// `DebugBreak()`: `EXCEPTION_BREAKPOINT` from the caller's context, as the Rosetta host raises it (a
+    /// `DebugBreak()`: `EXCEPTION_BREAKPOINT` from the caller's context, as Windows raises it (a
     /// handler that continues resumes after the call; see `debug_break_address` in the loader).
     ///
     /// # Safety
@@ -391,7 +391,7 @@ pub mod arm64 {
     }
 
     /// The imports of a title image as `baremetal_rt::Host::load` takes them: each (DLL, name) resolved as
-    /// the Rosetta host's binder does (`HleResolver`: our registry, then the POSIX host), bound to the
+    /// the loader's `HleResolver` does (our registry, then the POSIX host), bound to the
     /// function's address and its signature string. With the names nobody serves, as `dll!name`. Imports
     /// by ordinal are reported unserved (the runtime binds by name).
     pub fn rt_imports<'a>(
@@ -442,6 +442,8 @@ pub mod arm64 {
         };
         match policy {
             baremetal_loader::UnimplementedPolicy::ReturnZero => {
+                baremetal_core::trace_counters::UNIMPLEMENTED_ZEROS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if calls == 1 {
                     tracing::warn!(import = %name, "unimplemented import called, returning 0");
                 }
@@ -455,7 +457,7 @@ pub mod arm64 {
         }
     }
 
-    /// Fills every IAT slot of `image` (delay-load slots too), as the Rosetta host's `bind_imports` does:
+    /// Fills every IAT slot of `image` (delay-load slots too), as the Windows loader does:
     /// what `resolver` serves gets the runtime's thunk for it (our functions, by their signatures; a title
     /// DLL's export is the lifted function's own address), and what it cannot, by name or by ordinal, a
     /// thunk that logs and acts on `policy` (`ReturnZero`: `rax = 0`; `Trap`: abort). Needs the runtime
@@ -518,10 +520,10 @@ pub mod arm64 {
 
     /// Entry points for host functions the title calls through pointers it was handed (the methods of a
     /// COM object), one per target in the same order. Same thunks as everywhere else.
-    pub fn host_callbacks(targets: &[usize]) -> std::io::Result<Vec<usize>> {
+    pub fn host_callbacks(targets: &[(usize, bool)]) -> std::io::Result<Vec<usize>> {
         targets
             .iter()
-            .map(|&target| {
+            .map(|&(target, _)| {
                 stub_for(target)
                     .ok_or_else(|| std::io::Error::other("no import thunk for a method"))
             })
@@ -677,6 +679,25 @@ pub mod arm64 {
             assert_eq!(cpu.r[reg::RSP] + 8, stack + 16);
         }
 
+        /// An unserved import's call returns 0 and is counted for the gate (#17).
+        #[test]
+        fn an_unserved_import_returning_zero_is_counted() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let zeros = &baremetal_core::trace_counters::UNIMPLEMENTED_ZEROS;
+            let before = zeros.load(Relaxed);
+            let mut cpu = Cpu {
+                r: [7; 16],
+                x: [[0; 16]; 16],
+                xh: [[0; 16]; 16],
+                gs_base: 0,
+                rip: 0,
+            };
+            // SAFETY: a live Cpu; with no runtime loaded the import has no name and returns 0.
+            unsafe { unserved(&raw mut cpu) };
+            assert_eq!(cpu.r[reg::RAX], 0);
+            assert!(zeros.load(Relaxed) > before);
+        }
+
         /// A method that takes a float by value, in a table built with a plain cast (no `fn_addr!`).
         extern "system" fn probe_volume(_this: *mut u8, volume: f32, set: u32) -> u32 {
             (volume * 2.0) as u32 + set
@@ -698,8 +719,22 @@ pub mod arm64 {
             assert!(!sigs.is_empty());
             for (address, sig) in sigs {
                 let name = abi::symbol_at(address);
-                assert_eq!(Some(sig), abi::declared_at(address), "{name:?}");
+                match abi::declared_at(address) {
+                    Some(declared) => assert_eq!(sig, declared, "{name:?}"),
+                    // The linker folded the body into a function that is not one of ours (`object::ignore`).
+                    None => assert!(
+                        name.as_deref()
+                            .and_then(abi::symbol_path)
+                            .is_none_or(|path| !matches!(
+                                path[0].as_str(),
+                                "baremetal_hle" | "baremetal_gpu"
+                            )),
+                        "{name:?}"
+                    ),
+                }
             }
+            // `object::ignore` is kept by address because its body folds; its string is checked by name.
+            assert_eq!(abi::declared("gpu/object.rs", "ignore"), Some(">w"));
         }
 
         /// `state::draw` and `state::dispatch` (list slots 12 and 14) have one-argument stubs for other targets

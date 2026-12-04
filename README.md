@@ -1,8 +1,3 @@
-> [!IMPORTANT]
-> **Code frozen (2026-12-03).** Development of this repository has stopped. The core team rolled back to the last known stable version and continues from that stable base. Pull requests are closed.
->
-> **You can still help by testing.** Open an [issue](https://github.com/BareMetalVI/BareMetalVI/issues) with the bug or tester report template. Attach your run log (`runs/<date>/baremetal.log`) and the output of `tools/macos/run-summary.sh`. Add your Mac model, memory, macOS version, console profile and settings, and where in the game it happened. Describe picture problems in words: no game files, dumps, shaders or screenshots of the game.
-
 <h1 align="center">BareMetalVI</h1>
 
 <p align="center">
@@ -30,9 +25,7 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 2 December 2026.
-
-**Best frame rate so far: about 11 fps** (about 90 ms a frame) in the opening scenes, on the native arm64 build, Series X profile, Apple M5 Pro, with the CPU switches from #681 and #824. One measured session, not yet a benchmark row in [docs/status.md](docs/status.md).
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 3 December 2026.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -44,10 +37,40 @@ The percentages are our own estimates, not measurements. We update them when som
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
 | Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
 | Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run short of GPU memory (#8); memory pressure there was cut in #768 |
-| Frame rate in the world | `██░░░░░░░░` | 20% | Best so far about 11 fps on arm64 with the CPU switches in #681 and #824 (goal: 15). The title lock is no longer the only limit: GPU time is now about level with it. Most GPU time goes to conservative compute buffer barriers (#526, #329); keeping only the real overlaps cut GPU time from about 111 ms to 47 ms in test runs. MetalFX can now replace FidelityFX's upscaler (`BAREMETAL_UPSCALER=9`, #799, #806) |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
+| Frame rate in the world | `███░░░░░░░` | 30% | About 8.5 fps in the heaviest stretch of the world on an M5 Pro with the experimental CPU cuts in #98, up from about 7.5 fps. The CPU is still the limit: one host thread holds the title lock for about 110 ms of a 117 ms frame (#23). See [Speed](#speed-where-the-frame-goes) below |
 | Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
 | **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+
+### Speed: where the frame goes
+
+Measured on an M5 Pro (48 GB, 20 GPU cores), native arm64, Series X, in the heaviest stretch of the opening world. These are our own queued runs on one Mac, not `bench.sh` numbers yet.
+
+| | Frame time | fps |
+| --- | --- | --- |
+| Before the latest CPU cuts | about 134 ms | about 7.5 |
+| With the experimental CPU cuts in #98 | about 117 ms | about 8.5 |
+| The GPU's own work per frame (the floor today) | 56 to 59 ms | about 17 |
+
+The GPU finishes its share of a frame in under 60 ms, so the GPU is not what holds the frame rate down. The CPU is: one host thread holds the title lock for about 110 ms of each 117 ms frame. Where that time goes:
+
+| Part of the frame | Time | What we are doing about it |
+| --- | --- | --- |
+| Copying descriptors into Metal (remirror) | about 32 ms | Translate them on the GPU, reading title memory directly, since Apple Silicon shares memory between CPU and GPU like the console does (#46) |
+| Texture sync | about 27 ms | Cut the held-texture and list scans (#14, #83, #71) |
+| Encoding commands | about 12 ms | Metal 4 command paths (#37, #80, #84, #85, #87, #90, #93) |
+| Other submission prep (arguments, typed buffers) | about 10 ms | Per-table caches in #98 |
+
+**Expected peak.** If all the CPU work came off the critical path, the frame would be bound by the GPU's 56 to 59 ms: about **17 fps** at Series X settings, before any GPU work is cut. Moving descriptor translation to the GPU (#46) is the largest single step toward that: about a quarter of the frame, aiming at roughly 11 to 12 fps on its own. These are estimates from the measured breakdown, not measurements.
+
+**What landed or is in review this week:**
+
+- **CPU fast paths (#98, experimental switches, off by default):** a resource registry and a read-mostly view registry, a NEON scan of held textures, reused table pools, a faster deferred drain, and cached raw views. Together they took about 17 ms off the heavy frame.
+- **Cold compute pipeline compiles off the lock (#97, `BAREMETAL_COMPUTE_COMPILE_OFFLOCK=1`):** a first-time compute pipeline compile used to freeze the title for up to 2.9 s. It now waits with the locks released: the longest lock hold dropped to 23 ms, and frames over one second went from 9 to 4 in a drive.
+- **Tried and dropped, with the numbers on their issues:** a range cache for buffer views (#47, no gain outdoors), reusing clean table blocks (#86, no hits), and a fast twin-copy path (slower by about 17 ms).
+- **In review from contributors:** Metal 4 compute and render paths (#80, #84, #85, #87, #90, #93), thinner view locks (#76, #82), faster hashing (#74, #79), a per-thread pipeline lookup copy (#81), pooled fences (#69), and texture sync by changed subresource (#71, #83).
+
+Trying 1440p upscaled to 4K on Series S settings ran at about 7.5 fps with the same GPU time, which confirms that the CPU, not the resolution, sets the frame rate today.
 
 ### What works
 
@@ -57,7 +80,6 @@ The percentages are our own estimates, not measurements. We update them when som
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- The console profile (Series S or X) is picked from the Mac's memory and GPU cores (#764, #769, #772).
 - The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
 
 ### What is broken
@@ -119,13 +141,19 @@ A window opens. The script presses Enter for you to get past the start screen. T
 
 The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
 
-**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
+**3. Run into the lit world.** The speed and water fixes are on by default: a plain build gets them with no switches. Each one can be turned off with `=0` (for example `BAREMETAL_SUBMIT_THREAD=0`) to check whether it causes a problem; the list is the `approved_switches_are_on_by_default_and_zero_turns_them_off` test in `crates/baremetal-core/src/switches/mod.rs`. The reference command, which gives about 14 fps headless on an M5 Pro (48 GB, 20 GPU cores):
 
 ```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=0 BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-x --seconds 480 /path/to/your/title/folder
 ```
 
-Expect a black or slow window for the first minutes while shaders compile.
+To get the same frame rate as the reference Mac:
+
+- **Lift with the same display settings you run with.** The lift bakes in `BAREMETAL_OUTPUT`, `BAREMETAL_RENDER_SCALE` and `BAREMETAL_UPSCALER`; a lift made with other values runs slower or looks wrong. `run-native.sh` keeps one lift per game build and set of those values, shared by every checkout and worktree, so the command above lifts for its own values the first time. A folder given with `--lifted` or `BAREMETAL_LIFT_DIR` that was made with other values gets a warning; `--relift` lifts it again for the run's values.
+- **Series X** needs 32 GB and a Pro, Max or Ultra GPU (see above). On Series S, or on a smaller GPU, expect a lower frame rate.
+- **Build in release** (`native-setup.sh` does) and keep the toolchain pinned in `rust-toolchain.toml`.
+- **Let the shader cache fill.** Expect a black or slow window for the first minutes of the first run while shaders compile; later runs reuse the cache and reach full speed sooner.
+- Close other GPU-heavy apps; headless runs are a little faster than windowed ones.
 
 **4. Read the run.**
 

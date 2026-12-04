@@ -167,7 +167,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return host::get_proc_address(module, name);
     };
     // Values below 0x10000 are ordinals (stored as `"#<n>"`, e.g. `gameinput.dll` `#1`).
     let lookup = if (name as usize) < 0x1_0000 {
@@ -193,26 +193,6 @@ fn title_callable(address: usize) -> *mut c_void {
     #[cfg(target_os = "macos")]
     let address = crate::host_posix::fake_dll::bridged(address).unwrap_or(0);
     address as *mut c_void
-}
-
-/// What a host module's `name` (or ordinal) is bound to at import binding
-/// when we override it: a title that looks a function up by name must not
-/// get past our overrides (the network guard, path rewriting).
-fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    // Host modules are fake handles without a file on the native host.
-    if !cfg!(windows) || module.is_null() || runtime::image_path(module as usize).is_some() {
-        return None;
-    }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
-    } else {
-        narrow(name)
-    };
-    let mut path = [0u16; 260];
-    let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
-    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-    let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -419,11 +399,6 @@ pub(crate) fn module() -> HleModule {
     };
     // On macOS the host's own versions (`host_posix`) are the real ones: the
     // exception dispatcher and Mach thread control live there.
-    #[cfg(windows)]
-    module.exports.extend([
-        hle_export!(SetUnhandledExceptionFilter),
-        hle_export!(SuspendThread),
-    ]);
     module
 }
 
@@ -433,179 +408,6 @@ pub(crate) fn callers() -> String {
     host::callers()
 }
 
-#[cfg(windows)]
-mod host {
-    use std::ffi::c_void;
-
-    use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    use windows_sys::Win32::System::LibraryLoader::{
-        DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
-    };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
-
-    use crate::modules::files::host;
-
-    unsafe extern "C" {
-        #[link_name = "exit"]
-        fn crt_exit(code: i32) -> !;
-        #[link_name = "abort"]
-        fn crt_abort() -> !;
-    }
-
-    // SAFETY (every function): forwarding the title's own arguments to the
-    // host API of the same name.
-
-    pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { GetModuleHandleW(name) }
-    }
-
-    pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { GetModuleHandleA(name) }
-    }
-
-    pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
-        // SAFETY: see above.
-        unsafe { GetModuleFileNameW(module, out, size) }
-    }
-
-    pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
-        // SAFETY: see above.
-        unsafe { GetModuleFileNameA(module, out, size) }
-    }
-
-    pub(super) fn format_title_path(path: &std::path::Path) -> String {
-        path.to_string_lossy().into_owned()
-    }
-
-    pub(super) fn set_last_error(code: u32) {
-        // SAFETY: see above.
-        unsafe { SetLastError(code) }
-    }
-
-    pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExA(name, file, flags) }
-    }
-
-    pub(super) fn load_library_ex_w(
-        name: *const u16,
-        file: *mut c_void,
-        flags: u32,
-    ) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExW(name, file, flags) }
-    }
-
-    pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { GetProcAddress(module, name) }.map_or(std::ptr::null_mut(), |f| f as *mut c_void)
-    }
-
-    pub(super) fn free_library(module: *mut c_void) -> i32 {
-        // SAFETY: see above.
-        unsafe { FreeLibrary(module) }
-    }
-
-    pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
-        match baremetal_loader::disable_thread_calls(module as usize) {
-            Some(done) => i32::from(done),
-            // SAFETY: see above.
-            None => unsafe { DisableThreadLibraryCalls(module) },
-        }
-    }
-
-    pub(super) fn exit(code: i32) -> ! {
-        // SAFETY: see above.
-        unsafe { crt_exit(code) }
-    }
-
-    pub(super) fn abort() -> ! {
-        // SAFETY: see above.
-        unsafe { crt_abort() }
-    }
-
-    pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
-        // SAFETY: see above.
-        unsafe { TerminateProcess(process, code) }
-    }
-
-    pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
-        // SAFETY: our filter takes the exception pointers as an opaque pointer.
-        unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(
-                std::mem::transmute::<
-                    extern "system" fn(*const c_void) -> i32,
-                    windows_sys::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER,
-                >(filter),
-            )
-        };
-    }
-
-    pub(super) fn report_unhandled(info: *const c_void) {
-        // SAFETY: the system's exception pointers, passed to the filter.
-        unsafe { baremetal_loader::report_unhandled(info.cast()) };
-    }
-
-    pub(super) fn note_title_output(line: &str) {
-        baremetal_loader::note_title_output(line);
-    }
-
-    /// Our caller's callers, as `module+rva`.
-    pub(super) fn callers() -> String {
-        let mut frames = [std::ptr::null_mut(); 12];
-        // SAFETY: fills at most `frames.len()` return addresses.
-        let n = unsafe {
-            RtlCaptureStackBackTrace(
-                2,
-                frames.len() as u32,
-                frames.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        let names: Vec<_> = frames[..usize::from(n)]
-            .iter()
-            .map(|&f| baremetal_loader::locate(f as usize))
-            .collect();
-        names.join(" < ")
-    }
-
-    /// The thread's start routine (`ThreadQuerySetWin32StartAddress`), 0
-    /// if unknown.
-    fn start_address(thread: *mut c_void) -> usize {
-        let mut start = 0usize;
-        host!("ntdll.dll", "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32)(
-            thread,
-            9,
-            (&raw mut start).cast(),
-            size_of::<usize>() as u32,
-            std::ptr::null_mut(),
-        );
-        start
-    }
-
-    pub(super) fn suspend_thread(thread: *mut c_void) -> u32 {
-        let start = start_address(thread);
-        if !baremetal_loader::in_title_image(start) {
-            static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = SPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::warn!(
-                    n,
-                    start = format_args!("{start:#x}"),
-                    "the title asked to suspend a thread it did not make; left running"
-                );
-            }
-            return 0;
-        }
-        host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
-    }
-}
-
-#[cfg(not(windows))]
 mod host {
     use std::ffi::c_void;
 
@@ -789,30 +591,6 @@ mod host {
 mod tests {
     use super::*;
 
-    /// A thread of ours (started outside any title image) is not stopped
-    /// when the title asks to suspend it.
-    #[test]
-    #[cfg(windows)]
-    fn threads_the_title_did_not_make_are_not_suspended() {
-        use std::os::windows::io::AsRawHandle;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        static STOP: AtomicBool = AtomicBool::new(false);
-        let worker = std::thread::spawn(|| {
-            while !STOP.load(Ordering::Relaxed) {
-                COUNT.fetch_add(1, Ordering::Relaxed);
-                std::hint::spin_loop();
-            }
-        });
-        let handle = worker.as_raw_handle().cast();
-        assert_eq!(SuspendThread(handle), 0);
-        let before = COUNT.load(Ordering::Relaxed);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(COUNT.load(Ordering::Relaxed) > before, "it kept running");
-        STOP.store(true, Ordering::Relaxed);
-        worker.join().unwrap();
-    }
-
     #[test]
     // The title names its images with Windows paths.
     fn title_images_report_their_original_path() {
@@ -833,123 +611,6 @@ mod tests {
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
     }
 
-    /// The host clears the last error when the name fits (titles tell a
-    /// truncated name from a whole one by it, also after a call that
-    /// filled the buffer exactly); a title image's name does the same.
-    #[cfg(windows)]
-    #[test]
-    fn a_module_name_that_fits_clears_the_last_error() {
-        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
-        // SAFETY: reads this thread's last error.
-        let last_error = || unsafe { GetLastError() };
-        // SAFETY: sets this thread's last error.
-        let stale = || unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
-        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
-
-        // What the host does, for one of its own modules.
-        let kernel32 = host::get_module_handle_w(w("kernel32.dll").as_ptr());
-        stale();
-        assert_ne!(GetModuleFileNameW(kernel32, wide.as_mut_ptr(), 512), 0);
-        assert_eq!(last_error(), 0, "the host, wide");
-        stale();
-        assert_ne!(GetModuleFileNameA(kernel32, narrow.as_mut_ptr(), 512), 0);
-        assert_eq!(last_error(), 0, "the host, narrow");
-
-        let base = 0x7200_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
-        let module = base as *mut c_void;
-        // Too small: the error says so, as before.
-        // SAFETY: this thread's last error.
-        unsafe { SetLastError(0) };
-        assert_eq!(GetModuleFileNameW(module, wide.as_mut_ptr(), 4), 4);
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-        // Then with room, the way titles grow their buffer until it fits.
-        assert_eq!(GetModuleFileNameW(module, wide.as_mut_ptr(), 512), 17);
-        assert_eq!(last_error(), 0, "a title image, wide");
-        stale();
-        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 512), 17);
-        assert_eq!(last_error(), 0, "a title image, narrow");
-        // An exact fit is whole too (17 characters and the NUL).
-        stale();
-        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 18), 17);
-        assert_eq!(last_error(), 0);
-        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 17), 17);
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-    }
-
-    #[cfg(windows)]
-    fn w(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(Some(0)).collect()
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn host_lookups_by_name_get_our_overrides() {
-        let kernel32 = GetModuleHandleW(w("kernel32.dll").as_ptr());
-        assert!(!kernel32.is_null());
-        let ours = crate::registry::lookup("kernel32.dll", "CreateFileW").unwrap();
-        assert_eq!(
-            GetProcAddress(kernel32, c"CreateFileW".as_ptr().cast()) as usize,
-            ours
-        );
-        // A plain name stays the host's.
-        let host = host::get_proc_address(kernel32, c"GetTickCount".as_ptr().cast());
-        assert!(!host.is_null());
-        assert_eq!(
-            GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()),
-            host
-        );
-        // Host DLLs outside the host policy do not exist for the title.
-        assert!(LoadLibraryW(w("wininet.dll").as_ptr()).is_null());
-        assert!(LoadLibraryA(c"C:\\Windows\\System32\\urlmon".as_ptr().cast()).is_null());
-        assert!(GetModuleHandleW(w("WININET.DLL").as_ptr()).is_null());
-        assert_eq!(
-            // SAFETY: reads this thread's last error.
-            unsafe { windows_sys::Win32::Foundation::GetLastError() },
-            ERROR_MOD_NOT_FOUND
-        );
-        assert!(!LoadLibraryW(w("kernel32").as_ptr()).is_null());
-        // By ordinal too (ws2_32 #4 is `connect`).
-        let ws2 = LoadLibraryW(w("ws2_32.dll").as_ptr());
-        assert_eq!(
-            GetProcAddress(ws2, 4 as *const u8) as usize,
-            crate::registry::lookup("ws2_32.dll", "connect").unwrap()
-        );
-    }
-
-    #[test]
-    // The title names its images with Windows paths.
-    #[cfg(windows)]
-    fn title_dlls_and_pseudo_modules_are_found_by_name() {
-        let base = 0x7100_0000_0000usize;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\Mapped.dll"));
-        runtime::set_title_dll_loader(Box::new(|file| match file {
-            "late.dll" => Ok(Some(0x7200_0000_0000)),
-            "broken.dll" => Err("bad image".into()),
-            _ => Ok(None),
-        }));
-        let mapped = base as *mut c_void;
-        assert_eq!(GetModuleHandleW(w("MAPPED").as_ptr()), mapped);
-        assert_eq!(GetModuleHandleA(c"sub\\mapped.dll".as_ptr().cast()), mapped);
-        assert_eq!(LoadLibraryW(w("mapped.dll").as_ptr()), mapped);
-        assert_eq!(FreeLibrary(mapped), 1, "title images stay loaded");
-
-        // Not mapped yet: `LoadLibrary` maps it, `GetModuleHandle` does not.
-        assert!(GetModuleHandleW(w("late.dll").as_ptr()).is_null());
-        assert_eq!(
-            LoadLibraryA(c"late".as_ptr().cast()) as usize,
-            0x7200_0000_0000
-        );
-        assert!(LoadLibraryA(c"broken.dll".as_ptr().cast()).is_null());
-        // As data it runs no code, so the host loads it (and finds nothing).
-        let data = LoadLibraryExW(w("late.dll").as_ptr(), std::ptr::null_mut(), 0x2);
-        assert_ne!(data as usize, 0x7200_0000_0000);
-
-        let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
-        assert!(!runtime.is_null());
-        assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
-    }
-
     /// No buffer: nothing written, the error says it was too small.
     #[test]
     fn a_title_image_name_into_no_buffer() {
@@ -958,12 +619,6 @@ mod tests {
         let module = base as *mut c_void;
         assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
         assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
-        #[cfg(windows)]
-        {
-            // SAFETY: reads this thread's last error.
-            let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
-        }
     }
 
     #[test]

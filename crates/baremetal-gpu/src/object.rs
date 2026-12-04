@@ -155,7 +155,12 @@ pub fn set_bridge(bridge: Bridge) {
 /// that take a float by value, for hosts that cannot read them from where the Windows ABI puts them
 /// (the arm64 host); every other method is called with its integer arguments.
 pub fn method_sigs() -> Vec<(usize, &'static str)> {
-    crate::list::method_sigs()
+    let mut sigs = crate::list::method_sigs();
+    // `ignore() -> HRESULT`, a slot of the device and list tables. Its body (`mov w0, #0; ret`) is
+    // identical to other functions', so the linker can fold it into one of them and the symbol at its
+    // address is then another function's: record it by address, not by name.
+    sigs.push((ignore as *const () as usize, ">w"));
+    sigs
 }
 
 /// The command list's methods as `(slot, address)`, in the older titles' layout: for a host that checks
@@ -450,32 +455,6 @@ fn trace_missing(kind: usize, slot: usize, args: [usize; 6]) {
 /// module.
 #[inline(never)]
 fn caller() -> String {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        use windows_sys::Win32::System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            GetModuleHandleExW,
-        };
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame; skips this function and its caller.
-        if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
-            let mut module = std::ptr::null_mut();
-            // SAFETY: looks up the module holding the address, no reference.
-            let found = unsafe {
-                GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    frame as *const u16,
-                    &mut module,
-                )
-            };
-            if found != 0 {
-                return format!("+{:#x}", frame as usize - module as usize);
-            }
-            return format!("{frame:?}");
-        }
-    }
     String::new()
 }
 

@@ -543,7 +543,8 @@ fn after_filter(answer: Option<i32>, ending: impl FnOnce()) -> AfterFilter {
 unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     let filter = *UNHANDLED.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: valid for the whole dispatch.
-    let (code, address, information) = unsafe { ((*rec).code, (*rec).address, (*rec).information) };
+    let (code, address) = unsafe { ((*rec).code, (*rec).address) };
+    let information = unsafe { (*rec).information };
     // SAFETY: as above.
     let line = unsafe { fault_line(&*ctx, &*rec) };
     let tid = std::thread::current().id();
@@ -679,14 +680,18 @@ const RAX: usize = super::context::RAX;
 pub mod api {
     use super::*;
 
-    /// # Safety
-    /// If non-null, `image_base` must be valid and aligned for one `usize` write.
-    pub unsafe extern "C" fn lookup_function_entry(
+    pub extern "C" fn lookup_function_entry(
         pc: usize,
         image_base: *mut usize,
         _history: *mut c_void,
     ) -> *const RuntimeFunction {
-        let (base, entry) = unwind::lookup(pc).unwrap_or((0, std::ptr::null()));
+        let Some((base, entry)) = unwind::lookup(pc) else {
+            if !image_base.is_null() {
+                // SAFETY: the title's out-pointer.
+                unsafe { image_base.write(0) };
+            }
+            return std::ptr::null();
+        };
         if !image_base.is_null() {
             // SAFETY: the title's out-pointer.
             unsafe { image_base.write(base) };
@@ -735,9 +740,7 @@ pub mod api {
         i32::from(unwind::delete_function_table(entries))
     }
 
-    /// # Safety
-    /// If non-null, `base` must be valid and aligned for one `usize` write.
-    pub unsafe extern "C" fn pc_to_file_header(pc: usize, base: *mut usize) -> usize {
+    pub extern "C" fn pc_to_file_header(pc: usize, base: *mut usize) -> usize {
         let found = unwind::image_base_of(pc).unwrap_or(0);
         if !base.is_null() {
             // SAFETY: the title's out-pointer.
@@ -884,7 +887,6 @@ mod continued_exception_tests {
     extern "C" fn continue_nested(ptrs: *mut ExceptionPointers) -> i32 {
         // SAFETY: called by the dispatcher with live pointers.
         let ptrs = unsafe { &*ptrs };
-        // SAFETY: the exception record lives for the whole dispatch.
         let address = unsafe { (*ptrs.record).address };
         if address == OUTER {
             let mut inner = Context::zeroed();

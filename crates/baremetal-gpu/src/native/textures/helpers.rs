@@ -125,6 +125,11 @@ fn help(pool: &'static Pool) {
 /// have returned from it. False (and `work` not run) when the helpers are busy with another
 /// caller's work or none could be started.
 pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
+    run_always(work)
+}
+
+/// Runs `work` across the persistent helper threads without checking `BAREMETAL_TEXTURE_HELPERS`.
+pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
     let Some(pool) = pool() else { return false };
     let _busy = match pool.busy.try_lock() {
         Ok(g) => g,
@@ -412,6 +417,7 @@ mod tests {
                     dimension: Dimension::Tex2d,
                     layout: layout(),
                     last: None,
+                    parts: None,
                     uploaded_mips: 0,
                     partial: false,
                     skip: 0,

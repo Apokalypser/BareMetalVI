@@ -105,7 +105,10 @@ impl Settings {
     fn read(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
         // On by default while the ray-tracing structure builder is off: without it rooms render
         // near black and the exposure saturates. `BAREMETAL_AMBIENT=0` turns it off.
-        let builder_on = get("BAREMETAL_BVH_BUILDER").is_some_and(|value| value.trim() == "1");
+        // The registry's rule, as `shaders::builder_runs` reads it, so both agree on the builder (#22).
+        let builder = get("BAREMETAL_BVH_BUILDER");
+        let builder_on = baremetal_core::switches::BVH_BUILDER
+            .on_for(builder.as_deref().map(std::ffi::OsStr::new));
         let mode = match get("BAREMETAL_AMBIENT") {
             Some(mode) => mode,
             None if builder_on => return None,
@@ -359,6 +362,12 @@ pub(super) fn warn_missing(stage: AmbientStage) {
     }
 }
 
+/// `BAREMETAL_AMBIENT_FAST`: ambient passes ride the lock-free list-local recording (default on; `0` turns it off).
+pub(super) fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::AMBIENT_FAST.on())
+}
+
 pub(super) fn after(
     l: &mut MetalList,
     previous_len: usize,
@@ -384,7 +393,17 @@ pub(super) fn after(
         }
         return;
     }
-    let Some(settings) = settings() else { return };
+    let Some(request) = request(role, pso) else { return };
+    l.list.ambient_after(request, previous_len, empty_dispatch);
+}
+
+/// The ambient request for a recorded pass of `role`; `pso` is the compute pipeline (none for sky).
+pub(super) fn request(role: Role, pso: Option<&ComputePso<Metal>>) -> Option<Request> {
+    // Alpha requests are made in `after` only: the fast path leaves alpha-light passes to it.
+    if matches!(role, Role::Alpha(_)) {
+        return None;
+    }
+    let settings = settings()?;
     let (stage, override_binding, mut output, depth) = match role {
         Role::Resolve => (
             AmbientStage::Raise,
@@ -414,7 +433,7 @@ pub(super) fn after(
         Role::Alpha(_) => unreachable!(),
     };
     if stage.is_sky() != pso.is_none() {
-        return;
+        return None;
     }
     if let Some(binding) = override_binding {
         let slot = match binding.table {
@@ -422,20 +441,17 @@ pub(super) fn after(
             Table::Sgpr(sgpr) => pso.and_then(|pso| super::ic_trace::table_slot(pso, sgpr)),
         };
         let Some(slot) = slot else {
-            return warn_missing(stage);
+            warn_missing(stage);
+            return None;
         };
         output = Some((slot, binding.entry));
     }
-    l.list.ambient_after(
-        Request {
-            stage,
-            output,
-            depth,
-            constants: settings.constants(stage),
-        },
-        previous_len,
-        empty_dispatch,
-    );
+    Some(Request {
+        stage,
+        output,
+        depth,
+        constants: settings.constants(stage),
+    })
 }
 
 #[cfg(test)]
@@ -468,6 +484,29 @@ mod tests {
             _ => None,
         };
         assert!(Settings::read(both).is_some());
+    }
+
+    /// The stand-in steps aside whenever the builder runs: both read `BAREMETAL_BVH_BUILDER` under
+    /// the registry's rule (#22), so `2` or `01` runs the builder and turns the default off too.
+    #[test]
+    fn settings_follow_the_builder_switch_rule() {
+        for (value, runs) in [
+            ("1", true),
+            ("2", true),
+            ("01", true),
+            (" 1 ", true),
+            ("0", false),
+            ("", false),
+            ("yes", false),
+        ] {
+            let builder = |key: &str| (key == "BAREMETAL_BVH_BUILDER").then(|| value.to_owned());
+            assert_eq!(
+                baremetal_core::switches::BVH_BUILDER.on_for(Some(std::ffi::OsStr::new(value))),
+                runs,
+                "{value:?}"
+            );
+            assert_eq!(Settings::read(builder).is_none(), runs, "{value:?}");
+        }
     }
 
     #[test]

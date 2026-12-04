@@ -29,6 +29,28 @@ pub mod threadctl;
 
 pub use guest::{call_win64, exit_title_thread, is_title_code};
 
+/// `BAREMETAL_TRACE_FRAME_TIME`: what loading the title's images cost, logged once before it
+/// starts (#2). `total_ms` runs from the start of the load to the line.
+pub mod load_time {
+    use baremetal_core::trace_counters::Totals;
+
+    pub static TOTALS: Totals<5> = Totals::new(
+        "load time",
+        [
+            "read_ms",
+            "hash_ms",
+            "sections_ms",
+            "imports_ms",
+            "total_ms",
+        ],
+    );
+    pub const READ: usize = 0;
+    pub const HASH: usize = 1;
+    pub const SECTIONS: usize = 2;
+    pub const IMPORTS: usize = 3;
+    pub const TOTAL: usize = 4;
+}
+
 /// The arm64 host has no bridge frames to walk: callers of title code are not known.
 pub mod dump {
     pub(crate) use super::read_checked;
@@ -55,13 +77,3 @@ pub use run::{
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,
     spawn_title_thread_with,
 };
-
-/// Tests that use process-wide title state take turns under this lock (#148). Every title thread
-/// a test starts calls the thread callbacks of every image another test registered, and that test
-/// may unmap the image or free what its callbacks write to. `run_entry` sets the write watch's
-/// image range, which decides what the watch's tests count as a site.
-#[cfg(test)]
-pub(crate) fn title_state_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}

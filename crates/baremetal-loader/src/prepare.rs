@@ -190,12 +190,6 @@ mod tests {
         check_patched_executable(test_executable());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn patches_own_test_binary() {
-        check_patched_executable(std::fs::read(std::env::current_exe().unwrap()).unwrap());
-    }
-
     fn check_patched_executable(original: Vec<u8>) {
         let prepared = prepare(&original).unwrap();
         assert!(!prepared.info.is_dll(), "info describes the original");
@@ -256,38 +250,6 @@ mod tests {
                 assert_eq!(&prepared.bytes[at..at + 8], &original[at..at + 8]);
             }
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_assigns_static_tls_to_a_prepared_dll() {
-        // Model a title DLL using our own linked image. Loading a DLL leaves
-        // its assigned index intact; the executable-specific redirect resets it.
-        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let flags =
-            layout::file_header_offset(&original).unwrap() + layout::FILE_HEADER_CHARACTERISTICS;
-        let characteristics =
-            ImageInfo::parse(&original).unwrap().characteristics | file_flags::DLL;
-        write_u16(&mut original, flags, characteristics).unwrap();
-        let prepared = prepare(&original).unwrap();
-        let info = &prepared.info;
-        let tls = info.tls.as_ref().expect("the test binary uses static TLS");
-        let directory = info.rva_to_file_offset(tls.directory_rva).unwrap() as usize;
-        let index_va = layout::read_u64(&original, directory + 16).unwrap();
-        let index_rva = index_va.checked_sub(info.image_base).unwrap();
-        assert!(index_rva + 4 <= u64::from(info.size_of_image));
-
-        let folder = tempfile::tempdir().unwrap();
-        let image = crate::load(&prepared, folder.path()).unwrap();
-        // SAFETY: the mapped test image contains the checked DWORD above.
-        let assigned =
-            unsafe { ((image.base() + index_rva as usize) as *const u32).read_unaligned() };
-        // SAFETY: the prepared DLL has never been attached or given to a caller.
-        unsafe { image.unload() };
-        assert_ne!(
-            assigned, 0,
-            "the process executable already owns TLS slot zero"
-        );
     }
 
     #[test]

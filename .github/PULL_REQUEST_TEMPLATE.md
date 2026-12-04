@@ -22,7 +22,7 @@ Refs #<issue>
   | Median fps | | |
 
 - **Stability change:** runs and minutes without the failure signature, against the baseline rate:
-- **Translator change:** corpus sweep compare, no regression; every changed output explained:
+- **Translator change:** fill the "Shader corpus sweep" section below:
 - **Bug found by reading code:** the unit test that fails without the fix:
 - **Exempt:** tests-only or docs-only (say which):
 
@@ -38,6 +38,18 @@ $ tools/macos/clippy-macos.sh
 $ cargo xtask policy
 ...
 ```
+
+## Shader corpus sweep
+
+<!-- Only if the PR changes non-test code under `crates/baremetal-shader/`; CI fails such a PR without this section and a number after `Regressions:`, which must be 0. Otherwise delete the section.
+     The sweep runs on a team Mac before and after the change (AGENTS.md, "Checking a translator change on a shader corpus"). The corpus is game data: the corpus and sweep files stay out of the repo and the PR; quote counts, shader hashes and refusal messages, never a path to the corpus. -->
+
+- Shaders swept: <n>
+- Newly translated: <n>
+- Regressions: <n, must be 0>
+- Output changed (each one explained):
+- Refused for another reason:
+- `SHADER_OPT` used (0 before #3, the shipped 1024 after):
 
 ## Switch
 

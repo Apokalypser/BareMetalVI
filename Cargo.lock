@@ -90,6 +90,7 @@ dependencies = [
  "baremetal-hle",
  "baremetal-loader",
  "baremetal-pe",
+ "baremetal-platform",
  "baremetal-rt",
  "baremetal-shader",
  "blake3",
@@ -149,8 +150,6 @@ dependencies = [
  "miniz_oxide",
  "tempfile",
  "tracing",
- "windows",
- "windows-sys",
 ]
 
 [[package]]
@@ -170,9 +169,6 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
- "windows",
- "windows-core",
- "windows-sys",
 ]
 
 [[package]]
@@ -187,7 +183,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
- "windows-sys",
 ]
 
 [[package]]
@@ -235,7 +230,6 @@ name = "baremetal-platform"
 version = "0.1.0"
 dependencies = [
  "baremetal-core",
- "windows-sys",
 ]
 
 [[package]]
@@ -243,6 +237,7 @@ name = "baremetal-recomp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baremetal-core",
  "baremetal-pe",
  "iced-x86",
 ]
@@ -1140,7 +1135,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "baremetal-core",
- "blake3",
  "clap",
  "walkdir",
 ]

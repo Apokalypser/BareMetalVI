@@ -2,6 +2,7 @@
 # Summarise a run log: fps, shader work, dropped work, audio, GPU errors, how it ended.
 # Usage: run-summary.sh [runs/<date>/baremetal.log]   (default: newest log under runs/)
 #        run-summary.sh --compare <before.log> <after.log>   (a before/after table for an issue)
+#        run-summary.sh --kv <log>   (the --compare rows of one log, tab-separated: kind, key, value)
 #        run-summary.sh --self-test
 set -u
 export LC_ALL=C
@@ -34,8 +35,14 @@ function kvnum(s, k,   p) {
   return 0
 }
 BEGIN {
-  ab_terms = split("wall lock_held lock_wait timer_pump sync_probe sync_prepare safe_read mirror prep execute build enc_compute enc_render present gpu_span", ab_keys)
+  ab_terms = split("wall lock_held lock_wait timer_pump sync_probe sync_prepare safe_read mirror prep execute build enc_compute enc_render present sync_upload copy_back gpu_span", ab_keys)
   ab_unions = split("union_wall cpu_union gpu_union cpu_gpu_overlap", ab_union_keys)
+  fw_terms = split("wall hold_sync pump prep_remirror", fw_keys)
+}
+function fw_stat(key, q,   a, i) { # median (q = 50) or nearest-rank percentile q of a world frame-time term
+  for (i = 1; i <= fw_n; i++) a[i] = fw[key, i]
+  if (fw_n > 1) ab_sort(a, 1, fw_n)
+  return sprintf("%.1f", q == 50 ? ab_median(a, fw_n) : a[int((q * fw_n + 99) / 100)])
 }
 function ab_value(line, key,   re) {
   re = " " key "=[0-9]+([.][0-9]+)?"
@@ -135,6 +142,12 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
       }
     }
   }
+  # BAREMETAL_TRACE_FRAME_TIME frames in the world, for the regression gate (tools/macos/gate.sh, #58): from the
+  # first frame of 1000 draws or more (menus and loading draw a few dozen; the world thousands) to the end.
+  if (line ~ /frame time: wall=/ && (fw_n || kvnum(line, "draws") >= 1000)) {
+    fw_n++
+    for (k = 1; k <= fw_terms; k++) fw[fw_keys[k], fw_n] = ab_value(line, fw_keys[k]) + 0
+  }
   if (match(line, /frame=[0-9]+/)) {
     f = substr(line, RSTART + 6, RLENGTH - 6) + 0
     if (ts != "" && (line ~ /native draws so far/ || line ~ /frame presented/)) {
@@ -171,6 +184,13 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     if (match(line, /mesh_drawn=[0-9]+/)) mr_dr = substr(line, RSTART + 11, RLENGTH - 11) + 0
     mr_seen = 1
   }
+  # Work dropped or zeroed that no other line counts (#17; BAREMETAL_TRACE_FRAME_TIME): totals for
+  # the run, from its last line.
+  if (line ~ /dropped or zeroed work so far/) {
+    dz_seen = 1
+    dz_rect = kvnum(line, "depth_rect_clears"); dz_tex = kvnum(line, "zero_texture_reads")
+    dz_ref = kvnum(line, "shaders_refused"); dz_imp = kvnum(line, "unimplemented_zero")
+  }
   # BAREMETAL_TRACE_TARGETS: refused mesh dispatches by pipeline, from the
   # "draws dropped" lines of every present (#184), summed over the run.
   if (line ~ /draws dropped \(no host pipeline/ && line ~ / mesh refused / && match(line, /[ ]n=[0-9]+/)) {
@@ -180,6 +200,12 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     mpipe[w] += k
   }
   if (line ~ /no prewarm before the title/) w_off = 1
+  # BAREMETAL_TRACE_FRAME_TIME: totals logged once (#2), "<what>: name=value ..."; the last of each.
+  if (match(line, /(load time|dstorage totals|run totals): [a-z_]+=[0-9].*/)) {
+    ox = substr(line, RSTART, RLENGTH); okind = ox; sub(/: .*/, "", okind)
+    if (!(okind in once)) once_k[++nonce] = okind
+    once[okind] = ox
+  }
   if (line ~ /shaders translated before the title/) {
     w_tr_seen = 1
     w_cont = kvnum(line, "containers"); w_cached = kvnum(line, "cached")
@@ -262,7 +288,7 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     if (++ngpu <= 12) gl[ngpu] = sprintf("%-14s t=+%.1fs frame~%d", kind, lastt - t0, curframe)
   }
   if (ts != "") lastt = t
-  if (line !~ /title shader refused|shaders translated before the title|frame targets|dstorage|BacktraceBreakpad/ &&
+  if (line !~ /title shader refused|dropped or zeroed work so far|shaders translated before the title|frame targets|dstorage|BacktraceBreakpad|frame time: wall=|native draws so far/ &&
       line ~ /dropped|refused|not in a mapped pool|not mirrored|out of range|drops work|not implemented|not represent|without shaders|pool_corrupt|work held|pending queue work|held wait was broken|no program/) {
     x = line
     if (ts != "") { sub(/^[^ ]+ +[A-Z]+ +/, "", x) }
@@ -322,6 +348,14 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
     emit("row", "fps median", sprintf("%.1f", (win[int((nw + 1) / 2)] + win[int(nw / 2) + 1]) / 2))
     emit("row", "fps last", sprintf("%.1f", v))
   } else { emit("row", "fps median", "-"); emit("row", "fps last", "-") }
+  if (fw_n) {
+    emit("row", "world frames (frame time)", fw_n)
+    emit("row", "frame ms median", fw_stat("wall", 50))
+    emit("row", "frame ms p95", fw_stat("wall", 95))
+    emit("row", "hold_sync ms median", fw_stat("hold_sync", 50))
+    emit("row", "pump ms median", fw_stat("pump", 50))
+    emit("row", "prep_remirror ms median", fw_stat("prep_remirror", 50))
+  }
   if (w_tr_seen) emit("row", "warm-up translate (s)", w_tr_s)
   if (w_cp_seen) {
     emit("row", "warm-up compute (s)", w_cp_s)
@@ -335,12 +369,23 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   emit("row", "slow translations", ntr + 0)
   emit("row", "slow translation s", sprintf("%.1f", trtot / 1000))
   if (mr_seen) emit("row", "mesh refused (no pipeline)", mr_np + 0)
+  if (dz_seen) {
+    emit("row", "depth rect clears dropped", dz_rect)
+    emit("row", "texture reads assumed zero", dz_tex)
+    emit("row", "shader refusals (total)", dz_ref)
+    emit("row", "unimplemented imports returned 0", dz_imp)
+  }
   if (nsub) {
     emit("row", "submit timing: submissions", nsub)
     emit("row", "submit timing: total ms", sprintf("%.1f", sub_tot))
     emit("row", "submit timing: slowest ms", sprintf("%.1f", sub_max))
   }
   if (nunm) emit("row", "unmapped levels lines", nunm)
+  for (i = 1; i <= nonce; i++) {
+    ox = once[once_k[i]]; sub(/^[^:]*: /, "", ox)
+    onf = split(ox, oparts, " ")
+    for (k = 1; k <= onf; k++) { split(oparts[k], opair, "="); emit("row", once_k[i] ": " opair[1], opair[2]) }
+  }
   emit("row", "host CPU busy lines", ncpu + 0)
   if (nsil || sil_null) { emit("row", "silent zeros (not null)", sil_tot + 0); emit("row", "silent zeros null", sil_null + 0) }
   u = 0; for (r in refc) { u += refc[r]; emit("cause", r, refc[r]) }
@@ -437,6 +482,7 @@ END {
     print ""
   }
 
+  if (dz_seen) printf "-- dropped or zeroed work (last line): depth rect clears %d, texture reads assumed zero %d, shader refusals %d, unimplemented imports returned 0 %d\n\n", dz_rect, dz_tex, dz_ref, dz_imp
   print "-- dropped work / warnings (by template)"
   nd = 0; for (d in drop) { dc[++nd] = drop[d]; dk[nd] = d }
   k = top(dc, nd, 20, ix)
@@ -483,6 +529,12 @@ END {
     printf "  mixer seconds: %d, spatial stream activations: %d, DSP connects: %d, DSP streams: %d\n", nmix, nspat, ndsp, ndstream
   }
   print ""
+
+  if (nonce) {
+    print "-- run totals (BAREMETAL_TRACE_FRAME_TIME)"
+    for (i = 1; i <= nonce; i++) print "  " once[once_k[i]]
+    print ""
+  }
 
   print "-- how it ended"
   if (exc != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(exc, 1, 120), exct, excf
@@ -566,13 +618,14 @@ self_test() {
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=800 conversions_miss=64 archive_hit=790 archive_miss=74 secs=131 total_secs=311
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
 @ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1 mesh_drawn=10 mesh_split_drawn=1 mesh_refused_over_limit=2 mesh_refused_conversion=0 mesh_refused_no_pipeline=40
+@ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::dropped_work: dropped or zeroed work so far frame=128 depth_rect_clears=3 zero_texture_reads=17 shaders_refused=300 unimplemented_zero=5
 @ESC@[2m2026-01-01T00:00:02.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=37 what="[\"mesh 6727d4b9c8c84c2f\", \"pixel c1e97a61dd4cb575\"] mesh refused NoPipeline into TargetFormats { color: [Rgba8Unorm], depth: None }"
 @ESC@[2m2026-01-01T00:00:02.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=5 what="[\"vertex aa\", \"pixel bb\"] into TargetFormats { color: [Rgba8Unorm], depth: None }"
 @ESC@[2m2026-01-01T00:00:02.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: draws dropped (no host pipeline, or an indirect execution) n=3 what="[\"mesh 6727d4b9c8c84c2f\", \"pixel c1e97a61dd4cb575\"] mesh refused NoPipeline into TargetFormats { color: [Rgba8Unorm], depth: None }"
 @ESC@[2m2026-01-01T00:00:02.300000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=82912 hit=false size=250000 hash=0123456789abcdef stage=Ms
 @ESC@[2m2026-01-01T00:00:02.400000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=25 hit=false size=1000 hash=fedcba9876543210 stage=refused
 @ESC@[2m2026-01-01T00:00:02.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::shader_cache: native shader translation ms=99000 hit=true size=1200 hash=1111111111111111 stage=Ps
-@ESC@[2m2026-01-01T00:00:02.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=120 draws=2048
+@ESC@[2m2026-01-01T00:00:02.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame frame=120 draws=2048
 @ESC@[2m2026-01-01T00:00:03.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: first bind pipeline=0x1 frame=100 stage="pixel" size=1 hash=abc took=12.5ms
 @ESC@[2m2026-01-01T00:00:03.050000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::pipeline: shaders prewarmed n=8192 pending=8 dxil_mb=31
 @ESC@[2m2026-01-01T00:00:03.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="vertex aa pixel bb" reason=translation: code at 0x10: a thing
@@ -591,13 +644,16 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:07.400000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: root-view compute aa slot=2 class=unmapped n=1 uses=4 first=0x1000
 @ESC@[2m2026-01-01T00:00:07.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: table-view compute bb slot=1 class=entry n=2 first=0x2000
 @ESC@[2m2026-01-01T00:00:08.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::cpu_watch: host CPU is busy with other work; loading and frame rate will be slower frame=128 other_cores=12.2 self_cores=2.1 metal_compile_cores=0.3 host_busy_pct=81 logical_cores=18 load_1m=7.4
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal::native_run: load time: read_ms=12.5 hash_ms=3.0 sections_ms=40.1 imports_ms=7.2 total_ms=90.0
 baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
+@ESC@[2m2026-01-01T00:00:08.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal: dstorage totals: plain_bytes=100 packed_bytes=2000 decoded_bytes=8000 read_cpu_ms=5.5 decode_cpu_ms=20.0
+@ESC@[2m2026-01-01T00:00:08.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal: run totals: peak_footprint_mb=24800
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
 baremetal_metal::frame_time: frame time: wall=999.0 prep=999.0
 @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::ab: ab phase 1: BAREMETAL_PLAIN_READS=0
 baremetal_metal::frame_time: frame time: wall=800.0 ab_phase=1 ab_settled=0 prep=800.0
-baremetal_metal::frame_time: frame time: wall=50.0 ab_phase=1 ab_settled=1 prep=2.0
-baremetal_metal::frame_time: frame time: wall=20.0 ab_phase=1 ab_settled=1 prep=0.0
+baremetal_metal::frame_time: frame time: wall=50.0 ab_phase=1 ab_settled=1 prep=2.0 copy_back=1.0
+baremetal_metal::frame_time: frame time: wall=20.0 ab_phase=1 ab_settled=1 prep=0.0 copy_back=0.5
 baremetal_gpu::native::ab: ab phase 2: BAREMETAL_PLAIN_READS=1
 baremetal_metal::frame_time: frame time: wall=100.0 ab_phase=2 ab_settled=1 prep=4.0 union_lag=2 union_wall=50.0 cpu_union=32.0 gpu_union=24.0 cpu_gpu_overlap=9.0 gpu_union_complete=1 union_phase=1 union_settled=1
 baremetal_gpu::native::ab: ab phase 3: BAREMETAL_PLAIN_READS=0
@@ -608,7 +664,7 @@ LOG
 # fake header
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=21159 cached_refused=200 translated=0 refused=385 damaged=0 secs=2
 @ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=864 conversions_miss=0 archive_hit=864 archive_miss=0 secs=5 total_secs=7
-@ESC@[2m2026-01-01T00:00:09.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=120 draws=2048
+@ESC@[2m2026-01-01T00:00:09.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame frame=120 draws=2048
 LOG2
   warm_out=$(summarise "$f2")
   cmp=$(compare "$f" "$f2")
@@ -633,6 +689,9 @@ LOG2
   chk 'prewarm: 8192 shaders, 31 MB of DXIL, from t=+3.0s to t=+3.0s'
   chk 'slow translations (20 ms or more): 2, total 82.9 s; slowest 10:'
   chk '82912 ms  hash=0123456789abcdef stage=Ms size=250000'; chk '25 ms  hash=fedcba9876543210 stage=refused size=1000'
+  chk '-- dropped or zeroed work (last line): depth rect clears 3, texture reads assumed zero 17, shader refusals 300, unimplemented imports returned 0 5'
+  printf '%s\n' "$out" | grep -q 'N .*dropped or zeroed work so far' && { echo "self-test FAIL: the dropped or zeroed line counted as a warning"; ok=0; }
+  printf '%s\n' "$cmp" | grep -q 'shader refusals (total) *300 *- *changed' || { echo "self-test FAIL: compare shader refusals"; ok=0; }
   chk '-- mesh refused (last native draws line): no pipeline 40, over limit 2, conversion 0; drawn 10'
   chk '    40  .mesh 6727d4b9c8c84c2f, pixel c1e97a61dd4cb575. mesh refused NoPipeline into TargetFormats'
   printf '%s\n' "$out" | grep -q 'vertex aa, pixel bb' && { echo "self-test FAIL: a draw counted as a mesh refusal"; ok=0; }
@@ -649,7 +708,13 @@ LOG2
   chk 't=+8.0s frame~128 other_cores=12.2 host_busy_pct=81'
   chk 'phase 1: BAREMETAL_PLAIN_READS=0'
   chk '2 frames, measured wall 0.070s, median frame 35.00ms, median FPS 28.57, p5 FPS 20.00'
-  chk 'median terms (ms): prep=1.00'
+  chk 'median terms (ms): prep=1.00 copy_back=0.75'
+  chk '-- run totals (BAREMETAL_TRACE_FRAME_TIME)'
+  chk '  load time: read_ms=12.5 hash_ms=3.0 sections_ms=40.1 imports_ms=7.2 total_ms=90.0'
+  chk '  dstorage totals: plain_bytes=100 packed_bytes=2000 decoded_bytes=8000 read_cpu_ms=5.5 decode_cpu_ms=20.0'
+  chk '  run totals: peak_footprint_mb=24800'
+  printf '%s\n' "$cmp" | grep -q 'run totals: peak_footprint_mb  *24800  *-  *changed' || { echo "self-test FAIL: compare peak footprint"; ok=0; }
+  printf '%s\n' "$cmp" | grep -q 'dstorage totals: decode_cpu_ms  *20.0  *-' || { echo "self-test FAIL: compare dstorage totals"; ok=0; }
   chk 'phase 2: BAREMETAL_PLAIN_READS=1'
   chk '1 frames, measured wall 0.100s, median frame 100.00ms, median FPS 10.00, p5 FPS 10.00'
   chk 'phase 3: BAREMETAL_PLAIN_READS=0'
@@ -664,6 +729,9 @@ case "${1:-}" in
     [ $# -eq 3 ] || { echo "usage: $0 --compare <before.log> <after.log>" >&2; exit 2; }
     for log in "$2" "$3"; do [ -f "$log" ] || { echo "not a file: $log" >&2; exit 2; }; done
     compare "$2" "$3"; exit ;;
+  --kv)
+    [ $# -eq 2 ] && [ -f "$2" ] || { echo "usage: $0 --kv <log>" >&2; exit 2; }
+    summarise "$2" kv; exit ;;
 esac
 log=${1:-}
 if [ -z "$log" ]; then

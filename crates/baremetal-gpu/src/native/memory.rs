@@ -73,6 +73,11 @@ struct Map {
     mapped_at: u64,
 }
 
+fn hash_mapping(hash: &mut impl std::hash::Hasher, at: usize, len: usize, pool: usize, offset: usize) {
+    use std::hash::Hash;
+    (at, len, pool, offset).hash(hash);
+}
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -85,7 +90,7 @@ struct Inner {
     /// [`PoolTable::signature`]s computed at generation `.0`, by range: a world frame asks for
     /// the same large views' signatures thousands of times between two changes of the table, and
     /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
-    signatures: (u64, std::collections::HashMap<(usize, usize), Option<u64>>),
+    signatures: (u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>),
     /// The title ranges mappings changed over, with the generation of each change, oldest first
     /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
     /// from which the log is whole.
@@ -344,7 +349,7 @@ impl PoolTable {
     /// it does: a hash of the mappings it crosses (title address, length, pool, offset), which
     /// must follow one another in title addresses. `None` where part of it is not mapped.
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hasher;
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
         let mut g = self.lock();
@@ -361,11 +366,11 @@ impl PoolTable {
                 return None;
             }
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (at, m.len, m.pool, m.offset).hash(&mut h);
+            hash_mapping(&mut h, at, m.len, m.pool, m.offset);
             let mut title_end = at + m.len;
             while end > title_end {
                 let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
-                (title_end, next.len, next.pool, next.offset).hash(&mut h);
+                hash_mapping(&mut h, title_end, next.len, next.pool, next.offset);
                 title_end += next.len;
             }
             Some(h.finish())
@@ -375,6 +380,14 @@ impl PoolTable {
             g.signatures.1.insert((addr, len), signature);
         }
         signature
+    }
+
+    /// The same hash as `signature` for a range wholly within this captured mapping.
+    pub(super) fn single_mapping_signature(m: &super::addr::Mapping) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        hash_mapping(&mut hash, m.at as usize, m.len as usize, m.pool, m.offset as usize);
+        hash.finish()
     }
 
     /// A number that changes whenever a pool or a mapping does: what a table built from
@@ -435,11 +448,6 @@ impl PoolTable {
             .filter_map(|(&at, m)| Some((at, m.len, g.pools.get(&m.pool)?.clone(), m.offset)))
             .collect();
         (g.generation, maps)
-    }
-
-    /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
-    pub fn released_pending(&self) -> bool {
-        !self.lock().released.is_empty()
     }
 
     /// Pools released since the last call; the host drops their buffers.

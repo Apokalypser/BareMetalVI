@@ -486,6 +486,22 @@ tested here at the scale of a world dispatch; the earlier test of it (`a_32_lane
 ran one group. The `split_wave_tests` that check a refusal of the paths before the retry now
 ask without it (`fast_path`).
 
+#### The unpaired fallback for a barrier a wave64 group reaches unevenly (#12, #308)
+
+The paired form is one host program counter for the group's console waves, so a title `s_barrier`
+only some waves reach refuses ("an s_barrier the console waves of a lockstep group may reach
+unevenly"). Refused there after every proof (each thread once, each live wave alike in a group
+loop, the unroller), a wave64 group now falls back to the unpaired form: each console wave on host
+waves of its own, as a wave32 group runs (above), where every wave arrives at the barrier as on
+the console, which each wave follows its own program counter to; nothing shares a program counter
+across console waves, so a wave that takes another way around the barrier runs apart from the
+others, as on the console. A wave32 group is that form already and still refuses. #254's LDS
+write-after-write and write-after-read barriers put 16 world-corpus programs in this shape (the
+barrier under a guard one wave's lanes pass and the other's do not, LDS under another the barrier
+does not cover, in a loop whose trip count is not constants); the fallback translates all 16 and
+no other output changes. Test:
+`gfx_refusal_tests::a_wave64_group_reaching_a_barrier_unevenly_runs_unpaired_instead`.
+
 ### If-conversion for groups of several console waves (#376)
 
 `emit/lower/predicate.rs` implements the acyclic part of this design for wave64 compute
@@ -870,7 +886,7 @@ A translator change can be checked against every shader a title registers withou
    The second stderr line says how many containers were distinct, how many came from the cache and how many were translated. For a quick signal while iterating, `--sample N` sweeps a fixed one in N of the folder's files (chosen by name, the same in every tree), alone or added to `--list` (for example the names `compare.sh --names` gives for the refusal being worked on); sweep both trees with the same flags. The full sweep stays the rule before a change is merged.
 3. **Compare.** `tools/corpus/compare.sh base.tsv` tallies one sweep: outcomes per stage, and the refusal reasons by count (code offsets and the numbers of a range taken out, so one reason is one line). `tools/corpus/compare.sh base.tsv new.tsv` says what changed, in four groups: **newly translated**; **REGRESSIONS** (translated before; refused, panicking or timing out now); **output changed** (translated before and after, with another fingerprint); **other reason now**. `--world FILE` takes the names of the shaders a reference run bound (`<stage>_<hash>.bin`, one a line) and adds how many of each count are among them: a change that helps those shows in the game at once. `--names TEXT` lists the files whose reason contains `TEXT`, `--show N` sets how many names a group lists, and `--self-test` runs the script on made-up sweeps (CI runs it).
 
-Reading a comparison: no regression is the bar, and every "output changed" shader needs an explanation. It is either the point of the change or a side effect to understand before the change is kept.
+Reading a comparison: no regression is the bar, and every "output changed" shader needs an explanation. The bar is enforced: a PR that touches `crates/baremetal-shader/` must report the counts (and the `SHADER_OPT` value used) in the "Shader corpus sweep" section of its body, and the CI lint job fails without it (`tools/ci/check-sweep-section.sh`). The sweep itself still runs on a team Mac, since the corpus never leaves it. It is either the point of the change or a side effect to understand before the change is kept.
 
 The fingerprint is a hash (std's `DefaultHasher`) of the DXIL and of the `Debug` text of the rest of the `HostShader`. Two sweeps of one build are identical but for the times. Fingerprints compare only between builds of one toolchain with the same `HostShader` fields: a change that adds a field changes every fingerprint, and the comparison then reports every translated shader as "output changed". Give each tree its own target directory (cargo's default does that; one `CARGO_TARGET_DIR` for both does not): cargo decides what to rebuild from file times, and with one directory for two trees the second sweep can run the first tree's translator without saying so.
 

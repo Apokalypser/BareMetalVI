@@ -10,7 +10,7 @@ Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commit
 
 ## Set up
 
-Follow [Get it running](README.md#get-it-running) in the README. Put the toolchain pinned in `rust-toolchain.toml` first on `PATH` to avoid mixing it with Homebrew's compiler. The runtime ships for native macOS. Cross tools are still needed for the PE test fixtures and the legacy Windows checks in `tools/macos/verify.sh`.
+Follow [Get it running](README.md#get-it-running) in the README. Put the toolchain pinned in `rust-toolchain.toml` first on `PATH` to avoid mixing it with Homebrew's compiler. The runtime ships for native macOS. Cross tools are still needed for the PE test fixtures.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
@@ -40,6 +40,7 @@ cargo xtask policy
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
 4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
 5. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
+6. One merge at a time, and the regression gate after each (#58): `tools/macos/gate.sh <merge commit>` on a team Mac runs the title once headless through the run queue and compares it with the last PASS row of its ledger (the script's header lists the checks). Nothing else merges until it reports. On FAIL, revert the merge before anything else lands. If several commits landed ungated, `tools/macos/gate.sh --bisect <good> <bad>` finds the one to revert.
 
 ### Evidence
 
@@ -48,7 +49,7 @@ Put it in the pull request body (the template has the block). Without it the pul
 1. **Picture change:** `tools/macos/bench.sh` on the named scene, 3 runs before and 3 after. Until the M0 picture score exists, give the bench rows and say in words what changed in the picture. Pictures stay on your machine. A scene profile is your own save of the title in a folder `<scene>/data.clean` under `BENCH_PROFILES`; today only the house scene has been used.
 2. **Speed change:** median fps of 3 runs before and after; the gain must exceed the run-to-run spread printed in [docs/status.md](docs/status.md).
 3. **Stability change:** the number of runs and minutes without the failure signature, against the baseline rate.
-4. **Translator change:** a corpus sweep compare (AGENTS.md, "Checking a translator change") with no regression, and every changed output explained.
+4. **Translator change:** a corpus sweep compare (AGENTS.md, "Checking a translator change") with no regression, and every changed output explained, in the template's "Shader corpus sweep" section. Required: CI fails a PR under `crates/baremetal-shader/` whose body lacks it or whose `Regressions:` is not 0.
 5. **Bug found by reading code:** a unit test that fails without the fix.
 6. Tests-only and docs-only pull requests are exempt. "Looks better" is not evidence.
 
@@ -56,7 +57,7 @@ Put it in the pull request body (the template has the block). Without it the pul
 
 Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/switches.md](docs/switches.md) is generated from it.
 
-1. No registry row, no merge. The row (or its text) names the kind, the default, the owner issue and, for a kill switch or experiment, the expiry date. The registry's check is not on yet (M0, #513), so reviewers check for the row until it is.
+1. No registry row, no merge. The row (or its text) names the kind, the default, the owner issue and, for a kill switch or experiment, the expiry date. `cargo xtask switches --check` fails on a name that code or a script reads without a row (#22).
 2. Lifetimes: a **kill switch** for a new path expires 7 days after merge (delete the switch or revert the path); an **experiment** is off by default and expires in 14 days with a bench verdict in its issue, or it is deleted. Other switches are permanent; diagnostics are off by default and their code lives in a trace module.
 3. Names are `BAREMETAL_<AREA>_<THING>`, positive only (no `NO_`), with a `TRACE_` or `DUMP_` prefix for diagnostics and no bare words.
 4. One parser: read switches through the registry, not `std::env::var`.
@@ -96,8 +97,7 @@ and Swift launcher changes skip the Rust suite and native packaging checks. Crat
 
 | Job | What it checks |
 | --- | --- |
-| Format, policy and scripts | Runs rustfmt on new `.rs` files, the policy and advisory switch checks, and portable script tests on Ubuntu. |
-| Clippy (Windows target) | Lints the Windows target on Ubuntu. |
+| Format, policy and scripts | Runs rustfmt on new `.rs` files, the policy and switch registry checks, and portable script tests on Ubuntu. |
 | Run GPU-free unit tests | Runs portable tests on Ubuntu, including core and recomp unit tests. |
 | macOS compilation, Clippy and tests | One Mac runs native packaging tests under Bash 3.2, lints both macOS targets, compiles selected test targets, and runs the selected platform, loader, HLE, app and runtime suites. Hosted runners compile the Metal tests and skip execution (#667). |
 | Unit tests (no GPU, no converter) | Reports Ubuntu tests and the required macOS results to the ruleset. HLE, app and runtime results remain advisory. |

@@ -19,16 +19,15 @@ if xcode-select -p >/dev/null 2>&1; then ok "Xcode command line tools"
 else fail "Xcode command line tools are missing: run  xcode-select --install"; fi
 
 source tools/macos/native-binary.sh
+source tools/macos/prereqs.sh
 if ! find_rustup; then
   fail "rustup is missing: install it from https://rustup.rs (Homebrew's plain 'rust' package will not work)"
 elif [[ -n "$rustup_found" ]]; then
   warn "rustup is in $rustup_found but not on your PATH; using it. Open a new terminal, or add that folder to your PATH"
 else ok "rustup"; fi
 
-MSC="${BAREMETAL_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}"
-msc_exports=$([[ -f "$MSC" ]] && nm -gU "$MSC" 2>/dev/null || true)
-if [[ -f "$MSC" && "$msc_exports" != *_IRCompilerSetFunctionConstantResourceSpace* ]]; then
-  # Converters before 3.0 lack this export and need array textures, which baremetal does not bind (#295).
+msc_locate
+if [[ -f "$MSC" ]] && ! msc_is_current; then
   warn "the Metal Shader Converter at $MSC is older than 3.0, and baremetal refuses it"
   echo "        Install Apple's 3.0 or newer from https://developer.apple.com/metal/shader-converter/"
 elif [[ -f "$MSC" ]]; then ok "Metal Shader Converter ($MSC)"
@@ -46,9 +45,7 @@ ok "toolchain ready"
 
 echo
 echo "Building baremetal (release, arm64). The first build takes a few minutes."
-# The toolchain's own bin first: a Homebrew rustc earlier on PATH is not the pinned one.
-sysroot=$(rustup run 1.98.1 rustc --print sysroot)
-export PATH="$sysroot/bin:$PATH"
+use_pinned_toolchain
 bin=$(native_binary) || fail "could not locate the Cargo build output"
 cargo build --release -p baremetal
 [[ ! -x "$bin" ]] || stage_native_bundle "$bin" >/dev/null || fail "could not stage baremetal.app bundle"

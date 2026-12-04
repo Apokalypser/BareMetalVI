@@ -372,17 +372,29 @@ fn free_gap(lowest: usize, highest: usize, len: usize, align: usize) -> Option<u
 
 /// The process's memory footprint in bytes (what the system charges it for).
 pub fn footprint() -> usize {
+    // `task_vm_info`: `phys_footprint` is the u64 at byte 144.
+    vm_info_word(18)
+}
+
+/// The largest [`footprint`] the process has had since it started, in bytes: the kernel's own
+/// lifetime maximum, not a sample.
+pub fn footprint_peak() -> usize {
+    // `task_vm_info`: `ledger_phys_footprint_peak` is the u64 at byte 168 (revision 3 on).
+    vm_info_word(21)
+}
+
+/// The u64 at word `i` of this task's `task_vm_info`, 0 if the kernel's has no such word.
+fn vm_info_word(i: usize) -> usize {
     const TASK_VM_INFO: i32 = 22;
     unsafe extern "C" {
         fn task_info(task: MachPort, flavor: i32, info: *mut u64, count: *mut u32) -> KernReturn;
     }
-    // `task_vm_info`: `phys_footprint` is the u64 at byte 144.
     let mut info = [0u64; 64];
     let mut count = 128u32;
     // SAFETY: a buffer of `count` 32-bit words.
     let kr = unsafe { task_info(task(), TASK_VM_INFO, info.as_mut_ptr(), &mut count) };
-    if kr == KERN_SUCCESS && count >= 38 {
-        info[18] as usize
+    if kr == KERN_SUCCESS && count as usize >= 2 * (i + 1) {
+        info[i] as usize
     } else {
         0
     }

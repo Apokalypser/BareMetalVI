@@ -16,14 +16,12 @@ use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
 use crate::hold::{Held, HoldKind, Item, ValueWait, World};
-use std::collections::{HashMap, VecDeque};
+use baremetal_core::fast_hash::{HashMap, HashSet};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
-use baremetal_core::frame_overlap;
-#[cfg(target_os = "macos")]
-use baremetal_core::frame_overlap::Lease;
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{Metric, Timer};
 
@@ -76,8 +74,6 @@ pub struct TitleList<B: GraphicsBackend> {
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
-    #[cfg(target_os = "macos")]
-    pub(super) packet_epoch: u64,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -102,8 +98,6 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
-            #[cfg(target_os = "macos")]
-            packet_epoch: 0,
         }
     }
 }
@@ -113,20 +107,7 @@ impl<B: GraphicsBackend> TitleList<B> {
     pub fn reset(&mut self) {
         #[cfg(target_os = "macos")]
         super::metalfx::forget(std::ptr::from_ref(self) as usize);
-        #[cfg(target_os = "macos")]
-        let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
-        #[cfg(target_os = "macos")]
-        { self.packet_epoch = epoch; }
-    }
-
-    /// The list-local reset returns its previous recording for retirement under TITLE.
-    #[cfg(target_os = "macos")]
-    pub(super) fn retire_recording(&mut self) -> Self {
-        super::metalfx::forget(std::ptr::from_ref(self) as usize);
-        let old = std::mem::take(self);
-        self.packet_epoch = old.packet_epoch.wrapping_add(1);
-        old
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
@@ -276,8 +257,7 @@ enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     /// [`Title::make_unmade`] makes both, it holds its queue as a refused Signal does, and is never
     /// dropped: every waiter on the value would wait forever (#486, #532).
     Unmade(usize, usize, u64, u64),
-    #[cfg(target_os = "macos")]
-    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>, Option<Lease>),
+    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
 }
 
 /// Queue Signals and Waits, and CPU Signals, whose queue or fence the backend could not make
@@ -393,14 +373,32 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// GPU-written textures waiting to be copied back into title memory.
     pub(super) back: super::textures::Back<B>,
     /// Keys of textures realized but not yet uploaded once.
-    pub(super) unloaded: std::collections::HashSet<usize>,
+    pub(super) unloaded: HashSet<usize>,
     /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
-    pub(super) barrier_owned: std::collections::HashSet<usize>,
+    pub(super) barrier_owned: HashSet<usize>,
     /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
-    pub(super) barrier_mapped: std::collections::HashSet<usize>,
+    pub(super) barrier_mapped: HashSet<usize>,
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
+    /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
+    /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
+    #[cfg(target_os = "macos")]
+    pub(super) ensure_memo: HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
+    #[cfg(target_os = "macos")]
+    pub(super) ensure_dense: baremetal_core::fast_hash::HashMap<u64, Vec<super::textures::bake::EnsureFastSlot>>,
+    #[cfg(target_os = "macos")]
+    pub(super) ensure_slow_scratch: Vec<(usize, [u8; 12])>,
+    #[cfg(target_os = "macos")]
+    pub(super) ensure_tex_scratch: Vec<(usize, [u8; 12], usize, Option<(u64, [u32; 14])>)>,
+    #[cfg(target_os = "macos")]
+    pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
+    #[cfg(target_os = "macos")]
+    pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
+    pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
+    #[cfg(target_os = "macos")]
+    pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -442,7 +440,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) pool_alias_gen: u64,
     /// Live sampled textures whose leading unmapped fine mips were trimmed on creation, plus the
     /// [`PoolTable::generation`] last checked for newly mapped fine mips (`upgrade_trimmed_textures`).
-    pub(super) trimmed: std::collections::HashSet<usize>,
+    pub(super) trimmed: HashSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
@@ -456,7 +454,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) pending_epochs: PendingEpochs<B::Fence>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
     /// GPU copy named a level it would have been made without ([`Self::full_levels`]).
-    pub(super) full: std::collections::HashSet<usize>,
+    pub(super) full: HashSet<usize>,
     /// Textures a draw that takes views from the heap at indices in its constants named, with the
     /// submission (`sync_serial`) it was recorded before (`textures/bake.rs`): kept meanwhile.
     pub(super) heap_read: HashMap<usize, u64>,
@@ -489,8 +487,15 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Resource objects whose host texture placed views name too: each view's address, key and
     /// description.
     pub(super) shared: HashMap<usize, Vec<(u64, usize, super::textures::TextureInfo)>>,
+    pub(super) shared_by_view: HashMap<usize, usize>,
+    #[cfg(target_os = "macos")]
+    pub(super) upload_in_flight: bool,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
+    /// Host-only fence used by `signal_internal` / `poll_internal`: not a title COM fence, so
+    /// never inserted into `fences` or returned by [`Self::completed`].
+    #[cfg(target_os = "macos")]
+    internal_fence: Option<Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
     #[cfg(target_os = "macos")]
     timer_pump_handoff: super::timer_wake::PumpHandoff,
@@ -565,10 +570,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         back.set_mode(&host, super::textures::BackMode::from_env());
         Title {
             host,
-            pipelines: HashMap::new(),
-            rect_pipes: HashMap::new(),
-            console_pipes: HashMap::new(),
-            thread_pipes: HashMap::new(),
+            pipelines: Default::default(),
+            rect_pipes: Default::default(),
+            console_pipes: Default::default(),
+            thread_pipes: Default::default(),
             flow_snaps: Vec::new(),
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
@@ -576,10 +581,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             textures: Default::default(),
             budget: Default::default(),
             back,
-            unloaded: std::collections::HashSet::new(),
-            barrier_owned: std::collections::HashSet::new(),
-            barrier_mapped: std::collections::HashSet::new(),
+            unloaded: Default::default(),
+            barrier_owned: Default::default(),
+            barrier_mapped: Default::default(),
             sync_serial: 0,
+            #[cfg(target_os = "macos")]
+            ensure_memo: Default::default(),
+            #[cfg(target_os = "macos")]
+            ensure_dense: Default::default(),
+            #[cfg(target_os = "macos")]
+            ensure_slow_scratch: Vec::new(),
+            #[cfg(target_os = "macos")]
+            ensure_tex_scratch: Vec::new(),
+            #[cfg(target_os = "macos")]
+            bake_scan_scratch: None,
+            #[cfg(target_os = "macos")]
+            held_scan_scratch: None,
+            held_reval_scratch: Default::default(),
+            #[cfg(target_os = "macos")]
+            held_scanned: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -593,13 +613,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             glyph_probe_frame: u64::MAX,
             probe_buf: Vec::new(),
             surface: None,
-            pending: HashMap::new(),
+            pending: Default::default(),
             placed: Default::default(),
-            shared: HashMap::new(),
+            shared: Default::default(),
+            shared_by_view: Default::default(),
+            #[cfg(target_os = "macos")]
+            upload_in_flight: false,
             placed_reach: 0,
-            copies_of: HashMap::new(),
-            at_memory: HashMap::new(),
-            at_pool: HashMap::new(),
+            copies_of: Default::default(),
+            at_memory: Default::default(),
+            at_pool: Default::default(),
             pool_alias_gen: 0,
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
@@ -607,11 +630,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             gpu_epoch: 0,
             retired_epoch: 0,
-            queue_fences: HashMap::new(),
+            queue_fences: Default::default(),
             pending_epochs: VecDeque::new(),
             full: Default::default(),
-            heap_read: HashMap::new(),
-            alias_copies: HashMap::new(),
+            heap_read: Default::default(),
+            alias_copies: Default::default(),
             covered: Default::default(),
             covered_queue: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
@@ -619,17 +642,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
-            queues: HashMap::new(),
-            fences: HashMap::new(),
-            requested: HashMap::new(),
-            waiting: HashMap::new(),
+            queues: Default::default(),
+            fences: Default::default(),
+            #[cfg(target_os = "macos")]
+            internal_fence: None,
+            requested: Default::default(),
+            waiting: Default::default(),
             unmade: Unmade::default(),
-            ghosts: HashMap::new(),
+            ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
-            actions: HashMap::new(),
+            actions: Default::default(),
             next_action: 0,
             stats: Stats::default(),
         }
@@ -741,8 +766,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         // After the values are read: the work they cover is done, so what it wrote is in title
         // memory before the title sees them.
-        self.copy_back();
+        self.copy_back_counted();
         values
+    }
+
+    /// [`Self::copy_back`], counted on the frame line: `copy_back` (time), `copy_back_bytes` (#2).
+    fn copy_back_counted(&mut self) {
+        #[cfg(target_os = "macos")]
+        let (_timer, bytes) = (Timer::new(Metric::CopyBack), self.stats.copied_back_bytes);
+        self.copy_back();
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(
+            Metric::CopyBackBytes,
+            self.stats.copied_back_bytes - bytes,
+        );
     }
 
     /// Fence `key`'s completed value (made with `initial` if it has no backend fence yet).
@@ -752,7 +789,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Err(_) => self.unmade.cpu.get(&key).copied().unwrap_or(initial),
         };
         // As in `completed`: read first, then copy back.
-        self.copy_back();
+        self.copy_back_counted();
         value
     }
 
@@ -778,6 +815,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.fence_value(key, initial) >= value
     }
 
+    /// What blocks this thread until fence `key` reaches `value` (see `ComputeBackend::blocker`),
+    /// when nothing is held that a pump could release: only GPU work in flight can signal it.
+    pub fn blocker(&mut self, key: usize, initial: u64, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        if !self.held.is_empty() {
+            return None;
+        }
+        let f = self.fence(key, initial).ok()?;
+        self.host.backend.blocker(&f, value)
+    }
+
     /// `ExecuteCommandLists` on title queue `queue`: the lists' segments join what the queue holds
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
@@ -797,8 +844,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.held.push(queue, Item::Segment(Rc::new(list), waits));
         }
         // After the lists: what they wrote into objects that placed views of other formats read.
-        if let Some(mut copies) = self.alias_copy_list() {
-            copies.frame_leases = frame_overlap::submission_leases(0);
+        if let Some(copies) = self.alias_copy_list() {
             self.stats.segments += 1;
             self.held.push(queue, Item::Segment(Rc::new(copies), Vec::new()));
         }
@@ -831,6 +877,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.actions.insert(n, action);
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
+    }
+
+    /// Queues a host-only fence signal behind the work on `queue`, without adding the fence to
+    /// `self.fences` (so [`Self::completed`] never reports a non-COM pointer to `sync_host`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn signal_internal(&mut self, queue: usize, value: u64) -> Result<(), String> {
+        let q = self.queue(queue)?;
+        let f = match &self.internal_fence {
+            Some(f) => f.clone(),
+            None => {
+                let f = Rc::new(self.host.backend.create_fence(0)?);
+                self.internal_fence = Some(f.clone());
+                f
+            }
+        };
+        let n = self.next_action;
+        self.next_action += 1;
+        self.actions.insert(n, QueuedAction::Signal(q, f, value));
+        self.held.push(queue, Item::Signal(n, 0));
+        self.pump();
+        Ok(())
+    }
+
+    /// Completed value of the host-only fence signalled by [`Self::signal_internal`].
+    #[cfg(target_os = "macos")]
+    pub(crate) fn poll_internal(&mut self) -> u64 {
+        self.pump();
+        self.internal_fence
+            .as_ref()
+            .map_or(0, |f| self.host.backend.completed(f))
     }
 
     /// Queue waits remain on the CPU until completion, including committed producers.
@@ -942,6 +1018,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.upload_in_flight {
+            return;
+        }
         #[cfg(target_os = "macos")]
         self.timer_pump_handoff.pumped();
         #[cfg(target_os = "macos")]
@@ -1061,14 +1141,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            let leases = if frame_overlap::mode() == frame_overlap::Mode::Off {
-                Vec::new()
-            } else {
-                lists.iter().flat_map(|l| l.frame_leases.iter().cloned()).collect()
-            };
-            match frame_overlap::encode(leases.clone(), || host.execute(&q, &refs, &[], &signals)) {
+            match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
-                    back.submitted(host, textures, ours, leases);
+                    back.submitted(host, textures, ours);
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
                         let epoch = *gpu_epoch;
@@ -1118,12 +1193,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         return false;
                     }
                 }
-                #[cfg(target_os = "macos")]
-                Some(QueuedAction::Present(queue, surface, planes, lease)) => {
+                Some(QueuedAction::Present(queue, surface, planes)) => {
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
-                    match frame_overlap::encode(lease.iter().cloned().collect(), || {
-                        host.backend.try_present(queue, surface, &planes)
-                    }) {
+                    match host.backend.try_present(queue, surface, &planes) {
                         Ok(false) => return false,
                         Ok(true) => {}
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
@@ -1227,10 +1299,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// work: the first under the others, each later one blended over by its alpha.
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
-    #[cfg(target_os = "macos")]
-    pub(super) fn present(
-        &mut self, queue: usize, keys: &[usize], lease: Option<Lease>,
-    ) -> Result<bool, String> {
+    pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
         self.pump();
         if self.surface.is_none() {
             return Ok(false);
@@ -1243,7 +1312,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(surface) = &self.surface {
             let n = self.next_action;
             self.next_action += 1;
-            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex, lease));
+            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex));
             self.held.push(queue, Item::Signal(n, 0));
         }
         self.pump();
@@ -1385,6 +1454,18 @@ mod timer_cpu_tests {
     }
 
     #[test]
+    fn internal_signal_never_appears_in_completed() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.signal_internal(1, 5).unwrap();
+        assert!(t.completed().is_empty(), "internal fence must not enter title fences");
+        assert_eq!(t.poll_internal(), 0);
+        let f = t.internal_fence.clone().unwrap();
+        t.host.backend.signal(&f, 5);
+        assert_eq!(t.poll_internal(), 5);
+        assert!(t.completed().is_empty(), "completed() must still exclude internal fence");
+    }
+
+    #[test]
     fn an_imminent_submit_only_defers_one_timer_pump() {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         t.hold_limit = None;
@@ -1435,6 +1516,8 @@ mod timer_cpu_tests {
     #[test]
     fn a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be() {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        // Copy-back (on by default) gives each queue's work a signal of its own; this counts the title's.
+        t.set_texture_back(false);
         t.host.backend.refuse_fences.set(true);
         t.signal_queue(1, 2, 0, 3);
         t.held

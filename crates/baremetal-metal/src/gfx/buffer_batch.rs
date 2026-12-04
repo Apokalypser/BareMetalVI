@@ -15,6 +15,16 @@ impl Heap {
                 .read_volatile()
         }
     }
+
+    #[inline]
+    pub(super) fn effective_argument_words(&self, index: usize) -> Option<[u64; 3]> {
+        if self.guest.has_active()
+            && let Some(resolved) = self.guest.lookup_or_resolve(self.buf(), index)
+        {
+            return resolved.map(|(gpu, size)| [gpu, 0, u64::from(size)]);
+        }
+        Some(self.argument_words(index))
+    }
 }
 
 impl Metal {
@@ -80,9 +90,13 @@ impl Metal {
         assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
         let dense = heap.dense.as_ref().expect("dense heap");
+        let guest_active = heap.guest.has_active();
         let writes: Vec<_> = entries
             .iter()
             .map(|e| {
+                if guest_active {
+                    heap.guest.clear_active(e.index);
+                }
                 let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
                 let id =
                     (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;

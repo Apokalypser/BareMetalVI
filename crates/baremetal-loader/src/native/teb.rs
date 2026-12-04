@@ -37,8 +37,6 @@ const OFF_PEB_IMAGE_BASE: usize = 0x10;
 
 struct LiveThread {
     teb: usize,
-    port: super::threadctl::ThreadPort,
-    tid: u32,
     tls_array: usize,
     /// TLS blocks allocated after this thread started (for late-loaded DLLs),
     /// freed when its TEB is dropped.
@@ -48,15 +46,6 @@ struct LiveThread {
 /// Every live thread with a TEB. Lock order with `TLS_MODULES`: always lock
 /// `TLS_MODULES` before `LIVE`.
 static LIVE: Mutex<Vec<LiveThread>> = Mutex::new(Vec::new());
-
-/// The threads that have a TEB now (for the thread dump).
-pub fn live_threads() -> Vec<(usize, super::threadctl::ThreadPort, u32)> {
-    LIVE.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|t| (t.teb, t.port, t.tid))
-        .collect()
-}
 
 static TLS_MODULES: Mutex<Vec<TlsTemplate>> = Mutex::new(Vec::new());
 static PEB: AtomicUsize = AtomicUsize::new(0);
@@ -173,8 +162,6 @@ impl ThreadTeb {
             .unwrap_or_else(|e| e.into_inner())
             .push(LiveThread {
                 teb: teb as usize,
-                port: super::threadctl::ThreadPort::current(),
-                tid: baremetal_platform::thread::current_id(),
                 tls_array: tls_array.as_ptr() as usize,
                 late_blocks: Vec::new(),
             });

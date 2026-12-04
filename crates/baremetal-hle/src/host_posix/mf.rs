@@ -17,7 +17,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::modules::xgameruntime::HRESULT;
+type HRESULT = i32;
 
 const S_OK: HRESULT = 0;
 const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: HRESULT = 0xC00D_36C4_u32 as i32;

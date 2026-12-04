@@ -30,9 +30,9 @@ type Words = [u64; 3];
 pub(super) struct Check {
     dependencies: Option<table_clean::Dependencies>,
     // Each certified table points into its heap's sorted list of ordered typed slots.
-    covered: HashMap<table_clean::Table, Range<usize>>,
-    ordered: HashMap<*const (), Vec<usize>>,
-    writes: HashMap<Slot, Words>,
+    covered: CacheMap<table_clean::Table, Range<usize>>,
+    ordered: CacheMap<*const (), Vec<usize>>,
+    writes: CacheMap<Slot, Words>,
     compared: usize,
     differences: usize,
     invalidated: usize,
@@ -182,7 +182,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
-        if self.descriptor_batch == Mode::Off
+        if self.guest_mode != PrepMode::Off || self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
             || super::super::silent::on()
@@ -194,7 +194,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let dependencies = self.batch_dependencies();
         let checking = self.descriptor_batch == Mode::Check;
         check.dependencies = checking.then_some(dependencies);
-        let mut heaps = HashMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::new();
+        let mut heaps = CacheMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::default();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch {
@@ -258,9 +258,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                self.classify_changes(heap, span, dependencies, &mut quick, |index| {
+                self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
                     // SAFETY: records_readable covers the whole heap, including this slot.
-                    unsafe { record_loaded(heap.start + index as u64 * step) }
+                    (unsafe { record_loaded(heap.start + index as u64 * step) }, true, None)
                 });
                 for &(index, record, kind) in &quick {
                     // This slot may still hold a promoted Metal view when its table is used.

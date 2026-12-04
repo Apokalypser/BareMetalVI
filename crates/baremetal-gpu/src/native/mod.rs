@@ -35,11 +35,14 @@ pub(crate) fn pass_on() -> bool {
 mod ab;
 pub mod addr;
 pub mod console_state;
+mod command_verify;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
+mod fast_trace;
 pub mod descriptors;
+pub(crate) mod dropped_work;
 pub mod freed;
 mod entries;
 pub(super) mod exposure;
@@ -48,27 +51,33 @@ pub(crate) mod ambient;
 #[cfg(target_os = "macos")]
 pub(crate) mod bvh_copy_trace;
 #[cfg(target_os = "macos")]
+mod dispatch_how;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
+mod present_dump;
+#[cfg(target_os = "macos")]
 mod metalfx;
+pub mod prep_error;
 #[cfg(target_os = "macos")]
 mod root_words;
 pub mod host;
+#[cfg(target_os = "macos")]
+pub(crate) use command_verify::PrepMode as GuestMode;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
 pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
 pub mod memory;
-#[cfg(target_os = "macos")]
-mod packet_prep;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
 #[cfg(target_os = "macos")]
 mod pipeline_trace;
+mod prep_slot;
 pub mod shaders;
 pub mod silent;
 pub mod state;
@@ -120,11 +129,7 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
         count(Metric::KernelReads, 1);
         kernel_read(at, out)
     }
-    #[cfg(windows)]
-    {
-        crate::host::read_into(at, out)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (at, out);
         false

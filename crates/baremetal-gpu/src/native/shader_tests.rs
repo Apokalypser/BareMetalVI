@@ -122,6 +122,41 @@ fn compute_pipelines_are_cached_by_the_content_of_their_dxil() {
     assert_eq!(t.shaders.pipelines, 2);
 }
 
+/// One program in two title pipelines whose root constants sit in other root slots translates to
+/// the same DXIL with other user data: each gets a pipeline with its own binding, as the second
+/// would otherwise fill its arguments from the first's slots (#18).
+#[test]
+fn compute_pipelines_of_one_dxil_keep_each_binding() {
+    let code = [
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    // Four dwords of root constants (user data 0) in root slot `slot`.
+    let translate = |slot: u8| {
+        let mut constants = [0u8; 32];
+        constants[0] = 0x41;
+        constants[4..6].copy_from_slice(&[2, 0]);
+        constants[16] = 1;
+        constants[20..23].copy_from_slice(&[4, 0, slot]);
+        constants[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        shaders::translate(&crate::pipeline::test_compute_container(&code, &[constants], 4)).expect("translates")
+    };
+    let (zero, one) = (translate(0), translate(1));
+    assert_eq!(zero.dxil, one.dxil);
+    assert_ne!(zero.user_data, one.user_data);
+    let Some(mut t) = title() else { return };
+    let (Pipe::Compute(a), Pipe::Compute(b)) = (t.compute_pipe(&zero, "a"), t.compute_pipe(&one, "b")) else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    assert!(!std::rc::Rc::ptr_eq(&a, &b));
+    assert_eq!(a.binding.as_ref().unwrap().user_data, zero.user_data);
+    assert_eq!(b.binding.as_ref().unwrap().user_data, one.user_data);
+    assert_eq!((t.shaders.pipelines, t.shaders.cached), (2, 0));
+}
+
 /// A compute pipeline Metal has not compiled within the frame's wait is put off, not refused: a
 /// later use picks it up, and each miss is counted.
 #[test]
@@ -144,18 +179,10 @@ fn a_compute_pipeline_put_off_is_made_by_a_later_use() {
 #[test]
 fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     let Some(mut t) = title() else { return };
-    use shaders::PrewarmComputeShader;
-
-    let shader = |name: &str, digest| PrewarmComputeShader {
-        name: name.to_owned(),
-        source: Some([digest; 32]),
-        shader: host_shader(HwStage::Cs, read("tests/affine.dxil")),
-    };
-    let cs = shader("compute a", 1);
-    let same_dxil = shader("compute b", 2);
-    let mut paged = shader("compute unsupported", 3);
-    paged.shader.memory_writes = true;
-    let (mut left, mut rounds, mut made) = (vec![&cs, &same_dxil, &paged], 0, 0);
+    let cs = ("compute a".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    let mut paged = ("compute b".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    paged.1.memory_writes = true;
+    let (mut left, mut rounds, mut made) = (vec![&cs, &paged], 0, 0);
     while !left.is_empty() {
         let (still, m, failed) = t.prepare_compute_round(left);
         (left, made) = (still, made + m);
@@ -167,18 +194,8 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     assert_eq!(made, 1, "the refused shader is skipped");
     assert_eq!((t.shaders.pipelines, t.shaders.put_off, t.shaders.refusals()), (0, 0, 0));
     t.compile_wait = std::time::Duration::ZERO;
-    let Pipe::Compute(from_dxil) = t.compute_pipe(&cs.shader, "compute a") else {
-        panic!("the prewarmed pipeline was not ready");
-    };
-    for digest in [[1; 32], [2; 32]] {
-        let Some(Pipe::Compute(from_source)) = t.prepared_compute_pipe(&digest) else {
-            panic!("the ready pipeline has no source entry");
-        };
-        assert!(std::rc::Rc::ptr_eq(&from_source, &from_dxil));
-    }
-    assert!(t.prepared_compute_pipe(&[3; 32]).is_none());
-    assert!(title().unwrap().prepared_compute_pipe(&[1; 32]).is_none());
-    assert_eq!((t.shaders.cached, t.shaders.put_off), (3, 0));
+    assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
+    assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
     assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
 }
 

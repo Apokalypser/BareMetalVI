@@ -20,13 +20,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_void};
-#[cfg(windows)]
-use std::os::windows::fs::FileExt;
-#[cfg(windows)]
-use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+use baremetal_core::trace_counters::{Totals, totals_clock};
 use baremetal_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -105,17 +102,8 @@ fn iid_text(iid: *const Guid) -> String {
     unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
 }
 
-/// `HRESULT_FROM_WIN32` of a host error.
-#[cfg(windows)]
-fn from_win32(error: &std::io::Error) -> HRESULT {
-    error
-        .raw_os_error()
-        .map_or(E_INVALIDARG, |e| (0x8007_0000 | (e as u32 & 0xffff)) as i32)
-}
-
 /// The Win32 error a POSIX one stands for, as an `HRESULT`: the inverse of the UCRT's
 /// `_dosmaperr` table (Win32 error to `errno`), with `ERROR_READ_FAULT` for `EIO` and the rest.
-#[cfg(not(windows))]
 fn from_win32(error: &std::io::Error) -> HRESULT {
     use std::io::ErrorKind;
     // `errno` values below 35 are the same on every Unix.
@@ -149,11 +137,6 @@ fn host_error(error: &std::io::Error) -> String {
 /// Reads at `offset` without moving a file position (`ReadFile` with an
 /// offset on Windows, `pread` elsewhere).
 fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    #[cfg(windows)]
-    {
-        file.seek_read(buf, offset)
-    }
-    #[cfg(not(windows))]
     {
         std::os::unix::fs::FileExt::read_at(file, buf, offset)
     }
@@ -199,28 +182,6 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     put(out, file)
 }
 
-/// Goes through `files` on Windows, so paths on our virtual drives work too.
-#[cfg(windows)]
-fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::File> {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
-    if handle as isize == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: a handle we just opened and nobody else owns.
-    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
-}
-
 /// Goes through the POSIX host's drive table, so virtual drives work too.
 #[cfg(target_os = "macos")]
 fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::File> {
@@ -233,7 +194,7 @@ fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::F
     std::fs::File::open(host)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn open_for_reading(_path: *const u16, name: &str) -> std::io::Result<std::fs::File> {
     std::fs::File::open(name)
 }
@@ -546,7 +507,7 @@ struct Lane {
     held: Vec<(u64, Command)>,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: BTreeMap<u64, Pending>,
+    reads: BTreeMap<u64, Request>,
     statuses: BTreeMap<u64, Status>,
     running: BTreeMap<u64, Running>,
     failures: BTreeMap<u64, HRESULT>,
@@ -571,8 +532,6 @@ struct Job {
     seq: u64,
     request: Request,
     staging: u64,
-    /// Keeps the file alive until the job is done (#528, was #475).
-    _file: Option<FileRef>,
 }
 
 // SAFETY: as for `Lane`.
@@ -730,15 +689,14 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let (&seq, first) = lane.reads.first_key_value()?;
-        let request = first.request;
+        let (&seq, &request) = lane.reads.first_key_value()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        let file = lane.reads.pop_first().and_then(|(_, pending)| pending.file);
+        lane.reads.pop_first();
         let started = std::time::Instant::now();
         let thread = std::thread::current();
         lane.running.insert(
@@ -760,7 +718,6 @@ impl Lanes {
             seq,
             request,
             staging,
-            _file: file,
         })
     }
 
@@ -976,51 +933,8 @@ const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Pending),
+    Read(Request),
     Status(Status),
-}
-
-impl Command {
-    /// A read, holding a reference on its file until it is done or dropped.
-    fn read(request: Request) -> Command {
-        Command::Read(Pending { file: FileRef::take(&request), request })
-    }
-}
-
-/// An enqueued read and its hold on the file it reads.
-struct Pending {
-    request: Request,
-    file: Option<FileRef>,
-}
-
-impl std::ops::Deref for Pending {
-    type Target = Request;
-
-    fn deref(&self) -> &Request {
-        &self.request
-    }
-}
-
-/// A reference on a file object of ours, which the title may release once it has enqueued the
-/// read (#528, was #475). `enqueue_status` holds its array the same way.
-struct FileRef(*mut Instance<File>);
-
-impl FileRef {
-    /// The request's file, `AddRef`ed; `None` for a memory source or no source.
-    fn take(request: &Request) -> Option<FileRef> {
-        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
-            return None;
-        }
-        let file = request.source.cast_mut().cast::<Instance<File>>();
-        add_ref_instance(file);
-        Some(FileRef(file))
-    }
-}
-
-impl Drop for FileRef {
-    fn drop(&mut self) {
-        release(self.0);
-    }
 }
 
 /// A status entry to write, holding a reference on its array.
@@ -1047,7 +961,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::read(request));
+    queue(this, Command::Read(request));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1176,6 +1090,26 @@ fn panicked(request: &Request, panic: &(dyn std::any::Any + Send)) -> HRESULT {
 #[cfg(test)]
 const PANIC_TAG: u64 = u64::MAX;
 
+/// `BAREMETAL_TRACE_FRAME_TIME`: what requests read and decompressed over the run, logged once
+/// at exit (#2). Plain requests are copies; packed ones are zlib, BCPack or both. `read_cpu_ms`
+/// reads sources (a plain copy is all read), `decode_cpu_ms` decompresses into destinations; both
+/// are summed over the pool's workers, which run at once, so they are not wall time.
+pub static TOTALS: Totals<5> = Totals::new(
+    "dstorage totals",
+    [
+        "plain_bytes",
+        "packed_bytes",
+        "decoded_bytes",
+        "read_cpu_ms",
+        "decode_cpu_ms",
+    ],
+);
+const PLAIN_BYTES: usize = 0;
+const PACKED_BYTES: usize = 1;
+const DECODED_BYTES: usize = 2;
+const READ_MS: usize = 3;
+const DECODE_MS: usize = 4;
+
 fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HRESULT> {
     #[cfg(test)]
     if request.tag == PANIC_TAG {
@@ -1208,12 +1142,17 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
         }
         let size = request.source_size as usize;
         let mut read = None;
+        let reading = totals_clock();
         return into_destination(request, size, |out| {
             read_into(request, out).map(|()| size).map_err(|error| {
                 let hr = read_hresult(&error);
                 read = Some(error);
                 hr
             })
+        })
+        .inspect(|()| {
+            TOTALS.add_since(READ_MS, reading);
+            TOTALS.add(PLAIN_BYTES, size as u64);
         })
         .map_err(|hr| match &read {
             Some(error) => fail(hr, &format!("copying: {}", host_error(error))),
@@ -1225,10 +1164,13 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
     } else {
         None
     };
+    let reading = totals_clock();
     let source = read_source(request, file_input).map_err(|error| {
         let why = format!("reading the source: {}", host_error(&error));
         fail(read_hresult(&error), &why)
     })?;
+    TOTALS.add_since(READ_MS, reading);
+    let decoding = totals_clock();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1245,6 +1187,9 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    TOTALS.add_since(DECODE_MS, decoding);
+    TOTALS.add(PACKED_BYTES, u64::from(request.source_size));
+    TOTALS.add(DECODED_BYTES, size as u64);
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1410,10 +1355,6 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first.
-        #[cfg(windows)]
-        let _writing = baremetal_gpu::kernel_will_write(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -1567,7 +1508,6 @@ mod tests {
     }
 
     /// Host errors reach the title as the Win32 errors Windows would give (`_dosmaperr`).
-    #[cfg(not(windows))]
     #[test]
     fn host_errors_map_to_their_win32_codes() {
         let hr = |errno| from_win32(&std::io::Error::from_raw_os_error(errno)) as u32;
@@ -1896,7 +1836,7 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::read(r));
+        lane.unsubmitted.push(Command::Read(r));
     }
 
     #[test]
@@ -2029,9 +1969,9 @@ mod tests {
             let mut l = s.lock();
             let lane = l.lanes.get_mut(&0).unwrap();
             lane.unsubmitted.extend([
-                Command::read(bad),
+                Command::Read(bad),
                 status(0),
-                Command::read(good),
+                Command::Read(good),
                 status(1),
             ]);
             l.submit(0);
@@ -2056,7 +1996,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::read(r));
+            .push(Command::Read(r));
         l.submit(0);
         let job = l.start().unwrap();
         let running = running_reads(&l);
@@ -2175,39 +2115,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
-    }
-
-    /// The count of references on a file object: one `AddRef` and its `Release` (#528, was #475).
-    fn file_refs(file: *mut c_void) -> u32 {
-        let add_ref: extern "system" fn(*mut c_void) -> u32 = call(file, 8);
-        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
-        let counted = add_ref(file);
-        release(file);
-        counted - 1
-    }
-
-    /// A queued request keeps its file alive until the request is done or dropped: the title may
-    /// release the file as soon as it has enqueued the read.
-    #[test]
-    fn a_queued_request_holds_a_reference_on_its_file() {
-        let (_dir, file) = file_with(&pattern(64));
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut out = [0u8; 16];
-        assert_eq!(file_refs(file), 1);
-        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
-        assert_eq!(file_refs(file), 2, "the queued request holds no reference on its file");
-
-        // Done: the reference goes. The title's own keeps the file here to count it.
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, pattern(64)[8..24]);
-        assert_eq!(file_refs(file), 1, "a finished request still holds its file");
-
-        // A request that never runs lets go too, when its queue closes.
-        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
-        void(queue, 0x40);
-        assert_eq!(file_refs(file), 1, "a dropped request still holds its file");
     }
 
     #[test]

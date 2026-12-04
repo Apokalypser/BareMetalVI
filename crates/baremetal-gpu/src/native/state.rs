@@ -95,7 +95,6 @@ const APPEND_ALIGNED: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graphics {
-    alpha_to_coverage: bool,
     independent: bool,
     blend: [TargetBlend; 8],
     fill: u32,
@@ -138,7 +137,6 @@ struct Guess {
 impl Default for Graphics {
     fn default() -> Self {
         Graphics {
-            alpha_to_coverage: false,
             independent: false,
             blend: [TargetBlend::default(); 8],
             fill: 3,
@@ -187,7 +185,6 @@ impl Graphics {
             match kind {
                 // D3D12_BLEND_DESC: alpha to coverage, independent blend, 8 targets of 10 words.
                 8 => {
-                    self.alpha_to_coverage = word(data, 0) != 0;
                     self.independent = word(data, 4) != 0;
                     for (i, t) in self.blend.iter_mut().enumerate() {
                         let w = |k: usize| word(data, 8 + i * 40 + k * 4);
@@ -609,8 +606,6 @@ impl Graphics {
 
     pub fn raster(&self) -> Raster {
         Raster {
-            alpha_to_coverage: self.alpha_to_coverage
-                && baremetal_core::switches::ALPHA_TO_COVERAGE.on(),
             front_ccw: self.front_ccw,
             wireframe: self.fill == 2,
             depth_clip: self.depth_clip,
@@ -1048,24 +1043,6 @@ mod tests {
         let unknown_dxgi = 0xFFFF_FFFFu32;
         let g = Graphics { rt_formats: vec![unknown_dxgi], ..Default::default() };
         assert_eq!(g.color_formats(), Err(unknown_dxgi));
-    }
-
-    #[test]
-    fn blend_coverage_uses_word_zero_and_defaults_off() {
-        let mut g = Graphics::default();
-        assert!(!g.raster().alpha_to_coverage);
-        for (coverage, independent) in [(1, 0), (0, 1)] {
-            let mut blend = [0; 82];
-            blend[0] = coverage;
-            blend[1] = independent;
-            let state = sub(8, &blend);
-            // SAFETY: the buffer holds a complete blend subobject.
-            unsafe { g.read(8, state.as_ptr()) };
-            assert_eq!(g.alpha_to_coverage, coverage != 0);
-            assert_eq!(g.independent, independent != 0);
-            assert_eq!(g.raster().alpha_to_coverage,
-                       coverage != 0 && baremetal_core::switches::ALPHA_TO_COVERAGE.on());
-        }
     }
 
     #[test]

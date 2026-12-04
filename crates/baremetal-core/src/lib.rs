@@ -9,7 +9,7 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
-pub mod frame_overlap;
+pub mod fast_hash;
 pub mod logging;
 pub mod policy;
 pub mod switch;
@@ -19,5 +19,3 @@ pub mod trace_counters;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 pub use switch::{env_flag, env_on};
-
-pub mod fast_hash;

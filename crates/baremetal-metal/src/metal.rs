@@ -23,7 +23,7 @@ pub struct Metal {
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
-    pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -39,11 +39,9 @@ pub struct Metal {
     /// `BAREMETAL_TRACE_GPU_FAILS=names`, which keeps the labels and reports without changing how
     /// the GPU runs the work (the status option hid a hang that untraced runs showed).
     pub(crate) encoder_status: bool,
-    /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
-    /// default 0: no limit).
-    pub(crate) passes_per_buffer: usize,
-    /// Fold a full clear into the next render pass when the attachments and ordering permit it.
-    pub(crate) fold_render_clears: bool,
+    /// An explicit command-buffer pass limit, including 0 for no limit.
+    passes_per_buffer: Option<usize>,
+    frame_overlap: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -70,6 +68,7 @@ pub struct Metal {
     /// The kernel that gates a render pass's records at once (`Metal::encode_gates`).
     pub(crate) gates:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    pub(crate) guest: crate::gfx::guest::Translator,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
     pub(crate) gate_dispatches: std::cell::Cell<u64>,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
@@ -85,6 +84,7 @@ pub struct Metal {
     /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
+    pub(crate) compute_pool_ranges: crate::gfx::compute_dependencies::PoolRanges,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -97,53 +97,6 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
-    /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
-    /// are made with private storage, which the GPU may keep compressed; 0 keeps shared storage.
-    pub(crate) private_targets: usize,
-    /// The queue of the blits that copy the CPU's bytes to and from private textures, made at the
-    /// first such copy.
-    pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
-    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): the programs (hex hashes, lower case) whose compute
-    /// passes run on a second queue of the submitting queue until the next barrier.
-    pub(crate) side_programs: Vec<String>,
-    /// The second queue of each queue that moved a pass there, by the first queue's pointer.
-    pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
-    /// Compute passes moved to a second queue so far.
-    pub(crate) side_moves: std::cell::Cell<u64>,
-}
-
-/// `BAREMETAL_PRIVATE_TARGETS`: the narrowest colour render target made private, 0 for none.
-/// A value that is not a whole number counts as 0, with a warning.
-fn private_targets() -> usize {
-    let Ok(raw) = baremetal_core::switches::PRIVATE_TARGETS.var() else {
-        return 0;
-    };
-    let width = raw.trim().parse::<usize>().unwrap_or_else(|_| {
-        tracing::warn!(value = %raw, "BAREMETAL_PRIVATE_TARGETS is not a whole number: off");
-        0
-    });
-    if width > 0 {
-        tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
-    }
-    width
-}
-
-/// `BAREMETAL_SIDE_QUEUE`: the hex hashes listed, lower case; none when unset or empty.
-fn side_programs() -> Vec<String> {
-    let Ok(raw) = baremetal_core::switches::SIDE_QUEUE.var() else {
-        return Vec::new();
-    };
-    let list: Vec<String> = raw
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .map(|h| h.trim().trim_start_matches("0x").to_ascii_lowercase())
-        .filter(|h| h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()))
-        .collect();
-    if !list.is_empty() {
-        tracing::info!(programs = ?list, "metal: compute passes of these programs run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE)");
-    } else if !raw.trim().is_empty() {
-        tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
-    }
-    list
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -157,16 +110,27 @@ fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
     asked && unaligned_typed
 }
 
-/// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
-/// otherwise: no limit (0), the whole submission in one, until other Macs than the one it was
-/// measured on (an M4 Pro) have run the split. 1 is the safest value there; see
-/// docs/native-host.md.
-const PASSES_PER_BUFFER: usize = 0;
+fn pass_limit(explicit: Option<usize>, overlap: bool, passes: usize) -> usize {
+    explicit.unwrap_or_else(|| {
+        // One extra commit at most. Keep short submissions batched (#23).
+        if overlap && passes >= 16 { passes.div_ceil(2) } else { 0 }
+    })
+}
+
+#[test]
+fn frame_overlap_splits_only_long_submissions_once() {
+    assert_eq!(pass_limit(None, false, 32), 0);
+    assert_eq!(pass_limit(None, true, 15), 0);
+    assert_eq!(pass_limit(None, true, 16), 8);
+    assert_eq!(pass_limit(None, true, 17), 9);
+    assert_eq!(pass_limit(Some(0), true, 32), 0);
+    assert_eq!(pass_limit(Some(4), true, 32), 4);
+}
 
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
-    std::cell::RefCell<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
+    std::cell::RefCell<std::collections::HashMap<[u8; 32], (std::sync::mpsc::Receiver<crate::archive::Sendable<T>>, std::sync::Arc<CompileDone>)>>;
 
 /// Seconds since the first `Metal::new` (about process start), for the failure trace.
 pub(crate) fn since_start() -> f64 {
@@ -467,6 +431,8 @@ pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
     pub(crate) Option<crate::gfx::StaticSamplers>,
+    /// Whether the converter checks accesses against the buffer descriptor's length.
+    pub(crate) bool,
 );
 
 /// A wrapped range of title memory.
@@ -476,6 +442,7 @@ pub struct Buffer {
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
+    _compute_pool_range: Option<crate::gfx::compute_dependencies::PoolRange>,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
     pub(crate) gpu: std::cell::Cell<u64>,
@@ -634,14 +601,14 @@ impl Metal {
                 std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
             },
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
-            passes_per_buffer: std::env::var("BAREMETAL_PASSES_PER_BUFFER")
+            passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER
+                .var()
                 .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(PASSES_PER_BUFFER),
-            fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
+                .map(|v| v.parse().unwrap_or(0)),
+            frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
-            ambient: std::cell::RefCell::new(crate::gfx::ambient::Ambient::new()),
+            ambient: Default::default(),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
@@ -651,20 +618,17 @@ impl Metal {
             trace_args: Default::default(),
             gate: Default::default(),
             gates: Default::default(),
+            guest: Default::default(),
             gate_dispatches: Default::default(),
             gate_stats,
             cb_pipes: Default::default(),
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            compute_pool_ranges: Default::default(),
             samplers: Default::default(),
             default_depth,
             texbuf_window,
-            private_targets: private_targets(),
-            stage_queue: Default::default(),
-            side_programs: side_programs(),
-            sides: Default::default(),
-            side_moves: Default::default(),
         })
     }
 
@@ -697,29 +661,14 @@ impl Metal {
         self
     }
 
-    /// Colour render targets at least `width` pixels wide in private storage (0: none), whatever
-    /// `BAREMETAL_PRIVATE_TARGETS` says.
-    pub fn with_private_targets(mut self, width: usize) -> Metal {
-        self.private_targets = width;
-        self
-    }
-
-    /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
-    /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
-    pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {
-        self.side_programs = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
-        self
-    }
-
-    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
-    pub fn side_passes(&self) -> u64 {
-        self.side_moves.get()
-    }
-
     /// At most `n` passes of a submission in one command buffer (0: no limit).
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
-        self.passes_per_buffer = n;
+        self.passes_per_buffer = Some(n);
         self
+    }
+
+    pub(crate) fn passes_per_buffer(&self, passes: usize) -> usize {
+        pass_limit(self.passes_per_buffer, self.frame_overlap && self.pass_timing.is_none(), passes)
     }
 
     /// Command buffers committed for submissions so far.
@@ -809,16 +758,46 @@ fn compile_later(job: Job) {
     JOBS.1.notify_one();
 }
 
+/// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
+/// wait on it, which a receiver (taken by one lookup) cannot do.
+#[derive(Default)]
+pub(crate) struct CompileDone {
+    done: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl CompileDone {
+    fn is_done(&self) -> bool {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Marks its compile done when the job drops it, by panic too.
+struct Finish(std::sync::Arc<CompileDone>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// Completion notification for a new render compile. Its result stays in the Metal cache.
 pub struct RenderCompileWait {
-    ready: std::sync::mpsc::Receiver<()>,
+    done: std::sync::Arc<CompileDone>,
     started: std::time::Instant,
     budget: std::time::Duration,
 }
 
 impl RenderCompileWait {
     pub fn wait(self) {
-        let _ = self.ready.recv_timeout(self.budget.saturating_sub(self.started.elapsed()));
+        let left = self.budget.saturating_sub(self.started.elapsed());
+        let done = self.done.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.done.ready.wait_timeout_while(done, left, |done| !*done);
     }
 }
 
@@ -851,22 +830,36 @@ pub fn defer_render_compile<R>(lookup: impl FnOnce() -> R) -> (R, Option<RenderC
     (result, wait)
 }
 
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): new vertex/pixel render pipelines, like mesh
+/// ones, hand their compile wait to the recording caller when it asks to capture it.
+pub fn render_offlock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_RENDER_COMPILE_OFFLOCK").as_deref() != Ok("0"))
+}
+
+/// `BAREMETAL_COMPUTE_COMPILE_OFFLOCK=1`: a new compute pipeline hands its compile wait to the
+/// recording caller when it asks to capture it ([`defer_render_compile`]), as render ones do.
+pub fn compute_offlock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::COMPUTE_COMPILE_OFFLOCK.on())
+}
+
 /// A transient lookup result whose compile wait will be collected by the recording caller.
 pub fn render_compile_wait_pending() -> bool {
     RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Waiting(_)))
 }
 
-fn capture_render_wait(budget: std::time::Duration) -> Option<std::sync::mpsc::Sender<()>> {
+/// Hands the recording caller a wait for `done`, if it asked to capture one.
+fn capture_render_wait(budget: std::time::Duration, done: &std::sync::Arc<CompileDone>) -> bool {
     if budget.is_zero() {
-        return None;
+        return false;
     }
     RENDER_WAIT.with_borrow_mut(|state| {
         if !matches!(state, RenderWaitScope::Capture) {
-            return None;
+            return false;
         }
-        let (signal, ready) = std::sync::mpsc::channel();
-        *state = RenderWaitScope::Waiting(RenderCompileWait { ready, started: std::time::Instant::now(), budget });
-        Some(signal)
+        *state = RenderWaitScope::Waiting(RenderCompileWait { done: done.clone(), started: std::time::Instant::now(), budget });
+        true
     })
 }
 
@@ -882,28 +875,36 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
     let started = compiling.borrow_mut().remove(&key);
-    let (rx, wait) = match started {
-        Some(rx) => (rx, std::time::Duration::ZERO),
+    let (rx, done, wait) = match started {
+        Some((rx, done)) => {
+            // Another lookup's compile is still running: a caller that records again defers on
+            // it too, so its draw is not put off for want of a wait.
+            if mesh && !done.is_done() && capture_render_wait(wait, &done) {
+                compiling.borrow_mut().insert(key, (rx, done));
+                return Ok(None);
+            }
+            (rx, done, std::time::Duration::ZERO)
+        }
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let signal = if mesh { capture_render_wait(wait) } else { None };
-            let deferred = signal.is_some();
+            let done = std::sync::Arc::new(CompileDone::default());
+            let finish = Finish(done.clone());
             compile_later(Box::new(move || {
+                let _finish = finish;
                 let _ = tx.send(crate::archive::Sendable(job()));
-                drop(signal);
             }));
-            if deferred {
-                compiling.borrow_mut().insert(key, rx);
+            if mesh && capture_render_wait(wait, &done) {
+                compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
             }
-            (rx, wait)
+            (rx, done, wait)
         }
     };
     match rx.recv_timeout(wait) {
         Ok(made) => Ok(Some(made.0)),
         Err(RecvTimeoutError::Timeout) => {
-            compiling.borrow_mut().insert(key, rx);
+            compiling.borrow_mut().insert(key, (rx, done));
             Ok(None)
         }
         Err(RecvTimeoutError::Disconnected) => Err("the pipeline's compile thread ended without a result".into()),
@@ -934,10 +935,11 @@ fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
         within(&compiling, key, budget, true, never_start)
     });
     assert_eq!(running.unwrap(), None);
-    assert!(another_wait.is_none(), "polling a previous compile does not wait again");
+    let another_wait = another_wait.expect("a second lookup of a running compile defers on it too");
 
     release_worker.send(()).unwrap();
     wait.wait();
+    another_wait.wait();
     assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
 }
 
@@ -1055,10 +1057,12 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
             buf,
             base: ptr,
             pool: true,
+            _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1096,6 +1100,7 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1132,6 +1137,7 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
+                _compute_pool_range: None,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
@@ -1159,6 +1165,7 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1175,6 +1182,7 @@ impl ComputeBackend for Metal {
             buf,
             base,
             pool: false,
+            _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1231,16 +1239,14 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some()
-            || !self.side_programs.is_empty()
-        {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?))
+        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?, false))
     }
 
     fn create_compute_pipeline_with(
@@ -1248,7 +1254,7 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?))
+        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }
 
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
@@ -1259,11 +1265,11 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, false, || {
+        let made = within(&self.compiling, compile_key(dxil, layout), wait, compute_offlock(), || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?))).transpose()
+        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {
@@ -1338,6 +1344,13 @@ impl ComputeBackend for Metal {
         };
         event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
     }
+
+    fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        let Some((event, raw)) = fence.encode_wait(value) else {
+            return Some(Box::new(|_| true));
+        };
+        Some(Box::new(move |ms| event.waitUntilSignaledValue_timeoutMS(raw, ms)))
+    }
 }
 
 #[cfg(test)]
@@ -1360,6 +1373,34 @@ mod tests {
         let apple9 = super::crash_key(dxil, Some("min-gpu-family 1009 macos 26.0.0"));
         assert_ne!(apple9, super::crash_key(dxil, None));
         assert_ne!(apple9, super::crash_key(dxil, Some("min-gpu-family 1010 macos 26.0.0")));
+    }
+
+    /// `blocker` sleeps in the kernel until another thread signals the fence's event, times
+    /// out when nothing does, and is satisfied at once for a value already reached.
+    #[test]
+    fn blocker_waits_for_the_event_without_polling() {
+        let Ok(metal) = Metal::new() else { return };
+        let fence = metal.create_fence(0).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!metal.blocker(&fence, 5).unwrap()(30), "nothing signals it");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(25));
+
+        struct SendEvent(Retained<ProtocolObject<dyn MTLSharedEvent>>);
+        // SAFETY: `MTLSharedEvent` may be signalled from any thread.
+        unsafe impl Send for SendEvent {}
+        let event = SendEvent(fence.0.clone());
+        let block = metal.blocker(&fence, 5).unwrap();
+        let t = std::time::Instant::now();
+        let signaller = std::thread::spawn(move || {
+            let event = event;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            event.0.setSignaledValue(5);
+        });
+        assert!(block(5000), "woken by the signal");
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(50) && waited < std::time::Duration::from_secs(2), "{waited:?}");
+        signaller.join().unwrap();
+        assert!(metal.blocker(&fence, 5).unwrap()(0), "already reached");
     }
 
     /// Every queue `create_queue` makes is counted (#20).
@@ -1457,57 +1498,13 @@ mod tests {
             resources: vec![&mem.buf],
             heaps: Default::default(),
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: true,
+            barrier_before: crate::backend::BarrierBefore::Required,
         }
-    }
-
-    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for
-    /// runs on a second queue, beside that pass; the pass after the next barrier reads what it
-    /// wrote, and the submission's fence signal follows it too.
-    #[test]
-    fn a_pass_on_the_second_queue_is_done_by_the_next_barrier() {
-        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
-        let Some(m) = backend() else { return };
-        let m = m.with_side_queue(&["00000000C51C51C5"]);
-        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let q = m.create_queue().unwrap();
-        let done = m.create_fence(0).unwrap();
-        let p = m.create_compute_pipeline(AFFINE).unwrap();
-        m.name_pipeline(&p, "compute 00000000c51c51c5 by thread counts");
-        let mem = Mem::new(&m);
-        for round in 0..8u32 {
-            mem.set(0, |i| i as u32 + round);
-            mem.set(1, |_| 0);
-            mem.set(2, |_| 0);
-            // b = 2a + 1, moved: the next pass is in its wave.
-            let moved = [step(&m, &p, &mem, (0, 1), (2, 1))];
-            // c = 5a, beside it on the first queue; stays, a barrier follows it.
-            let beside = [Dispatch { barrier_before: false, ..step(&m, &p, &mem, (0, 2), (5, 0)) }];
-            // c = 3b, after the barrier.
-            let after = [step(&m, &p, &mem, (1, 2), (3, 0))];
-            // b = b * 1, alone at the end: nothing after it to run beside, so it stays.
-            let last = [step(&m, &p, &mem, (1, 1), (1, 0))];
-            m.submit_passes(
-                &q,
-                &PassSubmission {
-                    waits: &[],
-                    passes: &[Pass::Compute(&moved), Pass::Compute(&beside), Pass::Compute(&after), Pass::Compute(&last)],
-                    signals: &[(&done, u64::from(round) + 1)],
-                },
-            )
-            .unwrap();
-            assert!(m.wait(&done, u64::from(round) + 1, 5000), "round {round} did not complete");
-            for j in 0..N {
-                let a = j as u32 + round;
-                assert_eq!(mem.get(1, j), 2 * a + 1, "round {round}: b[{j}]");
-                assert_eq!(mem.get(2, j), 3 * (2 * a + 1), "round {round}: c[{j}] read b before the second queue wrote it");
-            }
-        }
-        assert_eq!(m.side_passes(), 8, "one pass a round moves");
     }
 
     /// The D3D12 pattern of the title: queue A dispatches and signals fence N; queue B waits for N
@@ -1674,7 +1671,7 @@ mod tests {
         let Some(m) = backend() else { return };
         let none = std::time::Duration::ZERO;
         let (tx, rx) = std::sync::mpsc::channel();
-        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), rx);
+        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), (rx, Default::default()));
         assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_none());
         // Not waited for again, whatever the frame has left.
         let asked = std::time::Instant::now();

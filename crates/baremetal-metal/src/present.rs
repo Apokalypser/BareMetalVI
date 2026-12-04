@@ -19,7 +19,7 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -238,11 +238,6 @@ impl Surface {
             )
         };
         Some((w, h, out))
-    }
-
-    /// The last presented drawable's texture, with its size.
-    pub fn last_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-        self.last.borrow().clone()
     }
 }
 
@@ -473,7 +468,6 @@ impl PresentBackend for Metal {
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             }
-            crate::frame_completion::track(&cb);
             cb.commit();
             if counting_green() {
                 let mut g = surface.green.borrow_mut();

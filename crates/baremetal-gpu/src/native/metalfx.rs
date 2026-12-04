@@ -92,11 +92,9 @@ const CHAIN: [&str; 20] = [
     OUTPUT,
 ];
 
-/// The list the main pass was recorded in and the roots it read its inputs through.
-type KeptInputs = (usize, Vec<Option<Root<Metal>>>);
-
 thread_local! {
-    static INPUTS: RefCell<Option<KeptInputs>> = const { RefCell::new(None) };
+    /// The root the main pass read its inputs through, and the list it was recorded in.
+    static INPUTS: RefCell<Option<(usize, Vec<Option<Root<Metal>>>)>> = const { RefCell::new(None) };
     /// The list a FidelityFX chain began in and has not ended in.
     static OPEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -132,6 +130,19 @@ pub(super) fn skip(l: &MetalList) -> bool {
     );
     OPEN.set(open);
     skipped
+}
+
+/// Whether the dispatch about to be recorded in `l` must take the locked path, where [`skip`]
+/// and [`after`] run: only FidelityFX's programs, the only ones they act on (#16). Every other
+/// dispatch stays list-local under `9` and `9-check`.
+pub(super) fn takes_lock(l: &MetalList) -> bool {
+    on() && crate::pipeline::compute_shader(l.pipeline as crate::object::This)
+        .is_some_and(|shader| in_chain(&shader.hash))
+}
+
+/// Whether `hash` is one of FidelityFX's programs, the ones [`chain_step`] and [`step`] act on.
+fn in_chain(hash: &str) -> bool {
+    CHAIN.contains(&hash)
 }
 
 /// What a dispatch of the program `hash`, recorded in list `key`, does to the check when the
@@ -321,6 +332,27 @@ mod tests {
                 left_out: false,
             }
         );
+    }
+
+    /// `takes_lock` sends a program to the locked path exactly when `chain_step` or `step` would
+    /// act on it in some state, so the dispatches left list-local are ones they never touch (#16).
+    #[test]
+    fn the_locked_path_gets_every_program_metalfx_acts_on() {
+        let acts = |hash: &str| {
+            let opens = [None, Some(1), Some(2)];
+            let chained = |replace, open| chain_step(replace, hash, open, 1) != (false, open);
+            let chain = [true, false]
+                .iter()
+                .any(|&r| opens.iter().any(|&o| chained(r, o)));
+            chain
+                || [None, Some(1)]
+                    .iter()
+                    .any(|&kept| step(hash, kept, 1) != Step::Nothing)
+        };
+        assert!(in_chain(MAIN) && in_chain(OUTPUT));
+        for hash in CHAIN.iter().copied().chain(["0123456789abcdef"]) {
+            assert_eq!(in_chain(hash), acts(hash), "{hash}");
+        }
     }
 
     /// The output pass records MetalFX only after the main pass in the same list.

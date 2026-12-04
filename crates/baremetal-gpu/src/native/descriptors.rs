@@ -8,6 +8,7 @@
 //! and resource description.
 
 use crate::descriptor::View;
+use baremetal_backend::guest_descriptor::{CONSTANT_DWORD3, buffer_dword3};
 use std::collections::HashMap;
 use baremetal_backend::resources::{
     Address, BorderColor, Compare, Filter, Format, SamplerDesc, SamplerReduction, ViewDesc, ViewDim,
@@ -87,12 +88,12 @@ fn buffer_view(
     Some((base + first * element, size as u32))
 }
 
-/// The first three dwords of the console's buffer descriptor (V#) for a buffer view, as
-/// [`buffer_view`] reads it, and dword 3 as 0: the base address (dword 0, and dword 1 bits 0-15),
+/// The console's buffer descriptor (V#) for a buffer view, as [`buffer_view`] reads it.
+/// The base address (dword 0, and dword 1 bits 0-15),
 /// the stride (dword 1 bits 16-29: the element size, 0 for a raw view) and `NUM_RECORDS` (dword 2:
 /// elements, or bytes for a raw view, as the hardware counts them). Programs read dword 2 as the
 /// buffer's size (`GetDimensions`).
-// Guess: the console's driver writes a structured view's stride and element count, a typed view's
+// Guess (#46): the console's driver writes a structured view's stride and element count, a typed view's
 // element size and count, and a raw view's stride 0 and size in bytes, as RDNA's buffer
 // descriptors take them (docs/native-host.md, "View addresses").
 fn buffer_view_words(base: u64, format: u32, stride: u32, flags: u32, first: u64, count: u32) -> Option<[u32; 4]> {
@@ -100,42 +101,26 @@ fn buffer_view_words(base: u64, format: u32, stride: u32, flags: u32, first: u64
     let (addr, size) = buffer_view(base, format, stride, flags, first, count)?;
     let element = if raw { 0 } else { size.checked_div(count).unwrap_or(stride) };
     let records = if raw { size } else { count };
-    Some([addr as u32, (addr >> 32) as u32 & 0xFFFF | (element & 0x3FFF) << 16, records, buffer_dword3(raw)])
-}
-
-/// Dword 3 of a buffer descriptor: the identity channel selects (DST_SEL x, y, z, w), a 32-bit
-/// float format, RESOURCE_LEVEL 1 and OOB_SELECT 3 for a raw view or 0 (structured) otherwise.
-// Guess: what the console's driver writes for a view the title made through D3D12 (the format
-// field is not the view's own; programs read it to rebuild the descriptor, as the raw view of a
-// structured one, not to choose a format).
-fn buffer_dword3(raw: bool) -> u32 {
-    const DST_SEL: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
-    const FORMAT_32_FLOAT: u32 = 22 << 12;
-    const RESOURCE_LEVEL: u32 = 1 << 24;
-    DST_SEL | FORMAT_32_FLOAT | RESOURCE_LEVEL | if raw { 3 << 28 } else { 0 }
+    Some(baremetal_backend::guest_descriptor::buffer_words(addr, element, records, buffer_dword3(raw)))
 }
 
 /// The words of a constant buffer view of `size` bytes at `addr`, as the GDK reference's inline
 /// `CreateConstantBufferView` writes them: a stride of 16 (dword 1 bits 16-29), `NUM_RECORDS` in
 /// 16-byte units, rounded up (dword 2), and a fixed dword 3 ([`CONSTANT_DWORD3`]).
 fn constant_words(addr: u64, size: u32) -> [u32; 4] {
-    [addr as u32, (addr >> 32) as u32 & 0xFFFF | 16 << 16, size.div_ceil(16), CONSTANT_DWORD3]
+    baremetal_backend::guest_descriptor::buffer_words(addr, 16, size.div_ceil(16), CONSTANT_DWORD3)
 }
-
-/// Dword 3 of a constant buffer view, from the GDK reference.
-const CONSTANT_DWORD3: u32 = 0x0002_403C;
 
 /// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
 /// of a whole buffer is raw, and a constant buffer view has the console's own words
 /// ([`constant_words`]).
-pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<[u32; 4]> {
+pub(crate) fn buffer_words(
+    view: &View,
+    buffer_base: impl Fn(usize) -> Option<(u64, u64)>,
+) -> Option<[u32; 4]> {
     let raw = |addr: u64, size: u64| {
         let size = size.min(u64::from(u32::MAX)) as u32;
-        [addr as u32, (addr >> 32) as u32 & 0xFFFF, size, buffer_dword3(true)]
-    };
-    let buffer_base = |r: &usize| match resources.get(r)? {
-        Res::Buffer(addr, _) => Some(*addr),
-        Res::Texture(_) => None,
+        baremetal_backend::guest_descriptor::buffer_words(addr, 0, size, buffer_dword3(true))
     };
     match view {
         View::Constant(addr, size) => Some(constant_words(*addr, *size)),
@@ -148,11 +133,11 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
         }
         View::Shader(r, Some(d)) if d[1] == BUFFER => {
             let first = u64::from(d[4]) | u64::from(d[5]) << 32;
-            buffer_view_words(buffer_base(r)?, d[0], d[7], d[8], first, d[6])
+            buffer_view_words(buffer_base(*r)?.0, d[0], d[7], d[8], first, d[6])
         }
         View::Unordered(r, _, Some(d)) if d[1] == BUFFER => {
             let first = u64::from(d[2]) | u64::from(d[3]) << 32;
-            buffer_view_words(buffer_base(r)?, d[0], d[5], d[8], first, d[4])
+            buffer_view_words(buffer_base(*r)?.0, d[0], d[5], d[8], first, d[4])
         }
         View::Placed(unordered, res, d) if res[0] == BUFFER => {
             let base = u64::from(d[10]) | u64::from(d[11]) << 32;
@@ -165,12 +150,49 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
                 buffer_view_words(base, w[0], w[7], w[8], first, w[6])
             }
         }
-        View::Shader(r, None) | View::Unordered(r, _, None) => match *resources.get(r)? {
-            Res::Buffer(addr, size) => Some(raw(addr, size)),
-            Res::Texture(_) => None,
-        },
+        View::Shader(r, None) | View::Unordered(r, _, None) => {
+            let (addr, size) = buffer_base(*r)?;
+            Some(raw(addr, size))
+        }
         _ => None,
     }
+}
+
+pub(super) fn registered_buffer<T, S: std::hash::BuildHasher>(resources: &HashMap<usize, Res<T>, S>, key: usize) -> Option<(u64, u64)> {
+    match *resources.get(&key)? {
+        Res::Buffer(addr, size) => Some((addr, size)),
+        Res::Texture(_) => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn guest_words(
+    view: &View,
+    base: impl FnOnce(usize) -> Option<(u64, u64, bool)>,
+    owned: impl Fn(u64) -> bool,
+) -> [u32; 5] {
+    let buffer = match view {
+        View::Shader(r, d) if d.as_ref().is_none_or(|d| d[1] == BUFFER) => base(*r),
+        View::Unordered(r, 0, d) if d.as_ref().is_none_or(|d| d[1] == BUFFER) => base(*r),
+        // V# encodes CBV size in 16-byte units, while the CPU uses the exact size.
+        View::Constant(addr, size) if size % 16 == 0 && !owned(*addr) => None,
+        View::Placed(_, res, d) if res[0] == BUFFER && d[1] != ACCELERATION_STRUCTURE
+            && !owned(u64::from(d[10]) | u64::from(d[11]) << 32) => None,
+        _ => return [0; 5],
+    };
+    let lookup = |_| buffer.filter(|&(addr, _, own)| addr != 0 && !own).map(|(addr, width, _)| (addr, width));
+    let Some(words @ [lo, hi, count, _]) = buffer_words(view, lookup) else { return [0; 5] };
+    if let Some((format, stride, flags, writable)) = buffer_format(view, |r| lookup(r).is_some())
+        && (stride != (hi >> 16) & 0x3fff
+            || (flags & FLAG_RAW == 0
+                && (stride == 0 || typed_buffer_format(format, stride, flags, writable).is_some())))
+    {
+        return [0; 5];
+    }
+    if (lo == 0 && hi & 0xffff == 0) || count == 0 {
+        return [0; 5];
+    }
+    baremetal_backend::guest_descriptor::checked_words(words)
 }
 
 /// The DXGI formats of textures the native host knows.
@@ -338,7 +360,7 @@ fn note_unmapped(dxgi: u32, pc: u32) {
 /// buffer, else its format's element size; at least 1), with `VIEW_INTEGER` (and `VIEW_SIGNED`)
 /// for an integer format. Images have a zero stride with their component-kind bits; anything
 /// else decoded without a buffer has 0. A computed buffer index with zero stride reads null.
-pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
+pub(super) fn stride_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> u32 {
     use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
     // Images carry only component-kind bits, never a buffer stride. Packed image stores
     // use these bits to distinguish integer channels from floats and normalized channels.
@@ -414,9 +436,9 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 
 /// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
 /// UAV's W range. Other descriptors write zero.
-pub(super) fn image_word<T>(
+pub(super) fn image_word<T, S: std::hash::BuildHasher>(
     view: &View,
-    resources: &HashMap<usize, Res<T>>,
+    resources: &HashMap<usize, Res<T>, S>,
     dropped: impl FnOnce(usize) -> usize,
 ) -> u32 {
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
@@ -545,7 +567,7 @@ fn texture_view(
     })
 }
 
-pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<Decoded> {
+pub(super) fn decode<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> Option<Decoded> {
     let buffer_base = |r: &usize| match resources.get(r)? {
         Res::Buffer(addr, _) => Some(*addr),
         Res::Texture(_) => None,
@@ -722,18 +744,25 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
 /// The `texture_buffer` `(format, writable, explicit)` of `view` when shaders may access it with
 /// `buffer_load_format_*` / `buffer_store_format_*` (`explicit` is `true` for typed buffer views
 /// with `stride == 0`, `false` for 4-, 8-, and 16-byte structured buffer views).
-pub(super) fn typed_buffer<T>(
+pub(super) fn typed_buffer<T, S: std::hash::BuildHasher>(
     view: &View,
-    resources: &HashMap<usize, Res<T>>,
+    resources: &HashMap<usize, Res<T>, S>,
 ) -> Option<(Format, bool, bool)> {
-    let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
-    let (dxgi, stride, flags, writable) = match view {
-        View::Shader(r, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[7], d[8], false),
-        View::Unordered(r, _, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[5], d[8], true),
+    let (dxgi, stride, flags, writable) = buffer_format(view, |r| registered_buffer(resources, r).is_some())?;
+    typed_buffer_format(dxgi, stride, flags, writable)
+}
+
+fn buffer_format(view: &View, buffer: impl Fn(usize) -> bool) -> Option<(u32, u32, u32, bool)> {
+    Some(match view {
+        View::Shader(r, Some(d)) if d[1] == BUFFER && buffer(*r) => (d[0], d[7], d[8], false),
+        View::Unordered(r, _, Some(d)) if d[1] == BUFFER && buffer(*r) => (d[0], d[5], d[8], true),
         View::Placed(true, res, d) if res[0] == BUFFER => (d[0], d[5], d[8], true),
         View::Placed(false, res, d) if res[0] == BUFFER => (d[0], d[7], d[8], false),
         _ => return None,
-    };
+    })
+}
+
+fn typed_buffer_format(dxgi: u32, stride: u32, flags: u32, writable: bool) -> Option<(Format, bool, bool)> {
     if flags & FLAG_RAW != 0 {
         return None;
     }
@@ -774,6 +803,95 @@ pub(super) fn typed_buffer<T>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn record_writes_vsharp_matching_buffer_words() {
+        use crate::descriptor::{View, record_with_guest};
+        use crate::resource::{buffer_base, test_buffer, test_buffer_at};
+        use super::{BUFFER, FLAG_RAW, buffer_words};
+        use baremetal_backend::guest_descriptor::check_word;
+
+        const BASE: u64 = 0x1234_5678_0000;
+        const WIDTH: u64 = 4096;
+        let placed = test_buffer_at(BASE, WIDTH);
+        let own = test_buffer(WIDTH);
+        assert_eq!(buffer_base(placed), Some((BASE, WIDTH, false)));
+        assert!(buffer_base(own).unwrap().2);
+
+        let mut raw = [0; 10];
+        (raw[0], raw[1], raw[4], raw[6], raw[8]) = (39, BUFFER, 2, 5, FLAG_RAW);
+        let mut structured = raw;
+        (structured[0], structured[7], structured[8]) = (0, 24, 0);
+        let mut uav = [0; 10];
+        (uav[1], uav[2], uav[4], uav[5]) = (BUFFER, 3, 6, 24);
+        let mut res = [0; 14];
+        res[0] = BUFFER;
+        let mut direct = [0; 16];
+        direct[..10].copy_from_slice(&raw);
+        (direct[10], direct[11]) = (BASE as u32, (BASE >> 32) as u32);
+
+        let mut slot = [0xaaaa_aaaau32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        for view in [
+            View::Shader(placed as usize, Some(raw)),
+            View::Shader(placed as usize, Some(structured)),
+            View::Unordered(placed as usize, 0, Some(uav)),
+            View::Constant(BASE + 256, 256),
+            View::Placed(false, res, direct),
+            View::Shader(placed as usize, None),
+        ] {
+            let expected = buffer_words(&view, |_| Some((BASE, WIDTH))).unwrap();
+            record_with_guest(handle, view, true);
+            let mut bytes = [0; 16];
+            for (out, word) in bytes.chunks_exact_mut(4).zip(expected) {
+                out.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(&slot[4..], &expected);
+            assert_eq!(slot[3], check_word(&bytes));
+        }
+
+        let mut typed = raw;
+        (typed[0], typed[8]) = (41, 0);
+        let mut oversized_stride = structured;
+        oversized_stride[7] = 0x4018;
+        let mut image = raw;
+        image[1] = super::TEXTURE_2D;
+        let mut acceleration = raw;
+        acceleration[1] = super::ACCELERATION_STRUCTURE;
+        for view in [
+            View::Shader(placed as usize, Some(typed)),
+            View::Shader(placed as usize, Some(oversized_stride)),
+            View::Shader(placed as usize, Some(image)),
+            View::Shader(placed as usize, Some(acceleration)),
+            View::Shader(own as usize, None),
+            View::Shader(0, Some(raw)),
+            View::Constant(0, 256),
+            View::Constant(BASE + 256, 260),
+            View::Constant(buffer_base(own).unwrap().0, 256),
+        ] {
+            slot[3..].fill(u32::MAX);
+            record_with_guest(handle, view, true);
+            assert_eq!(&slot[3..], &[0; 5]);
+        }
+
+        let view = View::Shader(placed as usize, Some(raw));
+        record_with_guest(handle, view.clone(), true);
+        let prefix = <[u32; 3]>::try_from(&slot[..3]).unwrap();
+        slot[3..].fill(u32::MAX);
+        record_with_guest(handle, view, false);
+        assert_eq!(&slot[..3], &prefix);
+        assert_eq!(&slot[3..], &[u32::MAX; 5]);
+
+        // The sampler has just one spare dword, leaving the next slot intact.
+        record_with_guest(handle, View::Sampler([0; 13]), true);
+        assert_eq!(slot[3], 0);
+        assert_eq!(&slot[4..], &[u32::MAX; 4]);
+        for resource in [own, placed] {
+            let release: extern "system" fn(crate::object::This) -> u32 = crate::object::slot(resource, 0x10);
+            assert_eq!(release(resource), 0);
+        }
+    }
+
     /// The view-stride table's dwords: a structured view's stride, 4 for raw and constant
     /// views, a typed view's element size with its integer kind, and 0 for what is no buffer view
     /// (a texture view, a view of an object the host has no buffer for).
@@ -1195,7 +1313,7 @@ mod tests {
         srv[7] = 16;
         let addr = 0x12_3456_7000u64 + 32;
         assert_eq!(
-            buffer_words(&View::Shader(7, Some(srv)), &base),
+            buffer_words(&View::Shader(7, Some(srv)), |r| super::registered_buffer(&base, r)),
             Some([addr as u32, (addr >> 32) as u32 | 16 << 16, 100, structured])
         );
         // A raw view: stride 0 and the size in bytes, as the hardware counts raw records.
@@ -1203,23 +1321,23 @@ mod tests {
         srv[7] = 0;
         srv[8] = FLAG_RAW;
         assert_eq!(
-            buffer_words(&View::Shader(7, Some(srv)), &base),
+            buffer_words(&View::Shader(7, Some(srv)), |r| super::registered_buffer(&base, r)),
             Some([0x3456_7000, 0x12, 400, raw])
         );
         // A typed R32_FLOAT view: the element size is the stride, the count the records.
         srv[0] = 41;
         srv[8] = 0;
         assert_eq!(
-            buffer_words(&View::Shader(7, Some(srv)), &base),
+            buffer_words(&View::Shader(7, Some(srv)), |r| super::registered_buffer(&base, r)),
             Some([0x3456_7000, 0x12 | 4 << 16, 100, structured])
         );
         // A view of the whole buffer is raw; a texture view has none.
-        assert_eq!(buffer_words(&View::Shader(7, None), &base), Some([0x3456_7000, 0x12, 0x1_0000, raw]));
+        assert_eq!(buffer_words(&View::Shader(7, None), |r| super::registered_buffer(&base, r)), Some([0x3456_7000, 0x12, 0x1_0000, raw]));
         // A constant buffer view: stride 16 and its size in 16-byte units, rounded up, as the
         // console's driver writes them (the GDK reference).
-        assert_eq!(buffer_words(&View::Constant(0x12_0000_2000, 256), &base), Some([0x2000, 0x12 | 16 << 16, 16, 0x0002_403C]));
-        assert_eq!(buffer_words(&View::Constant(0x2000, 260), &base), Some([0x2000, 16 << 16, 17, 0x0002_403C]));
-        assert_eq!(buffer_words(&View::Shader(8, None), &base), None);
+        assert_eq!(buffer_words(&View::Constant(0x12_0000_2000, 256), |r| super::registered_buffer(&base, r)), Some([0x2000, 0x12 | 16 << 16, 16, 0x0002_403C]));
+        assert_eq!(buffer_words(&View::Constant(0x2000, 260), |r| super::registered_buffer(&base, r)), Some([0x2000, 16 << 16, 17, 0x0002_403C]));
+        assert_eq!(buffer_words(&View::Shader(8, None), |r| super::registered_buffer(&base, r)), None);
     }
 
     #[test]
@@ -1231,18 +1349,18 @@ mod tests {
         srv[4] = 0x8e48_0100;
         srv[5] = 0xa;
         let raw = super::buffer_dword3(true);
-        assert_eq!(buffer_words(&View::Shader(0, Some(srv)), &base), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
+        assert_eq!(buffer_words(&View::Shader(0, Some(srv)), |r| super::registered_buffer(&base, r)), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
         srv[4] = 0;
         srv[5] = 0;
-        assert_eq!(buffer_words(&View::Shader(0, Some(srv)), &base), None);
+        assert_eq!(buffer_words(&View::Shader(0, Some(srv)), |r| super::registered_buffer(&base, r)), None);
         // A non-null resource is ignored: the address is still `Location`, not the buffer's.
         let base = Resources::from([(7, Res::Buffer(0x1000_0000, 0x1_0000))]);
         srv[4] = 0x8e48_0100;
         srv[5] = 0xa;
-        assert_eq!(buffer_words(&View::Shader(7, Some(srv)), &base), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
+        assert_eq!(buffer_words(&View::Shader(7, Some(srv)), |r| super::registered_buffer(&base, r)), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
         // Only 48 bits of address fit dword 1: the high 16 bits of `Location` are dropped.
         srv[5] = 0xABCD_1234;
-        assert_eq!(buffer_words(&View::Shader(7, Some(srv)), &base), Some([0x8e48_0100, 0x1234, u32::MAX, raw]));
+        assert_eq!(buffer_words(&View::Shader(7, Some(srv)), |r| super::registered_buffer(&base, r)), Some([0x8e48_0100, 0x1234, u32::MAX, raw]));
     }
 
     #[test]

@@ -86,7 +86,16 @@ pub(super) fn retry(
             let at = q.blocks[b].insts.iter().find(|i| i.name() == "s_barrier")?;
             (!once[b] && !alike[b]).then_some(at.machine.offset)
         }) {
-            return Err(ShaderError::Unsupported { offset, what: UNEVEN_BARRIER });
+            // The paired halves are one host program counter: a wave that takes another way
+            // around the barrier would run them apart. The last-chance retry (loops proven
+            // alike, `GROUP_LOOPS`) still refusing, a wave64 group falls back to the unpaired
+            // form: each console wave on host waves of its own, every wave arriving at the
+            // barrier as on the console, where each wave follows its own program counter.
+            // A wave32 group is that form already and still refuses.
+            if !native.wave64 || !GROUP_LOOPS.get() {
+                return Err(ShaderError::Unsupported { offset, what: UNEVEN_BARRIER });
+            }
+            st.paired = false;
         }
     }
     if let Some(offset) = divergent(&q, &st) {
@@ -97,11 +106,7 @@ pub(super) fn retry(
     if let Some((offset, what)) = split_branch(&q, &st, &res.waterfall.reads) {
         return Err(ShaderError::Unsupported { offset, what });
     }
-    // `q` and `st` follow from `p` and `swaps` alone, so each attempt of `emit_kept` that comes
-    // here proves the same demanded-lanes facts.
-    super::lower::share_derived_proofs(p, u8::from(swaps), &q, &st, res, || {
-        emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
-    })
+    emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
 }
 
 /// Whether `inst` is a uniform scalar memory load (`s_load_*` or `s_buffer_load_*`): per-wave

@@ -24,8 +24,7 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashSet;
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
@@ -64,10 +63,9 @@ pub enum Atom {
     Split(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// A branch taken together by the lanes of one host wave.
+    HostBranch(usize),
 }
-
-/// One literal of a conjunction [`Bools::meet_bounded`] is asked about: a node and its polarity.
-type Literal = (Bool, bool);
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
@@ -81,18 +79,13 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
-    /// [`Bools::meet_bounded`]'s answers by question: nodes are only ever added, so an answer
-    /// stays true for the table. The demanded-lanes proofs ask the same facts again and again.
-    meets: std::cell::RefCell<Map<(Vec<Literal>, usize), bool>>,
 }
-
-/// Answers [`Bools::meets`] keeps before it starts again, so its memory stays bounded.
-const MEETS_KEPT: usize = 1 << 16;
 
 /// The tables below have small integer keys; SipHash dominated run time. The
 /// emitter's tables (`emit::lower`, `emit::bitcode`) use the same hasher.
-pub type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-pub type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
+pub use baremetal_core::fast_hash::FxHasher as Fx;
+pub type Map<K, V> = baremetal_core::fast_hash::FxHashMap<K, V>;
+pub type Set<K> = baremetal_core::fast_hash::FxHashSet<K>;
 
 /// A set of what a walk has met: a list scan while it is small (most lane
 /// masks are a handful of nodes), a hash set once it grows.
@@ -129,34 +122,6 @@ impl<T: Copy + Eq + std::hash::Hash> Seen<T> {
     }
 }
 
-/// FxHash's multiply-rotate step.
-#[derive(Default)]
-pub struct Fx(u64);
-
-impl Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-}
-
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
@@ -181,7 +146,6 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
-            meets: Default::default(),
         }
     }
 
@@ -318,18 +282,8 @@ impl Bools {
 
     /// Like [`Self::meet`], but gives up conservatively (`true`) after at most `limit` splits.
     pub fn meet_bounded(&self, all: &[(Bool, bool)], limit: usize) -> bool {
-        let key = (all.to_vec(), limit);
-        if let Some(&known) = self.meets.borrow().get(&key) {
-            return known;
-        }
         let mut budget = limit.min(MAX_MEET);
-        let met = self.meet_in(all.to_vec(), &mut budget, &mut Set::default());
-        let mut meets = self.meets.borrow_mut();
-        if meets.len() >= MEETS_KEPT {
-            meets.clear();
-        }
-        meets.insert(key, met);
-        met
+        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
@@ -338,7 +292,7 @@ impl Bools {
         &self,
         mut all: Vec<(Bool, bool)>,
         budget: &mut usize,
-        refuted: &mut Set<Vec<(Bool, bool)>>,
+        refuted: &mut HashSet<Vec<(Bool, bool)>>,
     ) -> bool {
         let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
         if all.iter().any(fails) {
@@ -850,6 +804,8 @@ pub struct Structured {
     /// Lockstep in the paired form (`emit/lockstep.rs`): each host thread runs two console
     /// lanes, so a console wave of 64 is one host wave of 32. Set by the lockstep retry.
     pub paired: bool,
+    /// Per host-wide branch, the original lane predicate and whether the vote is any or all.
+    pub(crate) host_branches: Map<usize, (Bool, bool)>,
 }
 
 impl Structured {
@@ -935,6 +891,17 @@ fn structure_as(
     if !helpers {
         l.kills.clear();
     }
+    settle(l)
+}
+
+pub(crate) fn structure_wide_host(program: &Program, branches: Map<usize, bool>) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.kills.clear();
+    l.host_branches = branches;
+    settle(l)
+}
+
+fn settle(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
     loop {
         let (execs, kill_lanes) = l.masks_in_order();
         while let Some(key) = l.console_pending.pop() {
@@ -943,7 +910,7 @@ fn structure_as(
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
-        let loops = if swaps { l.new_loop_masks() } else { Vec::new() };
+        let loops = if l.swaps { l.new_loop_masks() } else { Vec::new() };
         if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
@@ -1088,6 +1055,8 @@ struct Lanes<'a> {
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
+    host_branches: Map<usize, bool>,
+    host_conditions: Map<usize, (Bool, bool)>,
     /// See [`Structured::active`].
     active: Set<Value>,
     /// See [`Structured::restored`].
@@ -1166,6 +1135,8 @@ impl<'a> Lanes<'a> {
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
+            host_branches: Map::default(),
+            host_conditions: Map::default(),
             active: Set::default(),
             restored: Map::default(),
             restored_const: Map::default(),
@@ -1319,6 +1290,7 @@ impl<'a> Lanes<'a> {
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
+        self.host_conditions.clear();
         self.active.clear();
     }
 
@@ -1437,6 +1409,10 @@ impl<'a> Lanes<'a> {
                     } else if self.kill_exit(not_taken) {
                         w = Bool::TRUE;
                     }
+                }
+                if let Some(&any) = self.host_branches.get(&b) {
+                    self.host_conditions.insert(b, (w, any));
+                    w = self.b.atom(Atom::HostBranch(b), self.index[b]);
                 }
                 self.when[b] = Some(w);
             }
@@ -1630,6 +1606,7 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
             paired: false,
+            host_branches: self.host_conditions,
         })
     }
 

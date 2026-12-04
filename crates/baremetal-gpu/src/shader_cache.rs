@@ -297,21 +297,6 @@ fn narrow_waves() -> bool {
     })
 }
 
-/// Whether this runs under Wine (on a Mac: D3DMetal's D3D12).
-#[cfg(windows)]
-pub(crate) fn under_wine() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    // SAFETY: ntdll is always loaded; both names end with a NUL.
-    unsafe {
-        GetProcAddress(
-            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
-            c"wine_get_version".as_ptr().cast(),
-        )
-    }
-    .is_some()
-}
-
-#[cfg(not(windows))]
 pub(crate) fn under_wine() -> bool {
     false
 }
@@ -361,6 +346,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
         shadow_occlusion: false,
         particle_local_waves: false,
         // Multi-wave lowerings are for a 32-lane host only.
@@ -370,6 +356,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // An A/B of the native host's barrier forms (#323).
         barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
         lds_bounds: false,
+        lds_first_init: false,
+        wide_loop_exits: false,
+        water_tile_lighting: false,
         quad_sample_mask: false,
         // Native 16-bit multiply-adds are measured on the Metal host only (#708).
         native_f16: false,
@@ -437,7 +426,7 @@ fn cached(
                 break;
             }
         };
-        if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if hit {
                 (&HITS, "from the cache")

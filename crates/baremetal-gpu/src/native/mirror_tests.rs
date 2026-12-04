@@ -3,12 +3,16 @@
 use super::super::memory::{PoolInfo, PoolObserver};
 use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
+use baremetal_backend::guest_descriptor::GuestEntry;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
+    guest_calls: RefCell<Vec<(Vec<GuestEntry>, u32, bool)>>,
+    accept_guest: Cell<bool>,
+    guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
     host_buffers: Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
@@ -33,6 +37,8 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
     pub(in crate::native) refuse_submits: Cell<bool>,
+    /// When set, a submission commits without its blit passes (#20).
+    pub(in crate::native) refuse_blits: Cell<bool>,
     /// When set, a submission's fence signals complete as it is submitted, and the submissions
     /// that carried passes are counted in `passes_submitted`.
     pub(in crate::native) complete_on_submit: Cell<bool>,
@@ -84,6 +90,22 @@ impl Recording {
 
 impl DescriptorBackend for Recording {
     type Descriptor = RecordedEntry;
+    fn take_guest_feedback(&self, _: &Heap) -> GuestFeedback {
+        GuestFeedback {
+            rejected: self.guest_feedback.borrow_mut().take().unwrap_or_default(),
+            ..GuestFeedback::default()
+        }
+    }
+
+    fn translate_guest(&self, _: &Heap, job: &GuestJob<'_, RecordedBuffer>) -> Vec<u32> {
+        self.guest_calls.borrow_mut().push((job.entries.to_vec(), job.pairs_first, job.verify));
+        if self.accept_guest.get() {
+            Vec::new()
+        } else {
+            job.entries.iter().map(|entry| entry.index).collect()
+        }
+    }
+
     fn argument_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
         let (address, size) = heap.borrow().get(&index).copied().unwrap_or_default();
         if let Some(EntryDetail::Buffer(Some(_))) =
@@ -172,10 +194,10 @@ impl ComputeBackend for Recording {
         p as u64
     }
     fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
-        Ok(())
+        unreachable!()
     }
     fn create_compute_pipeline_with(&self, _: &[u8], _: &RootLayout) -> Result<(), String> {
-        Ok(())
+        unreachable!()
     }
     fn submit(&self, _: &(), _: &Submission<'_, Self>) -> Result<(), String> {
         unreachable!()
@@ -205,6 +227,12 @@ impl ResourceBackend for Recording {
         h.borrow_mut().insert(i, (p as usize, n));
         self.replace_slot_buf(h, i, b.release.clone());
         self.detail(h, i, EntryDetail::Buffer(None));
+    }
+    fn buffer_words(&self, _: &RecordedBuffer, p: *const u8, n: u32) -> Option<[u64; 3]> {
+        Some([p as u64, 0, u64::from(n)])
+    }
+    fn write_buffer_words(&self, h: &Heap, i: usize, b: &RecordedBuffer, w: [u64; 3], n: u32) {
+        self.write_buffer(h, i, b, w[0] as *const u8, n);
     }
     fn write_typed_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32, f: Format, writable: bool) -> bool {
         self.write_buffer(h, i, b, p, n);
@@ -285,6 +313,16 @@ impl GraphicsBackend for Recording {
         if self.refuse_submits.get() {
             return Err(SubmitFailure::uncommitted("refused for the test"));
         }
+        if self.refuse_blits.get() {
+            let refused = (0..work.passes.len())
+                .filter(|&n| matches!(work.passes[n], Pass::Blit(_)))
+                .collect();
+            return Err(SubmitFailure {
+                committed: true,
+                refused,
+                error: "refused for the test".into(),
+            });
+        }
         for &(f, v) in work.signals {
             self.signalled.borrow_mut().push(v);
             if self.complete_on_submit.get() {
@@ -308,36 +346,160 @@ impl PresentBackend for Recording {
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
 fn fresh_ring_mirror_benchmark() {
+    use Recording as Capture;
+    use mirror_cache::PrepMode;
     use std::hint::black_box;
     use std::time::Instant;
-    use Recording as Capture;
     const N: usize = 100_000;
     const M: usize = 2_000;
-    let mut samples = Vec::new();
+    let mut samples = [Vec::new(), Vec::new()];
     for _ in 0..7 {
-        let h = NativeHost::new(Capture::default());
-        let mut bytes = vec![0u32; 32768];
-        let pool = PoolInfo { id: 1, base: bytes.as_mut_ptr() as usize, len: bytes.len() * 4, memory_entry: None };
-        h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
-        let mut records = vec![0u32; N * 8];
-        let start = records.as_mut_ptr() as u64;
-        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
-        for i in 0..N {
-            crate::descriptor::record(start + (i * 32) as u64,
-                crate::descriptor::View::Constant(0x7000_0000 + ((i % M) * 32) as u64, 32));
-        }
-        let before = Instant::now();
-        for at in (0..N).step_by(NativeHost::<Capture>::TABLE_CHECK) {
-            h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), at))]), None);
-        }
-        samples.push(before.elapsed().as_nanos() as f64 / N as f64);
-        assert_eq!(h.backend.writes.get(), N as u64);
-        for i in 0..N {
-            assert_eq!(heap.heap.borrow()[&i], (pool.base + (i % M) * 32, 32));
+        for (samples, mode) in samples.iter_mut().zip([PrepMode::Off, PrepMode::On]) {
+            let mut h = NativeHost::new(Capture::default());
+            h.quick_run = quick_run::Switch::new(mode);
+            let mut bytes = vec![0u32; 32768];
+            let pool = PoolInfo {
+                id: 1,
+                base: bytes.as_mut_ptr() as usize,
+                len: bytes.len() * 4,
+                memory_entry: None,
+            };
+            h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+            let mut records = vec![0u32; N * 8];
+            let start = records.as_mut_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+            for i in 0..N {
+                crate::descriptor::record(
+                    start + (i * 32) as u64,
+                    crate::descriptor::View::Constant(0x7000_0000 + ((i % M) * 32) as u64, 32),
+                );
+            }
+            let before = Instant::now();
+            for at in (0..N).step_by(NativeHost::<Capture>::TABLE_CHECK) {
+                h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), at))]), None);
+            }
+            samples.push(before.elapsed().as_nanos() as f64 / N as f64);
+            assert_eq!(h.backend.writes.get(), N as u64);
+            for i in 0..N {
+                assert_eq!(heap.heap.borrow()[&i], (pool.base + (i % M) * 32, 32));
+            }
         }
     }
-    samples.sort_by(f64::total_cmp);
-    println!("fresh ring N={N} M={M}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
+    for (name, mut samples) in ["off", "on"].into_iter().zip(samples) {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "fresh ring {name} N={N} M={M}: median {:.1} ns/mirror; samples {samples:.1?}",
+            samples[3]
+        );
+    }
+}
+
+#[test]
+fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
+    use crate::descriptor::View;
+    use mirror_cache::PrepMode;
+    const N: usize = 300;
+    const BASE: u64 = 0x7000_0000;
+    const SECOND: u64 = BASE + 0x10000;
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let key = start as usize;
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x3000_0000,
+        len: 65536,
+        memory_entry: None,
+    };
+    for entry_mode in [EntryMode::Off, EntryMode::On] {
+        let hosts = [PrepMode::Off, PrepMode::On, PrepMode::Verify].map(|mode| {
+            let mut h = NativeHost::new(Recording::default());
+            h.quick_run = quick_run::Switch::new(mode);
+            h.entry_mode.set(entry_mode);
+            h.memory.mapped(BASE as usize, pool.len, &pool, 0);
+            h.memory.mapped(SECOND as usize, pool.len, &pool, 0);
+            h.register_buffer(key, BASE, pool.len as u64);
+            let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+            h.view_addresses(&heap).unwrap();
+            h.view_strides(&heap).unwrap();
+            let root = [Some(Root::Table(heap.clone(), 0))];
+            (h, heap, root)
+        });
+        let binding = Binding {
+            table_entries: vec![(0, N)],
+            ..Binding::default()
+        };
+        for pass in 0..3 {
+            for i in 0..N {
+                let at = start + i as u64 * 32;
+                match (i + pass) % 6 {
+                    0 => crate::descriptor::record(at, View::Shader(key, None)),
+                    1 => {
+                        crate::descriptor::record(at, View::Constant(BASE + i as u64 * 32, 32))
+                    }
+                    2 => {
+                        crate::descriptor::record(at, View::Constant(SECOND + i as u64 * 32, 32))
+                    }
+                    3 => records[i * 8..][..3].copy_from_slice(&[0xdead_beef, 1, 2]),
+                    4 => {
+                        let mut res = [0; 14];
+                        res[0] = 3;
+                        crate::descriptor::record(at, View::Placed(false, res, [0; 16]));
+                    }
+                    _ => records[i * 8..][..3].fill(0),
+                }
+            }
+            for (h, _, root) in &hosts {
+                h.remirror_tables(root, Some(&binding));
+            }
+            let (reference, want, _) = &hosts[0];
+            for (h, heap, _) in &hosts[1..] {
+                assert_eq!(h.backend.writes.get(), reference.backend.writes.get());
+                assert_eq!(h.quick_mirrored.get(), reference.quick_mirrored.get());
+                assert_eq!(h.quick_run.differences(), 0);
+                for index in 0..N {
+                    assert_eq!(
+                        heap.heap.borrow().get(&index),
+                        want.heap.borrow().get(&index)
+                    );
+                    assert_eq!(
+                        heap.mirrored.borrow().get(&index),
+                        want.mirrored.borrow().get(&index)
+                    );
+                    assert_eq!(
+                        heap.pending_mirror.borrow().get(&index),
+                        want.pending_mirror.borrow().get(&index)
+                    );
+                    assert_eq!(
+                        heap.title_views.borrow().get(&index),
+                        want.title_views.borrow().get(&index)
+                    );
+                }
+                for (a, b, count) in [
+                    (&heap.addresses, &want.addresses, 8 * N),
+                    (
+                        &heap.strides,
+                        &want.strides,
+                        2 * baremetal_shader::emit::HEAP_VIEWS as usize,
+                    ),
+                ] {
+                    let (a, b) = (a.borrow(), b.borrow());
+                    // SAFETY: these are the initialized dwords allocated by view_addresses / view_strides.
+                    let words = |p: &Pages<Recording>| unsafe {
+                        std::slice::from_raw_parts(p.ptr().cast::<u32>(), count)
+                    };
+                    assert_eq!(words(a.as_deref().unwrap()), words(b.as_deref().unwrap()));
+                }
+            }
+            assert!(want.pending_mirror.borrow().len() >= 100);
+            assert!(
+                want.mirrored
+                    .borrow()
+                    .get(&(6 - pass))
+                    .is_some_and(|s| s.quick_buffer)
+            );
+        }
+    }
+    crate::descriptor::forget(key);
 }
 
 /// Fresh ring entries while the title keeps mapping pages elsewhere, as streaming does in the
@@ -380,583 +542,6 @@ fn fresh_ring_while_streaming_benchmark() {
     }
     samples.sort_by(f64::total_cmp);
     println!("fresh ring while streaming N={N} M={M} maps={MAPS}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
-}
-
-/// A typed (4-byte structured) view of `elements` elements of title memory at `address`: the
-/// general path, cached.
-fn placed_typed(address: u64, elements: u32) -> crate::descriptor::View {
-    let mut res = [0; 14];
-    res[0] = 1;
-    let mut d = [0; 16];
-    (d[1], d[6], d[7], d[10], d[11]) = (1, elements, 4, address as u32, (address >> 32) as u32);
-    crate::descriptor::View::Placed(false, res, d)
-}
-
-/// The pools and title addresses of the `BAREMETAL_MIRROR_CACHE_KEEP` tests (#537).
-mod keep {
-    use super::*;
-    pub const A: u64 = 0x7000_0000;
-    pub const B: u64 = 0x7100_0000;
-    pub fn pools() -> [PoolInfo; 4] {
-        [1, 2, 3, 4].map(|id| PoolInfo { id, base: 0x3000_0000 + ((id - 1) << 24), len: 0x40000, memory_entry: None })
-    }
-    /// A host that keeps untouched snapshots (`keep`) or drops them all, with A on pool 1 and
-    /// B on pool 2, and a heap of `slots` entries over `records`.
-    pub fn host(keep: bool, records: &mut [u32], slots: usize) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>) {
-        let mut h = NativeHost::new(Recording::default());
-        (h.cache_keep, h.cache_mirrors, h.dense_entries, h.fast_buffers, h.table_clean) = (keep, true, true, true, true);
-        h.memory.mapped(A as usize, 0x40000, &pools()[0], 0);
-        h.memory.mapped(B as usize, 0x40000, &pools()[1], 0);
-        let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, slots).unwrap();
-        (h, heap)
-    }
-    /// As `execute` starts a submission, then the table at `at` checked.
-    pub fn check(h: &NativeHost<Recording>, heap: &Rc<NativeHeap<Recording>>, at: usize) {
-        h.refresh_spans();
-        h.flush_twin_remirror();
-        h.follow_title_pages();
-        h.forget_released();
-        h.prep_scope.set(h.prep_scope.get() + 1);
-        let _scope = h.clean_tables.begin(true);
-        h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], None);
-    }
-    /// Whether the mirror cache holds a snapshot of the record in `slot`.
-    pub fn cached(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, slot: usize) -> bool {
-        h.mirror_cache.borrow().contains_key(&record_at(heap.start + (slot * 32) as u64))
-    }
-    /// The title copies the records of slots `0..n` to the slots from `to`.
-    pub fn copy(records: &mut [u32], n: usize, to: usize) {
-        for i in 0..n {
-            let record: [u32; 3] = records[i * 8..][..3].try_into().unwrap();
-            records[(to + i) * 8..][..3].copy_from_slice(&record);
-        }
-    }
-    /// The backend entries, with host-made buffers (the null view, a span) by one name: each
-    /// host has its own.
-    pub fn entries(heap: &NativeHeap<Recording>, slots: usize) -> Vec<Option<(usize, u32)>> {
-        (0..slots).map(|i| heap.heap.borrow().get(&i).map(|&(p, n)| {
-            let named = n >= u32::MAX - 1 || (0x3000_0000..0x3400_0000).contains(&p);
-            (if named { p } else { 1 }, n)
-        })).collect()
-    }
-}
-
-/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a change of the pool table drops the snapshots of views
-/// over the ranges it changed and keeps the others, a texture view's among them, so their records
-/// replay in fresh entries; without the switch every snapshot goes. A texture registered again
-/// is decoded again, and shows the new texture. Either way the entries are the same.
-#[test]
-fn a_pool_change_keeps_the_snapshots_it_cannot_have_touched() {
-    use crate::descriptor::View;
-    use keep::{A, B};
-    const TEXTURE: usize = 0x5000_0050;
-    let pools = keep::pools();
-    let mut records = vec![0u32; 128 * 8];
-    let start = records.as_mut_ptr() as u64;
-    // A texture view, a view of A's first pages, one of A's third 64 KiB, one of B.
-    crate::descriptor::record(start, View::Shader(TEXTURE, None));
-    crate::descriptor::record(start + 32, placed_typed(A + 0x1000, 8));
-    crate::descriptor::record(start + 64, placed_typed(A + 0x20000, 8));
-    crate::descriptor::record(start + 96, placed_typed(B + 0x2000, 8));
-    let mut seen = Vec::new();
-    for keep in [true, false] {
-        let (h, heap) = keep::host(keep, &mut records, 128);
-        let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
-        h.register_texture(TEXTURE, &texture);
-        let cached = || [0, 1, 2, 3].map(|slot| keep::cached(&h, &heap, slot));
-        keep::check(&h, &heap, 0);
-        assert_eq!(cached(), [true; 4], "keep {keep}: four records decoded and kept");
-        // B goes to another pool, and so does A's third 64 KiB (which cuts A's one mapping).
-        h.memory.mapped(B as usize, 0x40000, &pools[2], 0);
-        h.memory.mapped(A as usize + 0x20000, 0x10000, &pools[2], 0x30000);
-        h.refresh_spans();
-        assert_eq!(cached(), [keep, keep, false, false], "keep {keep}: the texture and A's first pages stay");
-        keep::copy(&mut records, 4, 16);
-        let replays = h.backend.replays.get();
-        keep::check(&h, &heap, 16);
-        // The two views whose pages moved are decoded once either way (the look at the title's
-        // pages mirrors their old entries again) and replay in the fresh entries; the other two
-        // replay only where their snapshots were kept.
-        assert_eq!(h.backend.replays.get() - replays, if keep { 4 } else { 2 }, "keep {keep}");
-        {
-            let entry = |i: usize| heap.heap.borrow()[&i];
-            assert_eq!(entry(16), entry(0));
-            assert_eq!(entry(17), (pools[0].base + 0x1000, entry(1).1));
-            assert_eq!(entry(18), (pools[2].base + 0x30000, entry(2).1));
-            assert_eq!(entry(19), (pools[2].base + 0x2000, entry(3).1));
-            // What a later look at the title's pages compares: the signature as it is now.
-            let noted = heap.title_views.borrow().get(&17).copied().unwrap();
-            assert_eq!(noted, (A + 0x1000, noted.1, h.alias_signature(A + 0x1000, noted.1)));
-        }
-        // The title makes another texture under the same resource, and the table changes
-        // elsewhere: the record is decoded again and shows the new texture.
-        let other = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
-        h.register_texture(TEXTURE, &other);
-        h.memory.mapped(B as usize, 0x10000, &pools[1], 0);
-        h.refresh_spans();
-        assert!(!keep::cached(&h, &heap, 0), "keep {keep}: a replaced texture's snapshot goes");
-        keep::copy(&mut records, 4, 32);
-        keep::check(&h, &heap, 32);
-        assert_eq!(heap.heap.borrow()[&32], (*other, u32::MAX));
-        // The title releases the texture: its record makes no view, with or without the switch.
-        h.release_resource(TEXTURE);
-        h.memory.mapped(B as usize, 0x10000, &pools[2], 0);
-        keep::copy(&mut records, 4, 48);
-        keep::check(&h, &heap, 48);
-        assert!(!keep::cached(&h, &heap, 0), "keep {keep}: a released texture leaves no snapshot");
-        seen.push(keep::entries(&heap, 128));
-        records[16 * 8..].fill(0);
-    }
-    assert_eq!(seen[0], seen[1]);
-}
-
-/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a kept texture snapshot never shows what the texture
-/// was. Between pool-table changes that touch none of it: a depth texture gets its writable
-/// twin (colour reads must follow it), a texture loses top levels, is given up under the budget,
-/// is made again, and is covered by a later placement. After each, the records in fresh entries
-/// show what a host that drops every snapshot shows.
-#[test]
-fn kept_texture_snapshots_follow_twins_dropped_levels_and_eviction() {
-    use crate::descriptor::View;
-    use keep::B;
-    const DEPTH: usize = 0x5000_0070;
-    const COLOUR: usize = 0x5000_0080;
-    const UAV: usize = 150;
-    let pools = keep::pools();
-    let mut records = vec![0u32; 160 * 8];
-    let start = records.as_mut_ptr() as u64;
-    // Slot 0: a colour read of the depth texture. Slot 1: a view of four levels from level 2 of
-    // the colour texture. Kept aside in slot 150: an unordered view of the depth texture.
-    crate::descriptor::record(start, View::Shader(DEPTH, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
-    crate::descriptor::record(start + 32, View::Shader(COLOUR, Some([28, 4, 0, 0, 2, 4, 0, 0, 0, 0])));
-    crate::descriptor::record(start + 32 * UAV as u64, View::Unordered(DEPTH, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
-    let mut seen = Vec::new();
-    for keep in [true, false] {
-        let (h, heap) = keep::host(keep, &mut records, 160);
-        h.backend.capture_details.set(true);
-        let desc = TextureDesc::d2(Format::D32Float, 8, 8);
-        let depth = h.texture(&desc).unwrap();
-        h.register_texture(DEPTH, &depth);
-        h.register_depth(DEPTH, &depth, &desc);
-        h.register_texture(COLOUR, &Rc::new(55));
-        let detail = |i: usize| h.backend.details.borrow().get(&(&heap.heap as *const _ as usize, i)).copied();
-        let cached = || [0, 1].map(|slot| keep::cached(&h, &heap, slot));
-        keep::check(&h, &heap, 0);
-        assert_eq!(heap.heap.borrow()[&0], (*depth, u32::MAX));
-        // The table changes elsewhere before each event below: only the keeping host still
-        // holds the two snapshots when the event comes.
-        let mut at = 0;
-        let mut elsewhere = |records: &mut Vec<u32>, n: usize| {
-            h.memory.mapped(B as usize, 0x10000, &pools[1 + n % 2], 0);
-            h.refresh_spans();
-            at += 16;
-            keep::copy(records, 2, at);
-            at
-        };
-        let at = elsewhere(&mut records, 0);
-        assert_eq!(cached(), [keep, keep], "keep {keep}");
-        // The first unordered view of the depth texture makes its twin.
-        let uav: [u32; 3] = records[UAV * 8..][..3].try_into().unwrap();
-        records[(at + 2) * 8..][..3].copy_from_slice(&uav);
-        keep::check(&h, &heap, at);
-        let plane = heap.heap.borrow()[&(at + 2)];
-        assert_ne!(plane, (*depth, u32::MAX), "the unordered view shows a plane of the twin");
-        let at = elsewhere(&mut records, 1);
-        keep::check(&h, &heap, at);
-        assert_eq!(heap.heap.borrow()[&at], plane, "keep {keep}: the colour read follows the twin");
-        assert_eq!(heap.heap.borrow()[&0], plane, "keep {keep}: and so does the entry written before it");
-        // The colour texture is made again without its top two levels.
-        h.set_dropped_levels(COLOUR, 2, 3);
-        let at = elsewhere(&mut records, 2);
-        keep::check(&h, &heap, at);
-        let levels = |i: usize| match detail(i) {
-            Some(EntryDetail::Image(Some(view), _)) => Some(view.mips),
-            _ => None,
-        };
-        assert_eq!(levels(at + 1), Some((0, 3)), "keep {keep}: the view maps onto the levels left");
-        // Given up under the texture budget: its record shows nothing.
-        h.evict_texture(COLOUR);
-        assert!(!keep::cached(&h, &heap, 1), "keep {keep}: an evicted texture leaves no snapshot");
-        let at = elsewhere(&mut records, 3);
-        keep::check(&h, &heap, at);
-        assert_eq!(heap.heap.borrow()[&(at + 1)], (0, 0), "keep {keep}");
-        // Made again, with all its levels.
-        h.register_texture(COLOUR, &Rc::new(77));
-        h.set_dropped_levels(COLOUR, 0, 0);
-        let at = elsewhere(&mut records, 4);
-        keep::check(&h, &heap, at);
-        assert_eq!((heap.heap.borrow()[&(at + 1)], levels(at + 1)), ((77, u32::MAX), Some((2, 4))), "keep {keep}");
-        // Covered by a later placement: nothing again.
-        let at_made = at;
-        h.cover_texture(COLOUR);
-        let at = elsewhere(&mut records, 5);
-        keep::check(&h, &heap, at);
-        assert_eq!(heap.heap.borrow()[&(at + 1)], (0, 0), "keep {keep}");
-        assert_eq!(heap.heap.borrow()[&(at_made + 1)], (0, 0), "keep {keep}: the entry that showed it is cleared");
-        seen.push((keep::entries(&heap, 150), (0..150).map(detail).collect::<Vec<_>>()));
-        records[16 * 8..UAV * 8].fill(0);
-    }
-    assert!(seen[0] == seen[1], "the keeping host's entries differ");
-}
-
-/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a view over two mappings of one pool run stays while
-/// neither changes and goes when either does; a view through a span (two pools) is never kept.
-#[test]
-fn a_view_over_two_mappings_goes_when_either_changes() {
-    use keep::{A, B};
-    let pools = keep::pools();
-    let mut records = vec![0u32; 96 * 8];
-    let start = records.as_mut_ptr() as u64;
-    // Slot 0: a view inside A's first 64 KiB. Slot 1: one that crosses from A's first 64 KiB
-    // into its second (two mappings, one pool run). Slot 2: one that crosses from A's second
-    // 64 KiB into its third, which is another pool's (a span).
-    crate::descriptor::record(start, placed_typed(A + 0x100, 8));
-    crate::descriptor::record(start + 32, placed_typed(A + 0x10000 - 128, 64));
-    crate::descriptor::record(start + 64, placed_typed(A + 0x20000 - 128, 64));
-    let mut seen = Vec::new();
-    for keep in [true, false] {
-        let (h, heap) = keep::host(keep, &mut records, 96);
-        h.memory.mapped(A as usize, 0x10000, &pools[0], 0);
-        h.memory.mapped(A as usize + 0x10000, 0x10000, &pools[0], 0x10000);
-        h.memory.mapped(A as usize + 0x20000, 0x10000, &pools[3], 0);
-        let cached = || [0, 1, 2].map(|slot| keep::cached(&h, &heap, slot));
-        keep::check(&h, &heap, 0);
-        assert_eq!(heap.heap.borrow()[&1], (pools[0].base + 0x10000 - 128, 256), "one pool run holds the second view");
-        assert!(heap.spanned.borrow().get(&2).is_some() && heap.spanned.borrow().get(&1).is_none(), "the third view shows a span");
-        assert_eq!(cached(), [true; 3]);
-        // A change far away: the two pool-run views stay, the span's never does.
-        h.memory.mapped(B as usize, 0x10000, &pools[2], 0);
-        h.refresh_spans();
-        assert_eq!(cached(), [keep, keep, false], "keep {keep}");
-        keep::copy(&mut records, 3, 16);
-        keep::check(&h, &heap, 16);
-        assert_eq!(cached(), [true; 3]);
-        // The second mapping moves to another pool: the view over both mappings goes (it is a
-        // span now), the one in the first mapping alone stays.
-        h.memory.mapped(A as usize + 0x10000, 0x10000, &pools[2], 0x20000);
-        h.refresh_spans();
-        assert_eq!(cached()[0], keep, "keep {keep}");
-        assert!(!keep::cached(&h, &heap, 1), "keep {keep}: a view whose second mapping moved goes");
-        keep::copy(&mut records, 3, 32);
-        keep::check(&h, &heap, 32);
-        assert!(heap.spanned.borrow().get(&33).is_some(), "keep {keep}: it shows a span now");
-        assert_eq!(heap.heap.borrow()[&32], (pools[0].base + 0x100, 32));
-        seen.push(keep::entries(&heap, 96));
-        records[16 * 8..].fill(0);
-    }
-    assert_eq!(seen[0], seen[1]);
-}
-
-/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): when the pool table's change log no longer reaches back
-/// to the last look, nothing says which ranges changed, and every snapshot goes as without the
-/// switch.
-#[test]
-fn snapshots_go_when_the_change_log_does_not_reach_back() {
-    use keep::{A, B};
-    let pools = keep::pools();
-    let mut records = vec![0u32; 32 * 8];
-    crate::descriptor::record(records.as_mut_ptr() as u64, placed_typed(A + 0x100, 8));
-    let (h, heap) = keep::host(true, &mut records, 32);
-    keep::check(&h, &heap, 0);
-    // A few changes elsewhere: kept.
-    for n in 0..8 {
-        h.memory.mapped(B as usize, 0x10000, &pools[1 + n % 2], 0);
-    }
-    h.refresh_spans();
-    assert!(keep::cached(&h, &heap, 0));
-    // More changes elsewhere than the log holds (16,384): the same change, but not known to be.
-    for n in 0..16_400 {
-        h.memory.mapped(B as usize, 0x10000, &pools[1 + n % 2], 0);
-    }
-    assert_eq!(h.memory.changed_since(h.span_generation.get()), None, "the log is past the last look");
-    h.refresh_spans();
-    assert!(!keep::cached(&h, &heap, 0));
-    // Decoded again, the same entry.
-    keep::copy(&mut records, 1, 16);
-    keep::check(&h, &heap, 16);
-    assert_eq!(heap.heap.borrow()[&16], (pools[0].base + 0x100, 32));
-}
-
-/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a kept snapshot does not outlive its pool. A pool
-/// released while GPU work is in flight leaves no snapshot behind, kept ones included, so only
-/// the host's own hold keeps the pool's buffer until that work is done; and the same title range
-/// mapped on another pool decodes to the new memory.
-#[test]
-fn a_released_pool_leaves_no_kept_snapshot() {
-    use crate::descriptor::View;
-    use keep::{A, B};
-    const TEXTURE: usize = 0x5000_0060;
-    let pools = keep::pools();
-    let mut records = vec![0u32; 64 * 8];
-    let start = records.as_mut_ptr() as u64;
-    crate::descriptor::record(start, placed_typed(B + 0x2000, 8));
-    crate::descriptor::record(start + 32, View::Shader(TEXTURE, None));
-    let (h, heap) = keep::host(true, &mut records, 64);
-    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
-    h.register_texture(TEXTURE, &texture);
-    h.backend.work.set(Some((1, 0)));
-    keep::check(&h, &heap, 0);
-    // Kept across a change elsewhere.
-    h.memory.mapped(A as usize + 0x30000, 0x10000, &pools[2], 0);
-    h.refresh_spans();
-    assert!(keep::cached(&h, &heap, 0) && keep::cached(&h, &heap, 1));
-    // B's pool is released with work 1 still in flight.
-    h.memory.pool_released(&pools[1]);
-    h.refresh_spans();
-    h.forget_released();
-    assert!(h.mirror_cache.borrow().is_empty(), "no snapshot names the released pool's buffer");
-    // The range comes back on another pool: the record shows the new memory.
-    h.memory.mapped(B as usize, 0x40000, &pools[3], 0);
-    keep::copy(&mut records, 2, 16);
-    keep::check(&h, &heap, 16);
-    assert_eq!(heap.heap.borrow()[&0], (pools[3].base + 0x2000, 32));
-    assert_eq!(heap.heap.borrow()[&16], (pools[3].base + 0x2000, 32));
-    assert_eq!(heap.heap.borrow()[&17], (*texture, u32::MAX));
-}
-
-/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a host that keeps untouched snapshots against one that
-/// drops them all at every pool-table change, over the same title records through random record
-/// writes, remaps, unmaps, pool releases, span changes, buffer and texture releases and
-/// replacements, dropped levels, evictions and depth twins: after every step the same backend entries with their details, stamps, pending
-/// retries and per-entry notes. And the keeping host does replay where the other decodes.
-#[test]
-fn kept_snapshots_match_the_dropping_host_through_random_changes() {
-    use crate::descriptor::View;
-    use keep::{A, B};
-    const N: usize = 300;
-    const BUFFER: usize = 0x5000_0110;
-    const TEXTURES: [usize; 2] = [0x5000_0120, 0x5000_0130];
-    const DEPTH: usize = 0x5000_0140;
-    let pools = keep::pools();
-    let mut records = vec![0u32; N * 8];
-    // The records the title copies from: general-path views that repeat (typed views of title
-    // memory in one mapping, across two mappings of a pool run, and across two pools; a typed
-    // view of a buffer object; textures; the null view) and a few quick ones.
-    let mut views = vec![
-        View::Shader(TEXTURES[0], None),
-        View::Shader(TEXTURES[1], None),
-        View::Shader(BUFFER, None),
-        View::Shader(BUFFER, Some([41, 1, 0, 0, 4, 0, 16, 0, 0, 0])),
-        View::Constant(0, 256),
-        // A view of some levels of a texture, and a colour read and an unordered view of a
-        // depth texture (the unordered one makes its twin).
-        View::Shader(TEXTURES[0], Some([28, 4, 0, 0, 2, 4, 0, 0, 0, 0])),
-        View::Shader(DEPTH, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
-        View::Unordered(DEPTH, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
-        placed_typed(A + 0x10000 - 128, 64),
-        placed_typed(A + 0x40000 - 128, 64),
-        placed_typed(B + 0x20000 - 128, 64),
-    ];
-    for offset in [0u64, 0x1000, 0xf000, 0x10000, 0x1ff00, 0x25000, 0x3f000] {
-        views.extend([placed_typed(A + offset, 8), placed_typed(B + offset, 8), View::Constant(A + offset, 256)]);
-    }
-    let mut staging = vec![[0u32; 3]; views.len()];
-    for (i, view) in views.into_iter().enumerate() {
-        crate::descriptor::record(staging.as_mut_ptr().wrapping_add(i) as u64, view);
-    }
-    let hosts: Vec<_> = [true, false].into_iter().map(|keep| {
-        let (h, heap) = keep::host(keep, &mut records, N);
-        h.backend.capture_details.set(true);
-        // Right after A, memory of another pool: a view across the two is a span.
-        h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[3], 0);
-        h.register_buffer(BUFFER, A + 0x1000, 4096);
-        for key in TEXTURES {
-            let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
-            h.register_texture(key, &texture);
-        }
-        let desc = TextureDesc::d2(Format::D32Float, 8, 8);
-        let depth = h.texture(&desc).unwrap();
-        h.register_texture(DEPTH, &depth);
-        h.register_depth(DEPTH, &depth, &desc);
-        (h, heap)
-    }).collect();
-    let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
-        let id = &heap.heap as *const _ as usize;
-        let pending = heap.typed_pending.borrow();
-        let entries = keep::entries(heap, N);
-        (0..N).map(|i| (
-            entries[i],
-            h.backend.details.borrow().get(&(id, i)).copied(),
-            heap.mirrored.borrow().get(&i).cloned(),
-            heap.pending_mirror.borrow().get(&i).copied(),
-            heap.title_views.borrow().get(&i).copied(),
-            heap.spanned.borrow().get(&i).copied(),
-            heap.unmapped.borrow().contains_key(&i),
-            (pending.contains(i), pending.is_explicit(i)),
-            heap.shown(i),
-        )).collect::<Vec<_>>()
-    };
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed as usize
-    };
-    for step in 0..2500 {
-        let (first, run) = (next() % N, next() % 3 != 0);
-        for k in 0..1 + next() % 12 {
-            let i = if run { (first + k) % N } else { next() % N };
-            let words = match next() % 12 {
-                0 => [0xdead_beef, 1, 2],
-                1 => [0; 3],
-                _ => staging[next() % staging.len()],
-            };
-            records[i * 8..][..3].copy_from_slice(&words);
-        }
-        // The title's world moves about one step in two.
-        let (change, chunk) = (next() % 28, next() % 4 * 0x10000);
-        let (table, width) = (next() % N, 1 + next() % 40);
-        for (h, heap) in &hosts {
-            match change {
-                0 => h.memory.mapped(B as usize + chunk, 0x10000, &pools[2], chunk),
-                1 => h.memory.mapped(B as usize + chunk, 0x10000, &pools[1], chunk),
-                2 => h.memory.unmapped(A as usize + chunk, 0x10000),
-                3 => h.memory.mapped(A as usize + chunk, 0x10000, &pools[0], chunk),
-                4 => h.forget_resource(BUFFER),
-                5 => h.register_buffer(BUFFER, A + 0x1000 + (step as u64 % 4) * 256, 4096),
-                6 => {
-                    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
-                    h.register_texture(TEXTURES[step % 2], &texture);
-                }
-                7 if step % 5 == 0 => {
-                    h.memory.pool_released(&pools[2]);
-                    h.memory.mapped(B as usize, 0x40000, &pools[1], 0);
-                }
-                // The span's second half on another pool, and back.
-                8 => h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[2], 0x30000),
-                9 => h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[3], 0),
-                10 => h.release_resource(TEXTURES[step % 2]),
-                // Top levels dropped or back, a texture given up under the budget, and the
-                // depth texture made again (its twin goes).
-                11 => h.set_dropped_levels(TEXTURES[0], step % 3, 3),
-                12 => h.evict_texture(TEXTURES[step % 2]),
-                13 => {
-                    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
-                    let depth = h.texture(&desc).unwrap();
-                    h.register_texture(DEPTH, &depth);
-                    h.register_depth(DEPTH, &depth, &desc);
-                }
-                _ => {}
-            }
-            // As `execute` starts a submission.
-            h.refresh_spans();
-            h.flush_twin_remirror();
-            h.follow_title_pages();
-            h.forget_released();
-            h.prep_scope.set(h.prep_scope.get() + 1);
-            let _scope = h.clean_tables.begin(true);
-            let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
-            for _ in 0..2 {
-                h.remirror_tables(&[Some(Root::Table(heap.clone(), table))], Some(&binding));
-            }
-        }
-        let (kept, dropped) = (state(&hosts[0]), state(&hosts[1]));
-        if let Some(i) = (0..N).find(|&i| kept[i] != dropped[i]) {
-            panic!("step {step} (change {change}): entry {i} of the keeping host differs:\n{:?}\n{:?}", kept[i], dropped[i]);
-        }
-    }
-    let (kept, dropped) = (hosts[0].0.backend.replays.get(), hosts[1].0.backend.replays.get());
-    assert!(kept > dropped + 500, "the keeping host must replay where the other decodes: {kept} against {dropped}");
-}
-
-/// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about
-/// 9,400 tables checked over 16 entries, 8 of them fresh records in a ring heap: half plain buffer
-/// views (the quick path), a fifth bytes that are no view, the rest views the general path
-/// writes (typed buffer views, textures, the null view) drawn from about 3,000 that repeat, so
-/// most replay from the mirror cache. The pool table changes twice a frame over a range no view
-/// is in (`BENCH_POOL_CHANGES`), and the frame is timed without and with
-/// `BAREMETAL_MIRROR_CACHE_KEEP`. The title's stores are plain copies of records made before the
-/// timed part. `BENCH_FRAMES` sets the frames timed (8).
-#[test]
-#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
-fn world_mix_mirror_benchmark() {
-    use crate::descriptor::View;
-    use std::{hint::black_box, time::Instant};
-    const TABLES: usize = 9_400;
-    const SLOTS: usize = 1_245_184;
-    const BUFFERS: usize = 65_536;
-    const GENERAL: usize = 3_000;
-    const A: u64 = 0x7000_0000;
-    let frames: usize = std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-    // The pool table changes this often a frame over a range no view is in (the world streams):
-    // without `BAREMETAL_MIRROR_CACHE_KEEP` each change drops every snapshot.
-    let changes: usize = std::env::var("BENCH_POOL_CHANGES").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-    for keep in [false, true] {
-    let mut h = NativeHost::new(Recording::default());
-    (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean, h.cache_keep) = (true, true, true, true, true, keep);
-    let elsewhere = PoolInfo { id: 2, base: 0x4000_0000, len: 0x20000, memory_entry: None };
-    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: BUFFERS * 256, memory_entry: None };
-    h.memory.mapped(A as usize, pool.len, &pool, 0);
-    let mut records = vec![0u32; SLOTS * 8];
-    let start = records.as_mut_ptr() as u64;
-    let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
-    // The records the title copies from: made once, as its own view calls would.
-    let mut staging = vec![[0u32; 3]; BUFFERS + GENERAL];
-    let at = |i: usize, staging: &mut Vec<[u32; 3]>| staging.as_mut_ptr().wrapping_add(i) as u64;
-    for i in 0..BUFFERS {
-        crate::descriptor::record(at(i, &mut staging), View::Constant(A + (i * 256) as u64, 256));
-    }
-    for i in 0..GENERAL {
-        let view = match i % 10 {
-            // Typed (4-byte structured) views over title memory.
-            0..5 => placed_typed(A + (i * 4096) as u64, 8),
-            // Textures.
-            5..8 => {
-                let key = 0x5000_0000 + i * 16;
-                let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
-                h.register_texture(key, &texture);
-                View::Shader(key, None)
-            }
-            // The null view, at a few sizes.
-            _ => View::Constant(0, 64 + (i as u32 % 50) * 16),
-        };
-        crate::descriptor::record(at(BUFFERS + i, &mut staging), view);
-    }
-    let mut seed = 0x243f6a8885a308d3u64;
-    let (mut buffer, mut serial, mut cursor) = (0usize, 0u32, 0usize);
-    let mut samples = Vec::new();
-    let mut changed = 0u64;
-    for frame in 0..frames + 2 {
-        let (before, writes) = (Instant::now(), h.backend.writes.get() + h.backend.replays.get());
-        for table in 0..TABLES {
-            if changes != 0 && table % (TABLES / changes) == 0 {
-                h.memory.mapped(0x7800_0000, 0x10000, &elsewhere, (table / (TABLES / changes) % 2) * 0x10000);
-            }
-            if table % 324 == 0 {
-                // As `execute` starts a submission.
-                h.refresh_spans();
-                h.prep_scope.set(h.prep_scope.get() + 1);
-                h.clean_tables.invalidate(start, 0, usize::MAX);
-            }
-            if cursor + 16 > SLOTS { cursor = 0; }
-            for k in 0..8 {
-                let words = match (k, table % 2) {
-                    (0..4, _) => { buffer = (buffer + 1) % BUFFERS; staging[buffer] }
-                    (4, _) | (5, 1) => { serial += 1; [0xdead_beef, serial, 7] }
-                    _ => {
-                        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-                        staging[BUFFERS + seed as usize % GENERAL]
-                    }
-                };
-                records[(cursor + k) * 8..][..3].copy_from_slice(&words);
-            }
-            h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), cursor))]), None);
-            cursor += 8;
-        }
-        // The first two frames fill the mirror cache.
-        if frame >= 2 {
-            samples.push(before.elapsed().as_nanos() as f64 / 1e6);
-            changed += h.backend.writes.get() + h.backend.replays.get() - writes;
-        }
-    }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
-    println!(
-        "world mix, {changes} pool-table changes a frame, snapshots kept: {keep}: median {median:.2} ms a frame ({:.1} ns a fresh record, {} fresh a frame; backend writes {} a frame); quick {} replays {}; samples {samples:.2?}",
-        median * 1e6 / (TABLES * 8) as f64, TABLES * 8, changed / frames as u64, h.quick_mirrored.get(), h.backend.replays.get(),
-    );
-    }
 }
 
 /// Stable bound tables between draws, with a first scan at each submission boundary.
@@ -1074,7 +659,8 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
         })).collect();
         let pending = heap.typed_pending.borrow();
         let notes: Vec<_> = (0..N).map(|i| (
-            heap.mirrored.borrow().get(&i).cloned(),
+            // The optimization hint describes how the stamp was written, not its dependencies.
+            heap.mirrored.borrow().get(&i).map(|stamp| MirrorStamp { quick_buffer: false, ..stamp.clone() }),
             heap.pending_mirror.borrow().get(&i).copied(),
             heap.title_views.borrow().get(&i).copied(),
             heap.spanned.borrow().get(&i).copied(),
@@ -1167,6 +753,94 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
     let (quick, reference) = (hosts[0].0.quick_mirrored.get(), hosts[1].0.quick_mirrored.get());
     assert!(quick > 5_000 && reference == 0, "the quick path must carry the buffer and no-view records: {quick}, {reference}");
     assert!(hosts[0].0.backend.writes.get() > 5_000);
+}
+
+/// Tables that overlap within one preparation, with the title writing between preparations: the
+/// host that keeps clean entries as ranges ends as the one that reads every table whole.
+#[test]
+fn overlapping_tables_in_a_preparation_match_whole_table_reads() {
+    use crate::descriptor::View;
+    const N: usize = 300;
+    const A: u64 = 0x7000_0000;
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    let hosts: Vec<_> = [true, false].into_iter().map(|clean| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.record_loads, h.cache_mirrors, h.table_clean) = (true, true, clean);
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        h.memory.mapped(A as usize, 65536, &pool, 0);
+        (h, heap)
+    }).collect();
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for step in 0..400 {
+        for _ in 0..1 + next() % 12 {
+            let i = next() % N;
+            let handle = start + (i * 32) as u64;
+            if next() % 6 == 0 {
+                records[i * 8..][..3].fill(0);
+            } else {
+                crate::descriptor::record(handle, View::Constant(A + (next() % 128 * 256) as u64, 256));
+            }
+        }
+        let tables: Vec<_> = (0..2 + next() % 8).map(|_| (next() % N, 1 + next() % 40)).collect();
+        for (h, heap) in &hosts {
+            h.prep_scope.set(h.prep_scope.get() + 1);
+            let _scope = h.clean_tables.begin(h.table_clean);
+            for &(at, width) in &tables {
+                let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+            }
+        }
+        let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
+            let entries: Vec<_> = (0..N).map(|i| (heap.heap.borrow().get(&i).copied(), heap.mirrored.borrow().get(&i).map(|s| s.record))).collect();
+            (entries, h.backend.writes.get())
+        };
+        assert!(state(&hosts[0]) == state(&hosts[1]), "step {step}: ranges differ from whole-table reads");
+    }
+}
+
+/// Descriptor reads for tables and traces go through the safe record read (#19): an entry past
+/// the heap's end, or in memory the title can no longer read, names no view and does not fault.
+#[test]
+fn entry_views_past_the_heap_or_in_unreadable_memory_are_none() {
+    use crate::descriptor::View;
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    const PAGE: usize = 1 << 14;
+    // SAFETY: an anonymous private mapping (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON).
+    let memory = unsafe { mmap(std::ptr::null_mut(), 2 * PAGE, 3, 0x1002, -1, 0) };
+    assert!(!memory.is_null() && memory as isize != -1);
+    // SAFETY: the second page of the mapping made above: nothing past the heap is readable.
+    assert_eq!(unsafe { mprotect(memory.add(PAGE), PAGE, 0) }, 0);
+    let start = memory as u64;
+    let h = NativeHost::new(Recording::default());
+    let count = PAGE / 32;
+    let heap = h.heap(HeapKind::Resource, start, count).unwrap();
+    crate::descriptor::record(start, View::Constant(0x7000_0000, 256));
+    assert!(matches!(h.entry_view_of(&heap, 0), Some(View::Constant(0x7000_0000, 256))));
+    assert!(h.entry_view_of(&heap, count).is_none(), "past the heap's end");
+    // A table at the heap's last entry: the trace reads 64 entries from there, none past the heap.
+    let last = [Some(Root::Table(heap.clone(), count - 1))];
+    assert_eq!(h.table_views(&last), (Vec::new(), Vec::new(), Vec::new()));
+    assert!(h.table_uav_textures(&last).is_empty());
+    // The heap's own page taken away: the next preparation reads through the kernel, no fault.
+    // SAFETY: the first page of the mapping made above (PROT_NONE).
+    assert_eq!(unsafe { mprotect(memory, PAGE, 0) }, 0);
+    h.prep_scope.set(1);
+    assert!(h.entry_view_of(&heap, 0).is_none(), "unreadable memory");
+    assert_eq!(h.table_texture(&[Some(Root::Table(heap.clone(), 0))], 0, 0), None);
+    // SAFETY: the mapping made above, which nothing else names.
+    assert_eq!(unsafe { munmap(memory, 2 * PAGE) }, 0);
 }
 
 /// Plain record loads only while the heap's memory is known readable: asked of the kernel once
@@ -1627,24 +1301,6 @@ fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
 }
 
 #[test]
-fn a_remap_that_leaves_the_table_words_unchanged_keeps_the_table() {
-    let h = NativeHost::new(Recording::default());
-    let heap = h.host_heap().unwrap();
-    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x2_0000, memory_entry: None };
-    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
-    let first = h.memory_table(&heap).unwrap();
-    // Unmapped and mapped again as it was: two new generations, the same words.
-    h.memory.unmapped(0x7000_0000, 65536);
-    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
-    let again = h.memory_table(&heap).unwrap();
-    assert!(Rc::ptr_eq(&first, &again), "an unchanged table is kept, not made again");
-    // A mapping that changes the words still makes a new table.
-    h.memory.mapped(0x7001_0000, 65536, &pool, 65536);
-    let changed = h.memory_table(&heap).unwrap();
-    assert!(!Rc::ptr_eq(&first, &changed), "a changed table is a new buffer");
-}
-
-#[test]
 fn forgetting_a_texture_keeps_retained_entries_until_the_resource_is_replaced() {
     let h = NativeHost::new(Recording::default());
     let texture = Rc::new(11);
@@ -2052,6 +1708,7 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+        heap_ranges_complete: true,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
@@ -2091,6 +1748,7 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+        heap_ranges_complete: true,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
@@ -2458,6 +2116,89 @@ fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
     assert_eq!(heap.heap.borrow()[&0], (0, 0));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let list = CoveredCopies::list(&heap);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |t| t.host.resources_named(std::iter::once(&list)));
+    assert!(first.contains(&old));
+    t.finish_submission_names(first);
+
+    t.budget.serial += 1;
+    let second = t.names_for_frame(1, Mode::On, |_| panic!("same frame rescanned"));
+    assert!(second.contains(&old));
+    assert_eq!(t.name_pins(old), 1);
+    assert_eq!(t.textures[&old].used, t.budget.serial);
+    t.finish_submission_names(second);
+    assert_eq!(t.name_pins(old), 0);
+    let next = t.names_for_frame(2, Mode::On, |_| Default::default());
+    assert!(next.is_empty(), "new frame replaced the cached set");
+    t.finish_submission_names(next);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let key = f.place(0, 32);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| Default::default());
+    t.finish_submission_names(first);
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    assert!(t.host.is_evicted(key));
+    assert!(t.realize(key));
+    assert!(!t.host.any_evicted());
+    let second = t.names_for_frame(1, Mode::On, |_| [key].into_iter().collect());
+    assert_eq!(second, [key].into_iter().collect());
+    t.finish_submission_names(second);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cached_frame_names_defer_reclamation_of_newly_named_textures() {
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let idle = f.place(0x4000, 16);
+    f.place(0x800, 16);
+    let list = CoveredCopies::list(&heap);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| Default::default());
+    t.finish_submission_names(first);
+    let second = t.names_for_frame(1, Mode::Verify, |t| {
+        let full = t.host.resources_named(std::iter::once(&list));
+        assert!(full.contains(&old));
+        full
+    });
+    assert!(second.is_empty(), "verify still uses the cached names");
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    t.give_up_covered();
+    assert!(t.host.knows(idle) && heap.shows_texture(old));
+    t.finish_submission_names(second);
+
+    // The deferred budget check forces a full scan in the same frame.
+    let third = t.names_for_frame(1, Mode::On, |t| t.host.resources_named(std::iter::once(&list)));
+    assert!(third.contains(&old));
+    t.keep_to_budget();
+    t.give_up_covered();
+    assert!(!t.host.knows(idle) && heap.shows_texture(old));
+    t.finish_submission_names(third);
+    t.give_up_covered();
+    assert!(!f.title.host.knows(old));
+}
+
 #[test]
 fn covered_clear_keeps_a_copy_held_by_a_recorded_list() {
     let mut f = CoveredCopies::new();
@@ -2545,6 +2286,320 @@ fn covered_clear_keeps_gpu_written_and_unordered_copies() {
 fn covered_clear_reads_the_environment_switch() {
     let title = crate::native::title::Title::new(Recording::default(), Default::default());
     assert_eq!(title.covered_clear, std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"), "on unless turned off");
+}
+
+#[cfg(target_os = "macos")]
+fn guest_test_heap(records: &mut [[u32; 8]]) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>) {
+    let mut host = NativeHost::new(Recording::default());
+    host.guest_mode = PrepMode::On;
+    host.memory.mapped(0x7000_0000, 65536, &PoolInfo {
+        id: 1, base: 0x3000_0000, len: 65536, memory_entry: None,
+    }, 0);
+    host.backend.accept_guest.set(true);
+    let heap = host.heap(HeapKind::Resource, records.as_mut_ptr() as u64, records.len()).unwrap();
+    (host, heap)
+}
+
+#[cfg(target_os = "macos")]
+fn guest_test_view(addr: u64) -> crate::descriptor::View {
+    let mut res = [0; 14];
+    res[0] = 1;
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[6], desc[8]) = (39, 1, 16, 1);
+    (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+    crate::descriptor::View::Placed(false, res, desc)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guest_buffer_slot_is_not_mirrored() {
+    use crate::descriptor::record_with_guest;
+    let mut records = [[0; 8]; 4];
+    let (mut host, heap) = guest_test_heap(&mut records);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let view = guest_test_view(0x7000_0100);
+    host.guest_mode = PrepMode::Off;
+    record_with_guest(heap.start, view.clone(), false);
+    host.remirror_tables(&roots, None);
+    assert!(heap.mirrored.borrow().contains_key(&0));
+    assert!(heap.title_views.borrow().contains_key(&0));
+
+    host.guest_mode = PrepMode::On;
+    record_with_guest(heap.start, view.clone(), true);
+    let before = host.backend.writes.get();
+    host.remirror_tables(&roots, None);
+    assert_eq!(host.backend.writes.get(), before + 1, "only the old CPU entry is cleared");
+    host.remirror_tables(&roots, None);
+    assert_eq!(host.backend.writes.get(), before + 1);
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+    assert!(!heap.title_views.borrow().contains_key(&0));
+
+    host.translate_guests();
+    assert_eq!(guest_indices(&host), [(vec![0], 4, false)]);
+    assert_eq!(heap.pairs.get().1, 2);
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+
+    // Rejected work returns next submission. It is mirrored once, and an identical rewrite
+    // stays a CPU fallback. Changing the bytes makes the GPU eligible again.
+    let slot = host.guest_slot(&heap, 0, true).unwrap();
+    *host.backend.guest_feedback.borrow_mut() = Some(vec![(0, slot)]);
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+    assert!(heap.mirrored.borrow().contains_key(&0));
+    record_with_guest(heap.start, view, true);
+    assert!(host.mirror(heap.start).unwrap());
+    assert!(heap.mirrored.borrow().contains_key(&0));
+    record_with_guest(heap.start, guest_test_view(0x7000_0200), true);
+    assert!(host.mirror(heap.start).unwrap());
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+
+    // A duplicate completion for the old slot can arrive while the new view is in flight.
+    *host.backend.guest_feedback.borrow_mut() = Some(vec![(0, slot)]);
+    host.translate_guests();
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+
+    host.backend.accept_guest.set(false);
+    record_with_guest(heap.start, guest_test_view(0x7000_0300), true);
+    assert!(host.mirror(heap.start).unwrap());
+    host.translate_guests();
+    assert_eq!(heap.heap.borrow()[&0], (0x3000_0300, 64));
+    assert!(heap.mirrored.borrow().contains_key(&0));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn half_copied_slot_falls_back_to_mirror() {
+    use crate::descriptor::record_with_guest;
+    for quick in [false, true] {
+        let mut records = [[0; 8]; 2];
+        let (mut host, heap) = guest_test_heap(&mut records);
+        host.fast_buffers = quick;
+        record_with_guest(heap.start, guest_test_view(0x7000_0100), true);
+        record_with_guest(heap.start + 32, guest_test_view(0x7000_0200), true);
+        assert!(host.mirror(heap.start + 32).unwrap());
+        assert!(!heap.mirrored.borrow().contains_key(&1));
+        let prefix = <[u32; 4]>::try_from(&records[0][..4]).unwrap();
+        records[1][..4].copy_from_slice(&prefix);
+        assert_ne!(records[0][4..], records[1][4..]);
+
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], None);
+        assert_eq!(heap.heap.borrow()[&1], (0x3000_0100, 64));
+        assert!(heap.mirrored.borrow().contains_key(&1));
+        assert_eq!(heap.mirrored.borrow().get(&1).unwrap().record, record_at(heap.start));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn image_over_guest_slot_drops_old_stamp() {
+    use crate::descriptor::{View, record_with_guest};
+    let mut records = [[0; 8]; 2];
+    let (host, heap) = guest_test_heap(&mut records);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let key = 0x501;
+    host.register_texture(key, &Rc::new(3));
+    record_with_guest(heap.start, View::Shader(key, None), true);
+    host.remirror_tables(&roots, None);
+    assert!(heap.mirrored.borrow().contains_key(&0));
+    assert!(heap.shows_texture(key));
+
+    record_with_guest(heap.start, guest_test_view(0x7000_0100), true);
+    host.remirror_tables(&roots, None);
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+    assert!(!heap.shows_texture(key));
+
+    // Reusing the old image record must restore the image, even though its old stamp was current.
+    record_with_guest(heap.start, View::Shader(key, None), true);
+    host.remirror_tables(&roots, None);
+    assert!(heap.shows_texture(key));
+    assert_eq!(heap.mirrored.borrow().get(&0).unwrap().record, record_at(heap.start));
+    assert_eq!(&records[0][3..], &[0; 5]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guest_to_cpu_view_skips_redundant_clear_while_zero_clears() {
+    use crate::descriptor::{View, record_with_guest};
+    let mut records = [[0; 8]; 2];
+    let (host, heap) = guest_test_heap(&mut records);
+    host.backend.capture_details.set(true);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let key = 0x502;
+    host.register_texture(key, &Rc::new(3));
+
+    // Populate slot 0 and slot 1 as active guest slots.
+    record_with_guest(heap.start, guest_test_view(0x7000_0100), true);
+    record_with_guest(heap.start + 32, guest_test_view(0x7000_0200), true);
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+
+    // Overwrite slot 0 with a texture view: no redundant Clear before writing the texture entry.
+    let before = host.backend.writes.get();
+    record_with_guest(heap.start, View::Shader(key, None), true);
+    host.remirror_tables(&roots, None);
+    assert_eq!(host.backend.writes.get(), before + 1);
+    assert!(heap.shows_texture(key));
+
+    // Overwrite slot 1 with zeros: must issue Clear to drop the stale GPU entry.
+    // SAFETY: `heap.start + 32` is slot 1 inside `records`.
+    unsafe { ((heap.start + 32) as *mut [u32; 8]).write_volatile([0; 8]) };
+    host.remirror_tables(&roots, None);
+    assert_eq!(
+        host.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 1)],
+        EntryDetail::Clear
+    );
+    drop(records);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guest_verification_keeps_cpu_entries_and_tracks_pool_changes() {
+    use crate::descriptor::record_with_guest;
+    let mut records = [[0; 8]; 4];
+    let (mut host, heap) = guest_test_heap(&mut records);
+    host.guest_mode = PrepMode::Verify;
+    // This dirty descriptor was written outside the bound table.
+    record_with_guest(heap.start + 3 * 32, guest_test_view(0x7000_0100), true);
+    assert!(host.mirror(heap.start + 3 * 32).unwrap());
+    host.translate_guests();
+    assert_eq!(heap.heap.borrow()[&3], (0x3000_0100, 64));
+    assert!(heap.mirrored.borrow().contains_key(&3));
+
+    let roots = [Some(Root::Table(heap.clone(), 3))];
+    let _scope = host.clean_tables.begin(true);
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+    host.remirror_tables(&roots, None); // The bound table is already clean.
+    host.translate_guests();
+
+    host.memory.mapped(0x7000_0000, 65536, &PoolInfo {
+        id: 2, base: 0x4000_0000, len: 65536, memory_entry: None,
+    }, 0);
+    host.translate_guests();
+    assert_eq!(guest_indices(&host), [
+        (vec![3], 4, true),
+        (vec![], 4, true),
+        (vec![], 4, true),
+        (vec![3], 4, true),
+    ]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guest_feedback_reaches_a_heap_used_without_root_tables() {
+    use crate::descriptor::record_with_guest;
+    let mut records = [[0; 8]; 4];
+    let (host, heap) = guest_test_heap(&mut records);
+    let handle = heap.start + 2 * 32;
+    record_with_guest(handle, guest_test_view(0x7000_0100), true);
+    assert!(host.mirror(handle).unwrap());
+
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None }));
+    list.set_heaps(Some(&heap), None);
+    list.dispatch(1, 1, 1).unwrap();
+
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert!(!heap.mirrored.borrow().contains_key(&2));
+
+    let slot = host.guest_slot(&heap, 2, true).unwrap();
+    *host.backend.guest_feedback.borrow_mut() = Some(vec![(2, slot)]);
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(heap.heap.borrow()[&2], (0x3000_0100, 64));
+    assert_eq!(guest_indices(&host), [(vec![2], 4, false), (vec![], 4, false)]);
+}
+
+#[cfg(target_os = "macos")]
+fn guest_indices(host: &NativeHost<Recording>) -> Vec<(Vec<u32>, u32, bool)> {
+    host.backend.guest_calls.borrow().iter().map(|(entries, first, verify)| {
+        (entries.iter().map(|e| e.index).collect(), *first, *verify)
+    }).collect()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unchanged_bound_table_sends_empty_guest_job() {
+    let mut records = [[0; 8]; 16];
+    let (host, heap) = guest_test_heap(&mut records);
+    crate::descriptor::record_with_guest(heap.start + 32, guest_test_view(0x7000_0100), true);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+    assert_eq!(guest_indices(&host), [(vec![1], 16, false), (vec![], 16, false)]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn heap_indexed_draw_does_not_translate_whole_heap() {
+    let mut records = [[0; 8]; 1024];
+    let (host, heap) = guest_test_heap(&mut records);
+    let handle = heap.start + 1023 * 32;
+    crate::descriptor::record_with_guest(handle, guest_test_view(0x7000_0100), true);
+    assert!(host.mirror(handle).unwrap());
+    let mut list = NativeList::default();
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_heaps(Some(&heap), None);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(guest_indices(&host), [(vec![1023], 1024, false), (vec![], 1024, false)]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mapping_change_retranslates_only_overlapping_slots() {
+    let mut records = [[0; 8]; 16];
+    let (host, heap) = guest_test_heap(&mut records);
+    let map = |at, id| host.memory.mapped(at, 65536, &PoolInfo {
+        id, base: 0x4000_0000 + id as usize * 65536, len: 65536, memory_entry: None,
+    }, 0);
+    map(0x7001_0000, 2);
+    for (i, addr) in [0x7000_0100, 0x7000_ffc0, 0x7000_ffe0, 0x7001_0100].into_iter().enumerate() {
+        let handle = heap.start + i as u64 * 32;
+        crate::descriptor::record_with_guest(handle, guest_test_view(addr), true);
+        assert!(host.mirror(handle).unwrap());
+    }
+    host.translate_guests();
+    map(0x7001_0000, 3);
+    host.translate_guests();
+    assert_eq!(guest_indices(&host), [(vec![0, 1, 2, 3], 16, false), (vec![2, 3], 16, false)]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guest_job_bytes_scale_with_dirty_slots() {
+    let mut records = vec![[0; 8]; 16_384];
+    let (host, heap) = guest_test_heap(&mut records);
+    for i in [7, 16_383] {
+        let handle = heap.start + i * 32;
+        crate::descriptor::record_with_guest(handle, guest_test_view(0x7000_0100), true);
+        assert!(host.mirror(handle).unwrap());
+    }
+    host.translate_guests();
+    let calls = host.backend.guest_calls.borrow();
+    let entries = calls[0].0.as_slice();
+    assert_eq!(std::mem::size_of_val(entries), 2 * 36);
+    assert_eq!(entries[1].slot, host.guest_slot(&heap, 16_383, true).unwrap());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn verify_counts_guest_slots() {
+    use super::guest_descriptors::take_guest_slots;
+    let mut records = [[0; 8]; 16];
+    let (mut host, heap) = guest_test_heap(&mut records);
+    host.guest_mode = PrepMode::Verify;
+    let handle = heap.start + 15 * 32;
+    crate::descriptor::record_with_guest(handle, guest_test_view(0x7000_0100), true);
+    assert!(host.mirror(handle).unwrap());
+    take_guest_slots();
+    host.translate_guests();
+    assert_eq!(take_guest_slots(), 1);
+    host.translate_guests();
+    assert_eq!(take_guest_slots(), 0);
+    assert_eq!(guest_indices(&host), [(vec![15], 16, true), (vec![], 16, true)]);
 }
 
 /// Compare raw and lazily promoted entries, auxiliary tables and host tracking after a miss
@@ -2811,33 +2866,63 @@ fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
 #[test]
 fn a_twin_created_during_a_table_scan_invalidates_later_shared_stamps() {
     use crate::descriptor::View;
-    let mut h = NativeHost::new(Recording::default());
-    h.cache_mirrors = true;
-    let records = [0u32; 24];
-    let start = records.as_ptr() as u64;
-    let key = start as usize;
-    let heap = h.heap(HeapKind::Resource, start, 3).unwrap();
-    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
-    let texture = h.texture(&desc).unwrap();
-    h.register_texture(key, &texture);
-    h.register_depth(key, &texture, &desc);
-    for i in 1..3 {
-        crate::descriptor::record(start + i * 32, View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
-        assert!(h.mirror(start + i * 32).unwrap());
+    for mode in [
+        mirror_cache::PrepMode::Off,
+        mirror_cache::PrepMode::On,
+        mirror_cache::PrepMode::Verify,
+    ] {
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_run = quick_run::Switch::new(mode);
+        h.cache_mirrors = true;
+        let mut records = [0u32; 40];
+        let start = records.as_mut_ptr() as u64;
+        let key = start as usize;
+        let heap = h.heap(HeapKind::Resource, start, 5).unwrap();
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+        for i in 0..2 {
+            crate::descriptor::record(start + i * 32, View::Constant(0x7000_0000 + i * 32, 32));
+        }
+        let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+        let texture = h.texture(&desc).unwrap();
+        h.register_texture(key, &texture);
+        h.register_depth(key, &texture, &desc);
+        for i in 3..5 {
+            crate::descriptor::record(
+                start + i * 32,
+                View::Shader(key, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
+            );
+            assert!(h.mirror(start + i * 32).unwrap());
+        }
+        assert_eq!(
+            heap.mirrored.borrow().get(&3),
+            heap.mirrored.borrow().get(&4)
+        );
+        crate::descriptor::record(
+            start + 64,
+            View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
+        );
+        let _scope = h.clean_tables.begin(true);
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        assert_ne!(heap.heap.borrow()[&2], (*texture, u32::MAX));
+        assert_eq!(heap.heap.borrow()[&1], (0x3000_0020, 32));
+        for i in 3..5 {
+            assert_eq!(heap.heap.borrow()[&i], heap.heap.borrow()[&2]);
+            assert_eq!(heap.twin_srvs.borrow().get(&i), Some(&key));
+        }
+        assert!(
+            !table_clean_now(&h, &heap, 0, 5),
+            "a twin changed the epoch within the scan"
+        );
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        assert!(table_clean_now(&h, &heap, 0, 5));
+        crate::descriptor::forget(key);
     }
-    assert_eq!(heap.mirrored.borrow().get(&1), heap.mirrored.borrow().get(&2));
-    crate::descriptor::record(start, View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
-    let _scope = h.clean_tables.begin(true);
-    h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
-    assert_ne!(heap.heap.borrow()[&0], (*texture, u32::MAX));
-    for i in 1..3 {
-        assert_eq!(heap.heap.borrow()[&i], heap.heap.borrow()[&0]);
-        assert_eq!(heap.twin_srvs.borrow().get(&i), Some(&key));
-    }
-    assert!(!table_clean_now(&h, &heap, 0, 3), "a twin changed the epoch within the scan");
-    h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
-    assert!(table_clean_now(&h, &heap, 0, 3));
-    crate::descriptor::forget(key);
 }
 
 fn table_clean_now(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, first: usize, end: usize) -> bool {
@@ -2969,6 +3054,8 @@ fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     use crate::descriptor::{View, record};
     let mut host = NativeHost::new(Recording::default());
     host.descriptor_batch = descriptor_batch::Mode::Check;
+    // Kept ranges would skip the overlap the rewrite is in: this test is about whole-table reads.
+    host.table_ranges = false;
     let mut slots = [0u32; 8 * 32];
     let heap = constant_views(&host, &mut slots);
     let mut list = NativeList::default();
@@ -3130,6 +3217,74 @@ fn pool_fast_lookup_matches_reference_for_boundaries_gaps_and_replacements() {
 }
 
 #[test]
+fn prep_mirror_mapping_signature_matches_the_pool_walk_after_remaps() {
+    use mirror_cache::PrepMode;
+    const VA: usize = 0x7000_0000;
+    const PAGE: usize = 65536;
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 4 * PAGE, memory_entry: None };
+    for mode in [PrepMode::On, PrepMode::Verify] {
+        let mut h = NativeHost::new(Recording::default());
+        h.pool_map_signature = mode;
+        h.follow_pool_views = true;
+        h.memory.mapped(VA, 2 * PAGE, &pool, 0);
+        for offset in [0, 2 * PAGE] {
+            for (at, size) in [(VA, 0), (VA + 5, 32), (VA + PAGE - 1, 1), (VA + PAGE, 32)] {
+                let (_, ptr, signature) = h.resolve_pool_followed(at as u64, size).unwrap().unwrap();
+                let expected = if at < VA + PAGE { pool.base + offset + (at - VA) } else { pool.base + (at - VA) };
+                assert_eq!(ptr as usize, expected);
+                assert_eq!(signature, h.alias_signature(at as u64, size));
+            }
+            h.memory.mapped(VA, PAGE, &pool, 2 * PAGE);
+        }
+        // Across two mappings, even of one pool, leave resolution to the existing fallback.
+        assert!(h.resolve_pool_followed((VA + PAGE - 1) as u64, 2).unwrap().is_none());
+        h.memory.unmapped(VA, PAGE);
+        assert!(h.resolve_pool_followed(VA as u64, 1).unwrap().is_none());
+    }
+}
+
+#[test]
+fn prep_mirror_quick_buffer_cleanup_handles_changed_records_and_general_views() {
+    use crate::descriptor::{View, record};
+    use mirror_cache::PrepMode;
+    const VA: u64 = 0x7000_0000;
+    for mode in [PrepMode::On, PrepMode::Verify] {
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_buffer_cleanup = mode;
+        h.fast_buffers = true;
+        h.dense_entries = true;
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+        h.memory.mapped(VA as usize, 65536, &pool, 0);
+        let mut records = [0u32; 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let resource = start as usize;
+        h.register_texture(resource, &Rc::new(99));
+        record(start, View::Shader(resource, None));
+        h.remirror_tables(&root, None);
+        assert_eq!(heap.shown(0), Some(resource));
+        assert!(!h.skip_quick_buffer_cleanup(&heap, 0));
+
+        record(start, View::Constant(VA, 64));
+        h.remirror_tables(&root, None);
+        assert!(NativeHost::quick_buffer_metadata_empty(&heap, 0));
+        assert_eq!(h.skip_quick_buffer_cleanup(&heap, 0), mode == PrepMode::On);
+        if mode == PrepMode::Verify {
+            // Fault injection: verify sees a disagreement and still performs the old cleanup.
+            heap.typed_pending.borrow_mut().set(0, true, true);
+            assert!(!NativeHost::quick_buffer_metadata_empty(&heap, 0));
+        }
+        record(start, View::Constant(VA + 256, 32));
+        h.remirror_tables(&root, None);
+        assert_eq!(heap.heap.borrow()[&0], (pool.base + 256, 32));
+        assert!(NativeHost::quick_buffer_metadata_empty(&heap, 0));
+        crate::descriptor::forget(resource);
+        h.drop_heap(start);
+    }
+}
+
+#[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
 fn unique_buffer_mirror_benchmark() {
     use std::{hint::black_box, time::Instant};
@@ -3215,7 +3370,7 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
     h.memory.mapped(0x7000_0000, 65536, &pool, 0);
     let generation = h.memory.generation();
-    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0), Err(Miss::Cold));
+    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false), Err(Miss::Cold));
     assert_eq!(h.miss_counter(Miss::Cold, None, None, Nothing::Foreign).reason.get(), Miss::Uncacheable);
     assert_eq!(h.miss_counter(Miss::Stale, None, None, Nothing::Foreign).reason.get(), Miss::Stale);
     assert_eq!(h.miss_counter(Miss::Disabled, None, None, Nothing::Foreign).reason.get(), Miss::Disabled);
@@ -3223,11 +3378,11 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
         crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0x7000_0000 + i * 256, 256));
         h.mirror(start + i * 32).unwrap();
     }
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0), Err(Miss::Evicted));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Evicted));
     h.memory.unmapped(0x7000_0000, 65536);
-    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0), Err(Miss::Stale));
+    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false), Err(Miss::Stale));
     h.cache_mirrors = false;
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0), Err(Miss::Disabled));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Disabled));
 }
 
 #[test]
@@ -3561,8 +3716,9 @@ fn a_table_skipped_as_clean_still_needs_its_entries() {
         draw(&h, &heap, 0, &reading(2));
     });
     // B skipped as clean the second time (two tables checked, not three); A's attempts past its
-    // bound are its 10 entries never mirrored and entry 13, which B needs.
-    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 11, unneeded: 10, undetermined: 0, as_data: 0 });
+    // bound are its 10 entries never mirrored. Entry 13, which B needs, is clean from B's first
+    // check in this preparation, so A does not read it again.
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 10, unneeded: 10, undetermined: 0, as_data: 0 });
     assert!(consistent(&c.past));
 }
 
@@ -3622,6 +3778,48 @@ fn the_trace_off_keeps_nothing_of_what_a_submission_needs() {
     drop(submission);
     assert!(!needs_held());
     assert_eq!(h.backend.writes.get(), 16, "mirrored as usual");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn importing_heap_views_realizes_only_small_uav_only_textures() {
+    use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use crate::descriptor::{self, View};
+    use crate::native::{textures::TextureInfo, title::Title};
+
+    const MIB: u64 = 1 << 20;
+    for (width, height, mips, flags, limit, expected) in [
+        (256, 256, 6, 4, MIB, true),
+        (256, 256, 6, 4, 0, false),
+        (512, 1024, 1, 4, MIB, true),
+        (512, 1024, 2, 4, MIB, false),
+        (256, 256, 6, 0, MIB, false),
+        (256, 256, 6, 5, MIB, false),
+        (256, 256, 6, 6, MIB, false),
+    ] {
+        let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let mut slots = [0u32; 16];
+        let start = slots.as_mut_ptr() as u64;
+        let key = start as usize;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width, height, depth: 1, mips,
+            element_bytes: 2, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        title.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 57, width, height, depth_or_layers: 1,
+            flags, memory: std::ptr::null(), size: layout.size as usize, layout,
+        });
+        // Records already in the title heap when the backend heap is first made.
+        descriptor::record(start, View::Shader(key, None));
+        descriptor::record(start + 32, View::Unordered(key, 0, Some([57, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+        let heap = title.host.heap(HeapKind::Resource, start, 2).unwrap();
+        title.mirror_heap_contents(&heap, limit);
+        descriptor::forget(key);
+
+        assert_eq!(title.host.knows(key), expected, "{width}x{height}, {mips} mips, flags {flags:#x}, limit {limit}");
+        assert_eq!(heap.shown(0), expected.then_some(key));
+        assert_eq!(heap.shown(1), expected.then_some(key));
+    }
 }
 
 #[test]
@@ -4101,6 +4299,53 @@ fn heap_memory_backing_multiple_placed_own_buffers_waits_for_every_wrap() {
     assert!(freed.load(Ordering::Acquire));
 }
 
+/// `BAREMETAL_ENTRY_CACHE`: the same view ticket written to another slot answers from what was
+/// kept and leaves the same entry; another pool-table generation resolves again; verify mode
+/// finds nothing different.
+#[test]
+fn a_rewritten_ticket_hits_the_entry_cache_until_the_pool_table_changes() {
+    const PAGE: usize = 65536;
+    const VA: usize = 0x7300_0000;
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 4 * PAGE, memory_entry: None };
+    for mode in [EntryMode::On, EntryMode::Verify] {
+        let h = NativeHost::new(Recording::default());
+        h.entry_mode.set(mode);
+        h.memory.mapped(VA, PAGE, &pool, 0);
+        let step = NativeHost::<Recording>::step(HeapKind::Resource) as usize;
+        let records = [0u32; 64];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8], view[10]) = (1, 64, 1, (VA + 256) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start);
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(h.quick_mirrored.get(), 1);
+        assert_eq!(h.entry_hits.get(), 0, "the first resolution is made, not kept");
+        let first = heap.heap.borrow()[&0];
+        // The title writes the same ticket into slot 1.
+        let at = |i: usize| start + (i * step) as u64;
+        unsafe { (at(1) as *mut [u8; 12]).write_unaligned((start as *const [u8; 12]).read_unaligned()) };
+        assert!(h.mirror(at(1)).unwrap());
+        assert_eq!(h.entry_hits.get(), 1, "{mode:?}");
+        assert_eq!(heap.heap.borrow()[&1], first);
+        // Another page under the range: not answered from what was kept.
+        h.memory.mapped(VA, PAGE, &pool, 2 * PAGE);
+        unsafe { (at(2) as *mut [u8; 12]).write_unaligned((start as *const [u8; 12]).read_unaligned()) };
+        assert!(h.mirror(at(2)).unwrap());
+        assert_eq!(h.entry_hits.get(), 1, "a generation bump must resolve again");
+        assert_eq!(heap.heap.borrow()[&2].0, first.0 + 2 * PAGE);
+        // The new resolution is kept in turn.
+        unsafe { (at(3) as *mut [u8; 12]).write_unaligned((start as *const [u8; 12]).read_unaligned()) };
+        assert!(h.mirror(at(3)).unwrap());
+        assert_eq!(h.entry_hits.get(), 2);
+        assert_eq!(heap.heap.borrow()[&3], heap.heap.borrow()[&2]);
+        assert_eq!(h.entry_missed.get(), 0, "{mode:?}");
+        h.drop_heap(start);
+    }
+}
+
 /// Astra A01: a dispatch's table scan reads at least `TABLE_CHECK` entries, so an unordered access
 /// view in an entry the shader never declares is noted written as well. Under
 /// `BAREMETAL_UAV_DECLARED_ONLY=1` only the entries the shader's metadata declares are.
@@ -4131,6 +4376,195 @@ fn a_dispatch_notes_a_neighbour_view_its_shader_does_not_declare() {
         // No metadata for the table: the floor as before.
         h.note_written(&[Some(Root::Table(heap.clone(), 0))], None);
         assert_eq!(h.take_gpu_written().len(), 2, "no metadata: at least TABLE_CHECK entries");
+    }
+    drop(slots);
+}
+
+#[test]
+fn written_memo_matches_ordered_clone_keys_and_follows_clean_dependencies() {
+    use crate::descriptor::{VIEW_LOCKS, View, record};
+    use mirror_cache::PrepMode;
+
+    let mut h = NativeHost::new(Recording::default());
+    h.record_loads = true;
+    h.dense_entries = true;
+    let mut slots = vec![0u32; 8 * 16];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    assert!(h.records_readable(&heap));
+    let table = (start, Rc::as_ptr(&heap).cast(), 0, 16);
+    let (a, b) = (0x5e00_e110, 0x5e00_e120);
+    let mut desc = [0; 14];
+    desc[0] = 3;
+    let mut view = [0; 16];
+    view[10] = 0xa000;
+    record(start, View::Unordered(a, 0, None));
+    record(start + 32, View::Placed(true, desc, view));
+    record(start + 64, View::Unordered(a, 0, None));
+    record(start + 96, View::Shader(b, None));
+    record(start + 128, View::Placed(false, desc, view));
+    let capture = |host: &NativeHost<Recording>| {
+        let mut keys = Vec::new();
+        host.append_table_written(&heap, 0..16, &mut keys);
+        keys
+    };
+    h.note_written_memo = PrepMode::Off;
+    let old = capture(&h);
+    let placed = super::super::textures::placed_key(0xa000, &desc);
+    assert_eq!(old, [a, placed, a]);
+
+    h.note_written_memo = PrepMode::On;
+    let scan = |expected: &[usize], locks| {
+        VIEW_LOCKS.set(0);
+        assert_eq!(capture(&h), expected);
+        assert_eq!(VIEW_LOCKS.get(), locks);
+    };
+    let mark = || h.clean_tables.mark(table, h.batch_dependencies());
+    {
+        let _scope = h.clean_tables.begin(true);
+        mark();
+        scan(&old, 1);
+        scan(&old, 0);
+
+        record(start + 64, View::Unordered(b, 0, None));
+        let deps = h.batch_dependencies();
+        let _ = h.mirror(start + 64);
+        assert_eq!(h.batch_dependencies(), deps);
+        mark();
+        let updated = [a, placed, b];
+        scan(&updated, 1);
+        scan(&updated, 0);
+
+        h.register_buffer(b, 0x8000, 16);
+        mark();
+        scan(&updated, 1);
+        scan(&updated, 0);
+
+        let pool = PoolInfo { id: 1, base: slots.as_ptr() as usize, len: slots.len() * 4, memory_entry: None };
+        h.memory.mapped(0x10000, pool.len, &pool, 0);
+        mark();
+        scan(&updated, 1);
+        scan(&updated, 0);
+
+        h.spans_made.set(h.spans_made.get() + 1);
+        mark();
+        scan(&updated, 1);
+        scan(&updated, 0);
+    }
+    {
+        let _next = h.clean_tables.begin(true);
+        mark();
+        scan(&[a, placed, b], 1);
+        // A plain descriptor store can bypass the host's invalidation hook.
+        slots.copy_within(0..8, 16);
+        scan(&old, 1);
+        scan(&old, 0);
+    }
+
+    h.note_written_memo = PrepMode::Verify;
+    let _scope = h.clean_tables.begin(true);
+    h.clean_tables.mark(table, h.batch_dependencies());
+    VIEW_LOCKS.set(0);
+    assert_eq!(capture(&h), old);
+    assert_eq!(capture(&h), old);
+    // The reference decodes in place too (origin's note_written), one lock a capture.
+    assert_eq!(VIEW_LOCKS.get(), 3, "verify decodes the candidate once and the reference both times");
+}
+
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn note_written_memo_command_benchmark() {
+    use crate::descriptor::{View, record};
+    use mirror_cache::PrepMode;
+    use std::{hint::black_box, time::Instant};
+
+    const CLEAN: usize = 96;
+    const FRESH: usize = 16;
+    const COMMANDS: usize = 256;
+    const REPEATS: usize = 128;
+    const COUNT: usize = CLEAN + FRESH * COMMANDS;
+    let mut h = NativeHost::new(Recording::default());
+    h.record_loads = true;
+    h.dense_entries = true;
+    let mut slots = vec![[0u32; 8]; COUNT];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, COUNT).unwrap();
+    assert!(h.records_readable(&heap));
+    let mut desc = [0; 14];
+    desc[0] = 3;
+    record(start, View::Placed(false, desc, [0; 16]));
+    record(start + 32, View::Unordered(0x5e00_e210, 0, None));
+    let [srv, uav] = [slots[0], slots[1]];
+    for (i, slot) in slots.iter_mut().enumerate() {
+        *slot = if i % 29 == 0 { uav } else { srv };
+    }
+    let roots: Vec<_> = (0..COMMANDS)
+        .map(|i| [Some(Root::Table(heap.clone(), 0)), Some(Root::Table(heap.clone(), CLEAN + i * FRESH))])
+        .collect();
+    let binding = Binding { table_entries: vec![(0, CLEAN), (1, FRESH)], ..Binding::default() };
+    let mut measure = |mode| {
+        h.note_written_memo = mode;
+        let start_time = Instant::now();
+        for _ in 0..REPEATS {
+            let _scope = h.clean_tables.begin(true);
+            h.clean_tables.mark((start, Rc::as_ptr(&heap).cast(), 0, COUNT), h.batch_dependencies());
+            for root in black_box(&roots) {
+                h.note_written(root, Some(&binding));
+            }
+        }
+        let ns = start_time.elapsed().as_nanos() as f64 / (COMMANDS * REPEATS) as f64;
+        assert_eq!(h.gpu_written.borrow().len(), 1);
+        ns
+    };
+    let mut off = [0.0; 7];
+    let mut on = [0.0; 7];
+    for (a, b) in off.iter_mut().zip(&mut on) {
+        *a = measure(PrepMode::Off);
+        *b = measure(PrepMode::On);
+    }
+    off.sort_by(f64::total_cmp);
+    on.sort_by(f64::total_cmp);
+    println!("note-written memo median ns/command: off {:.1}, on {:.1}", off[3], on[3]);
+    black_box(slots);
+}
+
+#[test]
+fn note_written_fast_skips_duplicate_clean_inserts_and_tracks_epoch() {
+    use crate::descriptor::{View, record};
+    use super::super::command_verify::PrepMode;
+
+    let mut h = NativeHost::new(Recording::default());
+    h.record_loads = true;
+    h.dense_entries = true;
+    h.note_written_memo = PrepMode::On;
+    h.note_written_fast = PrepMode::On;
+
+    let mut slots = vec![[0u32; 8]; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    assert!(h.records_readable(&heap));
+    record(start, View::Unordered(0x1111_0000, 0, None));
+    record(start + 32, View::Unordered(0x2222_0000, 0, None));
+
+    let root = [Some(Root::Table(heap.clone(), 0))];
+    {
+        let _scope = h.clean_tables.begin(true);
+        h.clean_tables.mark((start, Rc::as_ptr(&heap).cast(), 0, 16), h.batch_dependencies());
+        h.note_written(&root, None);
+        assert_eq!(h.gpu_written.borrow().len(), 2);
+
+        // Drain gpu_written (bumping note_written_epoch) and verify next note_written re-populates it!
+        let drained = h.take_gpu_written();
+        assert_eq!(drained.len(), 2);
+        assert!(h.gpu_written.borrow().is_empty());
+
+        h.note_written(&root, None);
+        assert_eq!(h.gpu_written.borrow().len(), 2);
+
+        // Overwrite slot 1 with another UAV while clean: detected by record compare.
+        record(start + 32, View::Unordered(0x3333_0000, 0, None));
+        h.note_written(&root, None);
+        assert!(h.gpu_written.borrow().contains(&0x3333_0000));
     }
     drop(slots);
 }
@@ -4241,48 +4675,93 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     assert!(!Rc::ptr_eq(&prepared.bufs[0], &prepared_again.bufs[0]));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn retirement_holds_only_pool_blocks_with_unfinished_work() {
+fn cached_typed_mirror_replays_typed_entry_directly() {
+    use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());
-    h.backend.work.set(Some((5, 4)));
-    let unmapped = crate::resource::RawMemory::zeroed_with_drop(65536, 65536, || {});
-    assert!(h.defer_or_return_memory_for(unmapped, true).is_some());
+    h.backend.capture_details.set(true);
+    let records = [0u32; 32];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+    let view = View::Constant(0, 0);
+    let _ = view;
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let mut desc = [0u32; 16];
+    // R32G32B32A32_FLOAT (2) typed buffer, 8 elements.
+    (desc[0], desc[1], desc[6]) = (2, 1, 8);
+    (desc[10], desc[11]) = (0x7000_0000, 0);
+    let typed_view = View::Placed(false, res, desc);
 
-    let raw = crate::resource::RawMemory::zeroed_with_drop(65536, 65536, || {});
-    let addr = raw.address() as usize;
-    let pool = PoolInfo { id: 1, base: addr, len: 65536, memory_entry: None };
-    h.memory.mapped(addr, pool.len, &pool, 0);
-    assert!(h.defer_or_return_memory_for(raw, true).is_none());
-    assert!(h.take_ready_memory().is_empty());
-    h.backend.work.set(Some((6, 5)));
-    let ready = h.take_ready_memory();
-    assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].address(), addr as u64);
-    h.memory.unmapped(addr, pool.len);
-    drop(ready);
+    // Populate slot 0 and promote to populate `c.typed` in mirror_cache.
+    crate::descriptor::record(start, typed_view.clone());
+    assert!(h.mirror(start).unwrap());
+    let binding_typed = Binding {
+        table_entries: vec![(0, 4)],
+        typed_buffers: true,
+        ..Binding::default()
+    };
+    let binding_raw = Binding {
+        table_entries: vec![(0, 4)],
+        typed_buffers: false,
+        ..Binding::default()
+    };
+    h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 0))], Some(&binding_typed), None);
+    assert_eq!(h.typed_views(), 1);
+    assert!(!heap.typed_pending.borrow().contains(0));
+
+    // Replaying at slot 1 under a non-typed binding keeps lazy typed_pending contract.
+    crate::descriptor::record(start + 32, typed_view.clone());
+    let writes_before = h.backend.writes.get();
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 1))], Some(&binding_raw));
+    assert_eq!(h.backend.writes.get(), writes_before + 1);
+    assert!(heap.typed_pending.borrow().contains(1));
+    assert_eq!(h.typed_views(), 1);
+    assert_eq!(
+        h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 1)],
+        EntryDetail::Buffer(None)
+    );
+
+    // Replaying at slot 2 under a typed binding writes `c.typed` in one pass and skips pending.
+    crate::descriptor::record(start + 64, typed_view);
+    let writes_before = h.backend.writes.get();
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_typed));
+    assert_eq!(h.backend.writes.get(), writes_before + 1);
+    assert!(!heap.typed_pending.borrow().contains(2));
+    assert_eq!(h.typed_views(), 2);
+    assert_eq!(
+        h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 2)],
+        EntryDetail::Buffer(Some((Format::Rgba32Float, false)))
+    );
+    h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_typed), None);
+    assert_eq!(h.backend.writes.get(), writes_before + 1, "no second write needed");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {
-    static FREED: AtomicBool = AtomicBool::new(false);
-    FREED.store(false, Ordering::Relaxed);
+fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let h = NativeHost::new(Recording::default());
-    let size = 65536;
-    let raw = crate::resource::RawMemory::zeroed_with_drop(size, size, || {
-        FREED.store(true, Ordering::Release);
-    });
-    let ptr = raw.as_ptr();
-    let addr = ptr as usize;
-    let pool = PoolInfo { id: 1, base: addr, len: size, memory_entry: None };
-    h.memory.mapped(addr, pool.len, &pool, 0);
-    h.backend.work.set(Some((5, 4)));
-    assert!(h.defer_or_return_memory_for(raw, true).is_none());
-    drop(h);
-    assert!(!FREED.load(Ordering::Acquire));
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    *heap.addresses.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, 4 * 32).unwrap()));
+    *heap.strides.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8).unwrap()));
 
-    // SAFETY: the synthetic backend submits no real work. The allocation was retained
-    // with this layout when the host dropped, and no other code can access it now.
-    unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, size).unwrap()) };
+    // Slot 1 has a foreign (non-vVIE) record; slot 2 has zeros (empty).
+    records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(heap.pending_mirror.borrow().contains_key(&1));
+    assert!(!heap.pending_mirror.borrow().contains_key(&2));
+
+    // Overwriting a foreign record with another foreign record leaves zeroed side tables untouched.
+    records[1][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(heap.pending_mirror.borrow().get(&1).map(|p| p.0), Some(record_at(start + 32)));
+    let addresses = heap.addresses.borrow();
+    // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
+    let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
+    assert_eq!(addr_words, &[0; 8]);
 }
