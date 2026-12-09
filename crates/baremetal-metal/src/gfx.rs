@@ -642,6 +642,75 @@ fn transfer_fits_raw(
     false
 }
 
+/// GF (`BAREMETAL_GF=1|2`): colour render targets in `Private` storage. The CPU cannot touch those,
+/// so their rare uploads and readbacks (none in a world, `BAREMETAL_GF_STAT`) go through a staging
+/// buffer and a blit on a queue of their own, waited for: as immediate as `replaceRegion`/`getBytes`.
+pub(crate) mod gf {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_metal::*;
+    pub(crate) fn level() -> u8 {
+        static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *L.get_or_init(|| std::env::var("BAREMETAL_GF").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+    struct Queue(Retained<ProtocolObject<dyn MTLCommandQueue>>);
+    // SAFETY: a command queue is thread-safe; command buffers are made and committed under `QUEUE`'s lock.
+    unsafe impl Send for Queue {}
+    static QUEUE: std::sync::Mutex<Option<Queue>> = std::sync::Mutex::new(None);
+    /// Runs `encode` in a blit encoder on the transfer queue and waits for the GPU.
+    fn blit(tex: &ProtocolObject<dyn MTLTexture>, encode: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>)) -> bool {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_none() {
+            let Some(made) = tex.device().newCommandQueue() else { return false };
+            crate::metal::queue_made();
+            *q = Some(Queue(made));
+        }
+        let Some(cb) = q.as_ref().and_then(|q| q.0.commandBuffer()) else { return false };
+        let Some(e) = cb.blitCommandEncoder() else { return false };
+        encode(&e);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let ok = cb.status() == MTLCommandBufferStatus::Completed;
+        if !ok {
+            tracing::warn!("gf: a staging blit for a private texture failed");
+        }
+        ok
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload(tex: &ProtocolObject<dyn MTLTexture>, mip: usize, slice: usize, at: [usize; 3], sz: [usize; 3], data: &[u8], row: usize, image: usize) {
+        let Some(buf) = tex.device().newBufferWithLength_options(data.len().max(16), MTLResourceOptions::StorageModeShared) else { return };
+        // SAFETY: the buffer holds at least `data.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.contents().as_ptr().cast::<u8>(), data.len()) };
+        blit(tex, |e| {
+            // SAFETY: the caller validated the region and pitches against the texture and `data`.
+            unsafe {
+                e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                    &buf, 0, row, image, super::size(sz), tex, slice, mip, super::origin(at), MTLBlitOption::None,
+                )
+            }
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read(tex: &ProtocolObject<dyn MTLTexture>, mip: usize, slice: usize, sz: [usize; 3], out: &mut [u8], row: usize, image: usize) {
+        let Some(buf) = tex.device().newBufferWithLength_options(out.len().max(16), MTLResourceOptions::StorageModeShared) else { return };
+        let done = blit(tex, |e| {
+            // SAFETY: the caller validated the region and pitches against the texture and `out`.
+            unsafe {
+                e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                    tex, slice, mip, super::origin([0, 0, 0]), super::size(sz), &buf, 0, row, image, MTLBlitOption::None,
+                )
+            }
+        });
+        if done {
+            // Only the region's bytes, as `getBytes` writes them.
+            let n = if image > 0 { image * sz[2] } else { row * sz[1] }.min(out.len());
+            // SAFETY: the GPU has finished writing the buffer, which holds `out.len()` bytes.
+            out[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) });
+        }
+    }
+}
+
 /// GF diagnostic (`BAREMETAL_GF_STAT=1`): which textures could be `Private` (lossless compression
 /// needs that, and no `ShaderWrite`/`PixelFormatView`): textures made by class, and the CPU uploads,
 /// readbacks and other-format views that keep a render target `Shared`. Reported at `stop_gpu`.
@@ -709,6 +778,10 @@ fn upload_texture_raw(
         MTLTextureType::Type1D | MTLTextureType::Type1DArray
     );
     gf_stat::note(tex, 1, 0);
+    if tex.storageMode() == MTLStorageMode::Private {
+        gf::upload(tex, mip, slice, [0, 0, 0], [w, h, d], data, if is_1d { 0 } else { row_pitch }, if is_1d { 0 } else { slice_pitch });
+        return;
+    }
     // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
     unsafe {
         tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
@@ -746,6 +819,10 @@ fn upload_texture_rows_raw(
         size: size([width, rows.len(), 1]),
     };
     gf_stat::note(tex, 1, 0);
+    if tex.storageMode() == MTLStorageMode::Private {
+        gf::upload(tex, mip, slice, [0, rows.start, 0], [width, rows.len(), 1], data, row_pitch, data.len());
+        return;
+    }
     // SAFETY: the validated pitches cover the region, including a final partial BC block.
     unsafe {
         tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
@@ -3450,7 +3527,13 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        // GF: a colour render target shaders never write lives in GPU memory (`Private`), which
+        // Apple GPUs keep losslessly compressed; `BAREMETAL_GF=2` also drops `PixelFormatView`.
+        let private = gf::level() >= 1 && d.render_target && !d.unordered_access && !d.format.is_depth();
+        let mut usage = MTLTextureUsage::ShaderRead;
+        if !(private && gf::level() >= 2) {
+            usage |= MTLTextureUsage::PixelFormatView;
+        }
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
             // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
@@ -3465,7 +3548,7 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if private { MTLStorageMode::Private } else { MTLStorageMode::Shared });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -3494,6 +3577,10 @@ impl ResourceBackend for Metal {
         let title_format = if is_depth(source) && !stencil { t.format } else { v.format };
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
+        // GF=2: a private render target made without `PixelFormatView` takes no view of another format.
+        if format != source && !t.tex.usage().contains(MTLTextureUsage::PixelFormatView) {
+            return Err(format!("a {:?} view of a {:?} texture made without PixelFormatView (BAREMETAL_GF=2)", v.format, t.format));
+        }
         if format != source && !stencil && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
@@ -3737,6 +3824,10 @@ impl ResourceBackend for Metal {
             MTLTextureType::Type1D | MTLTextureType::Type1DArray
         );
         gf_stat::note(&t.tex, 2, 0);
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            gf::read(&t.tex, mip, slice, [w, h, d], out, if is_1d { 0 } else { row_pitch }, if is_1d { 0 } else { slice_pitch });
+            return;
+        }
         // SAFETY: `out` covers the region at the given pitches.
         unsafe {
             t.tex
