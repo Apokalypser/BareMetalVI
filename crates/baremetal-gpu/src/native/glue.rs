@@ -1569,6 +1569,7 @@ fn submit_now(queue: This, lists: &Lists) {
                     w.hand_over(snapshot);
                     initial
                 } else {
+                    t.probe_movie_planes();
                     t.dirty_jobs()
                 };
                 // Keep the current write-event snapshot when both rounds name the same copy.
@@ -1581,6 +1582,7 @@ fn submit_now(queue: This, lists: &Lists) {
                     earlier
                 }
             } else if !t.take_probe_round(frame) {
+                t.probe_movie_planes();
                 t.dirty_jobs()
             } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();

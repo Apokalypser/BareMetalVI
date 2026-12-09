@@ -1543,6 +1543,8 @@ const PROBE_SAMPLE: usize = 256;
 /// unseen until the next frame (horizontal bands of old picture in the boot movie, 09.12.).
 const PROBE_BANDS: usize = 64;
 const PROBE_BAND_SAMPLE: usize = 64;
+/// Smallest texture [`Title::probe_movie_planes`] probes at every submission (a 1080p R8 plane is 2 MiB).
+const MOVIE_PLANE_MIN: usize = 1 << 20;
 /// Hot textures up to this size whose last write its samples missed are read whole at every probe
 /// (a glyph cache gets a few glyphs at a time). Those written so that the samples showed it (a
 /// streamed texture, written whole after its blank upload) are read whole now and then
@@ -3736,6 +3738,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
     /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
+    /// Probes, at a submission without a probe round, the hot textures the title rewrites whole
+    /// and large (a movie's planes, a ring of three): the title may decode a plane and show it in
+    /// the same frame, and with probes once a frame its copy showed the plane's frame of three
+    /// before (the intro judders; every slot's upload came 50-130 ms apart instead of 100 ms).
+    /// `BAREMETAL_MOVIE_PROBE=0` turns it off.
+    #[cfg(target_os = "macos")]
+    pub(super) fn probe_movie_planes(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("BAREMETAL_MOVIE_PROBE").as_deref() != Ok("0")) {
+            return;
+        }
+        let pools = self.host.memory();
+        for &key in &self.hot_keys {
+            let Some(t) = self.textures.get(&key) else { continue };
+            if !t.sampled_sees_writes || t.uploads < 2 || t.info.size < MOVIE_PLANE_MIN || t.info.render_target() || t.kept_from_memory() {
+                continue;
+            }
+            let Some(before) = t.probe else { continue };
+            if probe_hash(Some(&pools), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf) != before {
+                self.unloaded.insert(key);
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
         let dirty = self.begin_sync();
