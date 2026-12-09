@@ -1029,7 +1029,9 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(3, &chars(if native16 { NATIVE16_LAYOUT } else { LAYOUT }));
+        // `BAREMETAL_DXIL_DIS_LAYOUT` (diagnosis): a layout today's llvm-dis reads (it refuses `i8:32`).
+        let dis = std::env::var_os("BAREMETAL_DXIL_DIS_LAYOUT").is_some();
+        w.record(3, &chars(if native16 || dis { NATIVE16_LAYOUT } else { LAYOUT }));
         let first_const = u64::from(g_n) + u64::from(n);
         for g in self.globals.iter().zip(&kept_globals).filter(|(_, k)| **k != u32::MAX).map(|(g, _)| g) {
             // [type, address space << 2 | explicit type | constant, init id

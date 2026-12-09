@@ -2,7 +2,7 @@
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
 use baremetal_core::fast_hash::HashMap;
-use std::{cell::{Cell, RefCell, RefMut}, collections::BTreeMap, ops::Range};
+use std::{cell::{Cell, RefCell, RefMut}, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -16,11 +16,13 @@ pub(super) type Table = (u64, *const (), usize, usize); // title address, heap i
 type Heap = (u64, *const ());
 
 /// The entries of one heap found clean under one set of dependencies: disjoint, merged ranges
-/// `start -> end`. A mark under other dependencies replaces them (older marks are only dropped).
+/// `(start, end)`, sorted. A mark under other dependencies replaces them (older marks are only
+/// dropped). A sorted vector: a submission marks a few hundred ranges a heap at most, where the
+/// tree's node walks and the per-mark allocation cost more than a binary search and a short move.
 #[derive(Default)]
 struct Clean {
     dependencies: Option<Dependencies>,
-    ranges: BTreeMap<usize, usize>,
+    ranges: Vec<(usize, usize)>,
     written: Option<HashMap<(usize, usize), Written>>,
 }
 
@@ -79,9 +81,9 @@ impl CleanTables {
         };
         let mut from = first;
         // The range starting at or before `first` may reach into the table; then those after it.
-        let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
-        for (a, b) in before.into_iter().chain(clean.ranges.range(first + 1..end).map(|(&a, &b)| (a, b))) {
-            if from >= end {
+        let at = clean.ranges.partition_point(|&(a, _)| a <= first).saturating_sub(1);
+        for &(a, b) in &clean.ranges[at..] {
+            if from >= end || a >= end {
                 break;
             }
             if a > from {
@@ -111,21 +113,18 @@ impl CleanTables {
             clean.written = None;
             clean.dependencies = Some(dependencies);
         }
-        let (mut a, mut b) = (first, end);
-        // Merge every range that overlaps or touches [a, b).
-        let touching: Vec<usize> = clean
-            .ranges
-            .range(..=b)
-            .rev()
-            .take_while(|&(_, &e)| e >= a)
-            .map(|(&s, _)| s)
-            .collect();
-        for s in touching {
-            let e = clean.ranges.remove(&s).expect("listed");
-            a = a.min(s);
-            b = b.max(e);
+        // Merge every range that overlaps or touches [first, end): disjoint and sorted, their ends
+        // are sorted too.
+        let ranges = &mut clean.ranges;
+        let lo = ranges.partition_point(|&(_, e)| e < first);
+        let hi = ranges.partition_point(|&(s, _)| s <= end);
+        if lo < hi {
+            let merged = (first.min(ranges[lo].0), end.max(ranges[hi - 1].1));
+            ranges[lo] = merged;
+            ranges.drain(lo + 1..hi);
+        } else {
+            ranges.insert(lo, (first, end));
         }
-        clean.ranges.insert(a, b);
     }
 
     pub fn written(
@@ -139,7 +138,9 @@ impl CleanTables {
         RefMut::filter_map(self.entries.borrow_mut(), |entries| {
             let clean = entries.get_mut(&(addr, id))?;
             if clean.dependencies != Some(dependencies)
-                || !clean.ranges.range(..=first).next_back().is_some_and(|(_, &e)| e >= end)
+                || !clean.ranges[..clean.ranges.partition_point(|&(s, _)| s <= first)]
+                    .last()
+                    .is_some_and(|&(_, e)| e >= end)
             {
                 return None;
             }
@@ -182,22 +183,15 @@ impl CleanTables {
         if let Some(written) = &mut clean.written {
             written.retain(|&(a, b), _| end <= a || b <= first);
         }
-        let hit: Vec<(usize, usize)> = clean
-            .ranges
-            .range(..end)
-            .rev()
-            .take_while(|&(_, &e)| e > first)
-            .map(|(&s, &e)| (s, e))
-            .collect();
-        for (s, e) in hit {
-            clean.ranges.remove(&s);
-            if s < first {
-                clean.ranges.insert(s, first);
-            }
-            if end < e {
-                clean.ranges.insert(end, e);
-            }
+        let ranges = &mut clean.ranges;
+        let lo = ranges.partition_point(|&(_, e)| e <= first);
+        let hi = ranges.partition_point(|&(s, _)| s < end);
+        if lo >= hi {
+            return;
         }
+        let (s, e) = (ranges[lo].0, ranges[hi - 1].1);
+        let keep = [(s < first).then_some((s, first)), (end < e).then_some((end, e))];
+        ranges.splice(lo..hi, keep.into_iter().flatten());
     }
 }
 
@@ -268,6 +262,55 @@ mod tests {
         assert_eq!(clean.gaps((7, h, 10, 12), other), [(10, 12)]);
         clean.mark((7, h, 10, 12), other);
         assert_eq!(clean.gaps((7, h, 10, 40), deps), [(10, 40)], "marks under other dependencies replace the old");
+    }
+
+    /// The sorted ranges against a plain per-entry model, over many random marks and cuts.
+    #[test]
+    fn ranges_match_a_per_entry_model() {
+        let deps = Dependencies { memory: 1, resources: 1, spans: 1 };
+        let h = std::ptr::dangling::<()>();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as usize
+        };
+        for _ in 0..200 {
+            let clean = CleanTables::default();
+            let _scope = clean.begin(true);
+            let mut model = [false; 96];
+            for _ in 0..40 {
+                let (a, len) = (next(90), 1 + next(12));
+                let b = (a + len).min(96);
+                if next(3) == 0 {
+                    clean.invalidate(7, a, b);
+                    model[a..b].iter_mut().for_each(|m| *m = false);
+                } else {
+                    clean.mark((7, h, a, b), deps);
+                    model[a..b].iter_mut().for_each(|m| *m = true);
+                }
+                let qa = next(90);
+                let qb = (qa + 1 + next(20)).min(96);
+                let mut want = Vec::new();
+                let mut i = qa;
+                while i < qb {
+                    if model[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let s = i;
+                    while i < qb && !model[i] {
+                        i += 1;
+                    }
+                    want.push((s, i));
+                }
+                assert_eq!(clean.gaps((7, h, qa, qb), deps), want, "gaps of {qa}..{qb}");
+                if let Some(c) = clean.entries.borrow().get(&(7, h)) {
+                    assert!(c.ranges.windows(2).all(|w| w[0].1 < w[1].0), "disjoint, merged: {:?}", c.ranges);
+                }
+            }
+        }
     }
 
     #[test]

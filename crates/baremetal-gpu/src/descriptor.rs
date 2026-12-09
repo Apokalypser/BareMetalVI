@@ -136,6 +136,12 @@ impl RtvRecord {
         if self.described == 0 { 3 } else { !self.desc[2] & 3 }
     }
 
+    /// p46: the record's bytes that name what it views, as a cache key.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn key(&self) -> (u32, usize, [u32; 6]) {
+        (self.described, self.resource as usize, self.desc)
+    }
+
     /// The format the view names (0: the resource's own).
     #[cfg(target_os = "macos")]
     pub(crate) fn format(&self) -> u32 {
@@ -229,7 +235,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -262,17 +268,106 @@ pub(crate) enum View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    /// Hashed: a placed view is 30 words, and a tree's lookup compared a dozen of them.
+    index: baremetal_core::fast_hash::FxHashMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    /// Entries of placed textures, by their key (`native::textures::placed_key`). Never pruned:
+    /// [`views_of`] checks each entry still names the key.
+    by_placed: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     reclaim: reclaim::Marks,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+/// K1b: a lock-free mirror of `Views::list` for decoding (`ViewRecords::get`).
+mod mirror {
+    use super::View;
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::{Acquire, Release}};
+
+    const PAGE: usize = 4096;
+    const PAGES: usize = 4096;
+    struct Slot {
+        view: AtomicPtr<View>,
+        generation: AtomicU32,
+    }
+    type Page = [Slot; PAGE];
+    static MIRROR: [AtomicPtr<Page>; PAGES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; PAGES];
+
+    /// 0 off, 1 on, 2 verify (`BAREMETAL_VIEWS_LOCKFREE`).
+    pub(super) fn mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("BAREMETAL_VIEWS_LOCKFREE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        })
+    }
+
+    fn slot(i: usize, make: bool) -> Option<&'static Slot> {
+        let (p, s) = (i / PAGE, i % PAGE);
+        let cell = MIRROR.get(p)?;
+        let mut page = cell.load(Acquire);
+        if page.is_null() {
+            if !make {
+                return None;
+            }
+            // Writers hold the table's write lock: one maker at a time.
+            let fresh: Box<Page> = Box::new(std::array::from_fn(|_| Slot {
+                view: AtomicPtr::new(std::ptr::null_mut()),
+                generation: AtomicU32::new(0),
+            }));
+            page = Box::into_raw(fresh);
+            cell.store(page, Release);
+        }
+        // SAFETY: pages are never freed.
+        Some(unsafe { &(*page)[s] })
+    }
+
+    /// `list[i]` became `(view, generation)` (call under the write lock).
+    pub(super) fn set(i: usize, view: &View, generation: u32) {
+        if mode() == 0 {
+            return;
+        }
+        let Some(slot) = slot(i, true) else { return };
+        // Generation first: a reader that saw the old one re-checks it after loading the view.
+        slot.generation.store(generation, Release);
+        // shortcut: the replaced box leaks (slot reuse is rare); epoch reclamation if reclaim is on.
+        slot.view.store(Box::into_raw(Box::new(view.clone())), Release);
+    }
+
+    /// `list[i]`'s generation became `generation` (call under the write lock).
+    pub(super) fn set_generation(i: usize, generation: u32) {
+        if mode() == 0 {
+            return;
+        }
+        if let Some(slot) = slot(i, false) {
+            slot.generation.store(generation, Release);
+        }
+    }
+
+    /// The view at `i` if its generation is `generation`.
+    pub(super) fn get(i: usize, generation: u32) -> Option<&'static View> {
+        let slot = slot(i, false)?;
+        if slot.generation.load(Acquire) != generation {
+            return None;
+        }
+        let view = slot.view.load(Acquire);
+        if view.is_null() || slot.generation.load(Acquire) != generation {
+            return None;
+        }
+        // SAFETY: boxes in the mirror are never freed.
+        Some(unsafe { &*view })
+    }
+}
+
+/// A read-write lock: recording a view the table already holds (nearly every record), and
+/// decoding records, only read it, so the title threads and the submit thread no longer take
+/// turns on it; adding or forgetting a view writes.
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     by_resource: std::collections::BTreeMap::new(),
+    by_placed: std::collections::BTreeMap::new(),
     free: Vec::new(),
     reclaim: reclaim::Marks::new(),
 });
@@ -346,6 +441,8 @@ pub(crate) fn record(handle: u64, view: View) {
 }
 
 pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
+    #[cfg(target_os = "macos")]
+    crate::native::host::note_known_write(handle, 1, 12);
     #[cfg(not(target_os = "macos"))]
     let _ = guest;
     if handle == 0 {
@@ -363,23 +460,53 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     if swept {
         reclaim::note_handle(handle);
     }
+    // A view the table holds, without the reclaim's marks: under the read lock.
+    if !swept {
+        let views = read_views();
+        if let Some(&i) = views.index.get(&view) {
+            let words = [VIEW_TAG, i, views.list[i as usize].1];
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+            drop(views);
+            #[cfg(target_os = "macos")]
+            crate::native::glue::mirror_created(handle, record_bytes(words), realize);
+            return;
+        }
+    }
     let mut due = false;
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "macos")]
+    {
+        use baremetal_metal::frame_time::{count, Metric as M};
+        count(M::ViewsWrites, 1);
+        count(if views.index.contains_key(&view) { M::ViewsWriteRace } else { M::ViewsWriteNew }, 1);
+    }
     let i = match views.index.get(&view) {
         Some(&i) => i,
         None => {
             let i = match views.free.pop() {
                 Some(i) => {
                     views.list[i as usize].0 = view.clone();
+                    mirror::set(i as usize, &view, views.list[i as usize].1);
                     i
                 }
                 None => {
                     views.list.push((view.clone(), 1));
+                    mirror::set(views.list.len() - 1, &view, 1);
+                    #[cfg(target_os = "macos")]
+                    baremetal_metal::frame_time::count(m3c_new_metric(&view), 1);
+                    // M3b.3a: how far view indices reach (the view table's length).
+                    if views.list.len() % (1 << 16) == 0 {
+                        tracing::info!(len = views.list.len(), free = views.free.len(), "m3b view table length");
+                    }
                     views.list.len() as u32 - 1
                 }
             };
             for r in view.resources().into_iter().filter(|&r| r != 0) {
                 views.by_resource.entry(r).or_default().push(i);
+            }
+            if let Some(key) = placed_texture_key(&view) {
+                views.by_placed.entry(key).or_default().push(i);
             }
             due = swept && reclaim::made();
             views.index.insert(view, i);
@@ -395,16 +522,20 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
     #[cfg(target_os = "macos")]
-    {
-        let mut record = [0u8; 12];
-        record[..4].copy_from_slice(&words[0].to_ne_bytes());
-        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
-        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
-        crate::native::glue::mirror_created(handle, record, realize);
-    }
+    crate::native::glue::mirror_created(handle, record_bytes(words), realize);
     if due {
         reclaim::sweep();
     }
+}
+
+/// A record's bytes from its words (tag, index, generation).
+#[cfg(target_os = "macos")]
+fn record_bytes(words: [u32; 3]) -> [u8; 12] {
+    let mut record = [0u8; 12];
+    record[..4].copy_from_slice(&words[0].to_ne_bytes());
+    record[4..8].copy_from_slice(&words[1].to_ne_bytes());
+    record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+    record
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -415,9 +546,38 @@ pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
     matches!(h.desc.kind, VIEWS_KIND | SAMPLERS).then(|| (h.start, h.samplers(), h.desc.count as usize))
 }
 
+/// The texture key of a placed texture view (what the native host's textures are keyed by).
+fn placed_texture_key(view: &View) -> Option<usize> {
+    match view {
+        View::Placed(_, res, d) if res[0] > 1 => {
+            let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+            Some(crate::native::textures::placed_key(address, res))
+        }
+        _ => None,
+    }
+}
+
+/// The current views of texture `key` as `(index, generation)`: a handle resource's views, or a
+/// placed texture's by its key (Stufe 2', per view instead of per heap slot).
+pub(crate) fn views_of(key: usize) -> Vec<(u32, u32)> {
+    let views = read_views();
+    let names = |v: &View| v.resources().contains(&key) || placed_texture_key(v) == Some(key);
+    views
+        .by_resource
+        .get(&key)
+        .into_iter()
+        .chain(views.by_placed.get(&key))
+        .flatten()
+        .filter_map(|&i| {
+            let (view, generation) = views.list.get(i as usize)?;
+            (views.index.get(view) == Some(&i) && names(view)).then_some((i, *generation))
+        })
+        .collect()
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -430,6 +590,7 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        mirror::set_generation(i as usize, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -440,7 +601,7 @@ pub(crate) fn forget(resource: usize) {
 /// trace, `native::textures::memory_trace`).
 #[cfg(target_os = "macos")]
 pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = read_views();
     f(&views.list, views.free.len())
 }
 
@@ -468,7 +629,7 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
 
 /// The view table, locked: the views of many records (a bound table's) are read in place under
 /// one lock. Held only to decode: dropped before anything that can record or forget a view.
-pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
+pub(crate) struct ViewRecords(Option<std::sync::RwLockReadGuard<'static, Views>>);
 
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,7 +645,46 @@ pub(crate) enum RecordError {
 pub(crate) fn view_records() -> ViewRecords {
     #[cfg(test)]
     VIEW_LOCKS.with(|n| n.set(n.get() + 1));
-    ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    if mirror::mode() == 1 {
+        return ViewRecords(None);
+    }
+    ViewRecords(Some(read_views()))
+}
+
+/// K1 (`BAREMETAL_VIEWS_SPIN_US=N`): read-lock the view table, spinning up to N us on `try_read`
+/// before parking while a writer has it.
+fn read_views() -> std::sync::RwLockReadGuard<'static, Views> {
+    #[cfg(target_os = "macos")]
+    baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ViewsReads, 1);
+    static SPIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let spin = *SPIN.get_or_init(|| {
+        std::env::var("BAREMETAL_VIEWS_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    if spin > 0 {
+        let mut since = None;
+        loop {
+            match VIEWS.try_read() {
+                Ok(g) => {
+                    #[cfg(target_os = "macos")]
+                    if since.is_some() {
+                        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ViewsSpinWon, 1);
+                    }
+                    return g;
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let t0 = *since.get_or_insert_with(std::time::Instant::now);
+                    if t0.elapsed().as_micros() as u64 >= spin {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ViewsSpinParked, 1);
+    }
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -502,9 +702,16 @@ impl ViewRecords {
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
+        let Some(views) = &self.0 else {
+            return mirror::get(i as usize, generation).ok_or(RecordError::Stale);
+        };
+        let (view, current) = views.list.get(i as usize).ok_or(RecordError::Stale)?;
         if *current != generation {
             return Err(RecordError::Stale);
+        }
+        #[cfg(target_os = "macos")]
+        if mirror::mode() == 2 && mirror::get(i as usize, generation) != Some(view) {
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ViewsLockfreeMismatch, 1);
         }
         Ok(view)
     }
@@ -626,6 +833,8 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     if let Some(range) = copy_range(count, dst, src, kind) {
         #[cfg(target_os = "macos")]
+        crate::native::host::note_known_write(range.0, range.1, range.2);
+        #[cfg(target_os = "macos")]
         if matches!(kind, VIEWS_KIND | SAMPLERS) {
             crate::native::glue::mirror_copied_ranges(&[range]);
         }
@@ -695,6 +904,10 @@ pub(crate) extern "system" fn copy(
             let bytes = u64::from(n) * u64::from(step);
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
+    }
+    #[cfg(target_os = "macos")]
+    for r in &mirrored {
+        crate::native::host::note_known_write(r.0, r.1, r.2);
     }
     #[cfg(target_os = "macos")]
     if matches!(kind, VIEWS_KIND | SAMPLERS) {
@@ -1125,4 +1338,23 @@ pub(crate) mod tests {
         let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
         assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
     }
+}
+
+/// M3c.0: the kind of a view, for counting: 0 constant, 1 placed buffer, 2 placed texture,
+/// 3 buffer view, 4 image view, 5 other.
+pub(crate) fn m3c_kind(view: &View) -> u8 {
+    match view {
+        View::Constant(..) => 0,
+        View::Placed(_, res, _) if res[0] == 1 => 1,
+        View::Placed(..) => 2,
+        View::Shader(_, d) | View::Unordered(_, _, d) if d.as_ref().is_none_or(|d| d[1] == 1) => 3,
+        View::Shader(..) | View::Unordered(..) => 4,
+        _ => 5,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn m3c_new_metric(view: &View) -> baremetal_metal::frame_time::Metric {
+    use baremetal_metal::frame_time::Metric as M;
+    [M::M3cNewConst, M::M3cNewPlacedBuf, M::M3cNewPlacedTex, M::M3cNewBuffer, M::M3cNewImage, M::M3cNewOther][m3c_kind(view) as usize]
 }

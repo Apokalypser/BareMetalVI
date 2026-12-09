@@ -18,6 +18,9 @@ pub struct Entries<T> {
     occupied: usize,
     page_mode: PrepMode,
     page_live: Vec<u16>,
+    /// M3b.4: the slot table shaders look views up in (`[view + 1, generation]` a slot), kept
+    /// with every insert and remove. The pages are held by the heap beside this table.
+    sink: Option<(*mut u32, usize, fn(&T) -> Option<[u32; 2]>)>,
 }
 
 impl<T> Entries<T> {
@@ -41,6 +44,7 @@ impl<T> Entries<T> {
             occupied: 0,
             page_mode,
             page_live,
+            sink: None,
         }
     }
 
@@ -59,8 +63,29 @@ impl<T> Entries<T> {
     pub fn is_empty(&self) -> bool { self.occupied == 0 }
     pub fn len(&self) -> usize { self.occupied }
 
+    /// M3b.4: writes every held slot to `table` (`slots` pairs) from now on, starting with those held.
+    pub fn sink_to(&mut self, table: *mut u32, slots: usize, f: fn(&T) -> Option<[u32; 2]>) {
+        self.sink = Some((table, slots, f));
+        let held: Vec<(usize, [u32; 2])> = self.iter().map(|(i, v)| (i, f(v).map_or([0, 0], |[v, g]| [v + 1, g]))).collect();
+        for (i, w) in held { self.sink_write(i, w); }
+    }
+
+    #[inline]
+    fn sink_write(&self, index: usize, w: [u32; 2]) {
+        if let Some((table, slots, _)) = self.sink && index < slots {
+            // SAFETY: `index < slots` pairs of the heap's slot table, which outlives this table.
+            unsafe {
+                table.add(2 * index).write_volatile(w[0]);
+                table.add(2 * index + 1).write_volatile(w[1]);
+            }
+        }
+    }
+
     #[inline]
     pub fn insert(&mut self, index: usize, value: T) -> Option<T> {
+        if let Some((_, _, f)) = self.sink {
+            self.sink_write(index, f(&value).map_or([0, 0], |[v, g]| [v + 1, g]));
+        }
         let old = match self.dense.as_mut().and_then(|d| d.slot(index, true)) {
             Some(slot) => {
                 let old = slot.replace(value);
@@ -89,6 +114,7 @@ impl<T> Entries<T> {
             _ => self.sparse.remove(index),
         };
         self.occupied -= usize::from(old.is_some());
+        if old.is_some() { self.sink_write(*index, [0, 0]); }
         old
     }
 

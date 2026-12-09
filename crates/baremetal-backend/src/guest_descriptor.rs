@@ -3,6 +3,12 @@
 pub const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// The console constant-buffer format from the GDK reference.
 pub const CONSTANT_DWORD3: u32 = 0x0002_403C;
+/// Null-view markers in dword 3 of an otherwise zero V# (`BAREMETAL_GUEST_NULLS`): no console
+/// format sets so few bits (a buffer's has its channel selects, an image's type is 8 and up). The
+/// translator writes the heap's null view (pair 0) for a buffer and a zeroed entry for an image,
+/// as the CPU mirror does.
+pub const NULL_BUFFER_DWORD3: u32 = 1;
+pub const NULL_IMAGE_DWORD3: u32 = 2;
 pub type Slot = [u8; 32];
 
 pub fn buffer_dword3(raw: bool) -> u32 {

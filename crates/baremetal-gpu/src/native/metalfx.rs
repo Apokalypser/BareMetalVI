@@ -239,6 +239,60 @@ fn compare_at_submission(recorded: Constants, now: Option<Constants>) {
 /// world, from FidelityFX's first dispatch).
 static UNBOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Why MetalFX's inputs were not bound: the first 8 times, then every 32nd (#745: whole stretches
+/// of a world fall back to FidelityFX's slow chain).
+pub(super) fn unbound_why<B: GraphicsBackend>(
+    why: &[((usize, usize), String)],
+    inputs: &[Option<Root<B>>],
+    tables: &[String],
+) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Relaxed);
+    if n < 8 || n.is_multiple_of(32) {
+        let roots: Vec<String> = inputs.iter().map(shape).collect();
+        tracing::info!(n, ?why, ?roots, ?tables, "metalfx: inputs not bound");
+    }
+}
+
+thread_local! {
+    /// Diagnosis (#745, the first minute of a world): an input entry found null at submission,
+    /// when, and the submissions since; looked at again at each submission until it is written.
+    static NULL_PROBE: std::cell::Cell<Option<(u64, std::time::Instant, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// An input entry at `handle` was null at submission: watched from here (one at a time).
+pub(super) fn null_seen(handle: u64) {
+    NULL_PROBE.with(|p| if p.get().is_none() { p.set(Some((handle, std::time::Instant::now(), 0))) });
+}
+
+/// At each submission: whether the watched entry is written now (`read` gives its record).
+pub(super) fn null_probe(read: impl Fn(u64) -> [u8; 12]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let Some((handle, since, n)) = NULL_PROBE.get() else { return };
+    let record = read(handle);
+    if record != [0; 12] || n >= 400 {
+        NULL_PROBE.set(None);
+        if SAID.fetch_add(1, Relaxed) < 24 {
+            let ms = since.elapsed().as_secs_f64() * 1e3;
+            tracing::info!(handle = format!("{handle:#x}"), submissions = n, ms, ?record, "metalfx: null input entry later");
+        }
+    } else {
+        NULL_PROBE.set(Some((handle, since, n + 1)));
+    }
+}
+
+/// The main pass's inputs were found `d` entries away (counted, said every 64th).
+pub(super) fn shifted(d: i64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Relaxed);
+    if n.is_multiple_of(64) {
+        tracing::info!(n, d, "metalfx: inputs found further on in the table");
+    }
+}
+
 /// What a root parameter is, for the warning: none, constants, a view, or a table (its heap kind,
 /// first entry and size).
 fn shape<B: GraphicsBackend>(root: &Option<Root<B>>) -> String {
@@ -253,16 +307,25 @@ fn shape<B: GraphicsBackend>(root: &Option<Root<B>>) -> String {
 }
 
 /// The pass for one recorded check, its textures found by `image(root, entry, write)` as the
-/// submission binds them; `None` (said once, and counted) when one is missing.
+/// submission binds them (`Err(true)`: a null descriptor or a buffer view); `None` (said once, and
+/// counted) when one is missing. Motion may be null and then depth no texture (some world
+/// stretches bind none): MetalFX gets zero motion and depth at the far plane.
 pub(super) fn pass<B: GraphicsBackend, T>(
     constants: Constants,
     inputs: &[Option<Root<B>>],
     root: &[Option<Root<B>>],
-    image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
+    image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Result<T, bool>,
 ) -> Option<UpscalePass<T>> {
-    let [color, depth, motion] = [COLOR, DEPTH, MOTION].map(|at| image(inputs, at, false));
-    let output = image(root, OUT, true);
-    let bound = [&color, &depth, &motion, &output].map(Option::is_some);
+    let color = image(inputs, COLOR, false).ok();
+    let [depth, motion] = [DEPTH, MOTION].map(|at| match image(inputs, at, false) {
+        Ok(t) => Some(Some(t)),
+        Err(true) => Some(None),
+        Err(false) => None,
+    });
+    // No depth texture is taken only with no motion too, as those stretches bind them.
+    let depth = depth.filter(|d| d.is_some() || matches!(motion, Some(None)));
+    let output = image(root, OUT, true).ok();
+    let bound = [color.is_some(), depth.is_some(), motion.is_some(), output.is_some()];
     let (Some(color), Some(depth), Some(motion), Some(output)) = (color, depth, motion, output)
     else {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -465,17 +528,29 @@ mod tests {
             } else {
                 "output"
             };
-            Some(format!("{side} {}.{} {write}", at.0, at.1))
+            Ok(format!("{side} {}.{} {write}", at.0, at.1))
         };
         let other: Vec<Option<Root<Metal>>> = vec![None; 4];
         let pass = pass(constants, &none, &other, named).expect("all bound");
         assert_eq!(pass.color, "main 1.3 false");
-        assert_eq!(pass.depth, "main 1.2 false");
-        assert_eq!(pass.motion, "main 1.1 false");
+        assert_eq!(pass.depth.as_deref(), Some("main 1.2 false"));
+        assert_eq!(pass.motion.as_deref(), Some("main 1.1 false"));
         assert_eq!(pass.output, "output 0.2 true");
         assert_eq!((pass.jitter, pass.reset), ([0.25, -0.5], true));
         let missing =
-            |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != DEPTH).then_some(());
+            |_: &[Option<Root<Metal>>], at: (usize, usize), _| if at == DEPTH { Err(false) } else { Ok(()) };
         assert!(super::pass(constants, &none, &other, missing).is_none());
+        // A null motion descriptor still makes a pass, without motion; a null depth does not.
+        let null = |at| move |_: &[Option<Root<Metal>>], here: (usize, usize), _| {
+            if here == at { Err(true) } else { Ok(()) }
+        };
+        let still = super::pass(constants, &none, &other, null(MOTION)).expect("motion may be null");
+        assert!(still.motion.is_none() && still.depth.is_some());
+        assert!(super::pass(constants, &none, &other, null(DEPTH)).is_none());
+        let neither = |_: &[Option<Root<Metal>>], at: (usize, usize), _| {
+            if at == DEPTH || at == MOTION { Err(true) } else { Ok(()) }
+        };
+        let flat = super::pass(constants, &none, &other, neither).expect("both may be missing together");
+        assert!(flat.motion.is_none() && flat.depth.is_none());
     }
 }

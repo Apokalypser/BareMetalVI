@@ -62,6 +62,8 @@ pub struct Metal {
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
     pub(crate) samples: std::cell::RefCell<Option<crate::pass_timing::Samples>>,
+    /// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): the GPU clock for title timestamps, made at first use.
+    pub(crate) clock: std::cell::OnceCell<Option<crate::pass_timing::Clock>>,
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
@@ -70,7 +72,7 @@ pub struct Metal {
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     pub(crate) guest: crate::gfx::guest::Translator,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
-    pub(crate) gate_dispatches: std::cell::Cell<u64>,
+    pub(crate) gate_dispatches: std::sync::atomic::AtomicU64,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
     /// largest record each let run and each stopped (`gfx.rs`, `GATE`), logged once a second.
     #[allow(clippy::type_complexity)]
@@ -84,6 +86,9 @@ pub struct Metal {
     /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
+    /// Gate buffers and tables given out again once their command buffers finished
+    /// (`BAREMETAL_PASS_BUFFER_RECYCLE`, `gfx.rs`, `Metal::pass_buffer`).
+    pub(crate) pass_buffers: std::cell::RefCell<crate::gfx::PassBuffers>,
     pub(crate) compute_pool_ranges: crate::gfx::compute_dependencies::PoolRanges,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
@@ -216,7 +221,7 @@ impl Metal {
     /// How many dispatches have gated `ExecuteIndirect` records so far: one for each record of a
     /// compute pass, one for all the records of a render pass.
     pub fn gate_dispatches(&self) -> u64 {
-        self.gate_dispatches.get()
+        self.gate_dispatches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn residency_counts(&self) -> ResidencyCounts {
@@ -224,6 +229,10 @@ impl Metal {
     }
 
     pub(crate) fn count(&self, f: impl FnOnce(&mut ResidencyCounts)) {
+        // Statistics only: not counted while threads encode side by side.
+        if crate::gfx::encode_worker() {
+            return;
+        }
         let mut c = self.counts.get();
         f(&mut c);
         self.counts.set(c);
@@ -264,6 +273,9 @@ pub struct Queue(
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
+    /// p50 (`BAREMETAL_QUEUE_FENCE=1`): the encoder fence the last command buffer updated, with
+    /// the order value it signalled; the next one may wait on the fence instead of the event.
+    pub(crate) std::cell::RefCell<Option<(Retained<ProtocolObject<dyn MTLFence>>, u64)>>,
 );
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
@@ -333,6 +345,13 @@ impl FenceState {
 }
 
 impl Fence {
+    /// Runs `f` with the completed value while the fence's state stays locked, so that no CPU
+    /// Signal or rewind lands between reading the value and acting on it (`BAREMETAL_FENCE_EXPRESS`).
+    pub fn with_completed<R>(&self, f: impl FnOnce(u64) -> R) -> R {
+        let mut state = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        f(state.gc_and_completed())
+    }
+
     pub(crate) fn new(
         event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
         initial: u64,
@@ -445,9 +464,12 @@ pub struct Buffer {
     _compute_pool_range: Option<crate::gfx::compute_dependencies::PoolRange>,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
-    pub(crate) gpu: std::cell::Cell<u64>,
+    pub(crate) gpu: std::sync::atomic::AtomicU64,
     /// The residency set it is in (so that dropping it leaves the set).
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// E1b: set once `resident`'s set was committed with it; what the encoder thread reads, while
+    /// the submit thread makes the next submission's buffers resident.
+    pub(crate) in_queue_set: std::sync::atomic::AtomicBool,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
     pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
@@ -468,6 +490,9 @@ impl Drop for Buffer {
 
 impl Buffer {
     pub(crate) fn is_resident(&self) -> bool {
+        if crate::gfx::encode_worker() {
+            return self.in_queue_set.load(std::sync::atomic::Ordering::Acquire);
+        }
         self.resident.borrow().is_some()
     }
 }
@@ -614,6 +639,7 @@ impl Metal {
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
+            clock: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
@@ -625,6 +651,7 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            pass_buffers: Default::default(),
             compute_pool_ranges: Default::default(),
             samplers: Default::default(),
             default_depth,
@@ -1007,7 +1034,7 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1045,6 +1072,8 @@ impl ComputeBackend for Metal {
     }
 
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        // E1b: the encoder thread reads the pool ranges.
+        crate::gfx::encode_join();
         let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
         // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
         let buf = unsafe {
@@ -1065,6 +1094,7 @@ impl ComputeBackend for Metal {
             _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
             resident: Default::default(),
+            in_queue_set: Default::default(),
             views: Default::default(),
         })
     }
@@ -1103,6 +1133,7 @@ impl ComputeBackend for Metal {
             _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
+            in_queue_set: Default::default(),
             views: Default::default(),
         })
     }
@@ -1140,6 +1171,7 @@ impl ComputeBackend for Metal {
                 _compute_pool_range: None,
                 gpu: Default::default(),
                 resident: Default::default(),
+                in_queue_set: Default::default(),
                 views: Default::default(),
             },
             ptr,
@@ -1168,6 +1200,7 @@ impl ComputeBackend for Metal {
             _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
+            in_queue_set: Default::default(),
             views: Default::default(),
         })
     }
@@ -1185,6 +1218,7 @@ impl ComputeBackend for Metal {
             _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
+            in_queue_set: Default::default(),
             views: Default::default(),
         };
         Ok((buffer, base))
@@ -1212,15 +1246,18 @@ impl ComputeBackend for Metal {
         let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
             return Err("GPU residency has stopped".into());
         };
-        let mut joined = false;
+        let mut joined = Vec::new();
         for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
             set.addAllocation(ProtocolObject::from_ref(&*b.buf));
             *b.resident.borrow_mut() = Some(set.clone());
             self.count(|c| c.added += 1);
-            joined = true;
+            joined.push(*b);
         }
-        if joined {
+        if !joined.is_empty() {
             set.commit();
+            for b in joined {
+                b.in_queue_set.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         if !queue.1.replace(true) {
             queue.0.addResidencySet(&set);
@@ -1230,10 +1267,11 @@ impl ComputeBackend for Metal {
     }
 
     fn gpu_address(&self, b: &Buffer, title: *const u8) -> u64 {
-        let mut gpu = b.gpu.get();
+        // Atomic: the encoder thread reads it while the submit thread may fill it (E1b).
+        let mut gpu = b.gpu.load(std::sync::atomic::Ordering::Relaxed);
         if gpu == 0 {
             gpu = b.buf.gpuAddress();
-            b.gpu.set(gpu);
+            b.gpu.store(gpu, std::sync::atomic::Ordering::Relaxed);
         }
         gpu + (title as usize - b.base as usize) as u64
     }

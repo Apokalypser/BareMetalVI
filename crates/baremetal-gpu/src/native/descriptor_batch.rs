@@ -247,6 +247,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut blocked = Vec::new();
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
+            let mut pins = Vec::new();
             let mut quick = self.quick.take();
             for span in union(&mut spans) {
                 let first = ordered.len();
@@ -278,12 +279,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut check,
                     ) {
                         blocked.push(index..index + 1);
+                    } else if matches!(kind, Quick::Buffer { .. }) {
+                        pins.push((index, record));
                     }
                 }
             }
             self.quick.replace(quick);
             if !checking {
                 self.backend.write_buffer_batch(&heap.heap, &writes);
+                // M3b: this path writes entries past mirror_quick, so pin the mirrored ones here.
+                #[cfg(target_os = "macos")]
+                for (index, record) in pins {
+                    if heap.mirrored.borrow().get(&index).is_some_and(|s| s.record == record) {
+                        self.m3b_pin(heap, index, record, false);
+                    }
+                }
             }
             if self.batch_dependencies() != dependencies {
                 continue;

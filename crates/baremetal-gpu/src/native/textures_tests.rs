@@ -1109,3 +1109,35 @@ fn bench_hot_texture_serial_cooling_under_probe_budget() {
     );
     assert_eq!(keys.len(), 0);
 }
+
+/// `placed_key` hashes its 64 bytes at once: the keys are those of the piecewise hash it replaced
+/// (views keyed before and after must agree; the bytes are the same).
+#[test]
+fn placed_key_matches_piecewise_hash() {
+    fn piecewise(address: u64, description: &[u32; 14]) -> usize {
+        let mut h = blake3::Hasher::new();
+        h.update(&address.to_le_bytes());
+        for (i, w) in description.iter().enumerate() {
+            h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
+        }
+        let b = h.finalize();
+        (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+    }
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..256 {
+        let address = next();
+        let description: [u32; 14] = std::array::from_fn(|_| next() as u32);
+        assert_eq!(placed_key(address, &description), piecewise(address, &description));
+    }
+    // Padding words 1 and 13 do not change the key.
+    let d = [7u32; 14];
+    let mut padded = d;
+    (padded[1], padded[13]) = (0xdead_beef, 0x1234_5678);
+    assert_eq!(placed_key(0x1000, &d), placed_key(0x1000, &padded));
+}

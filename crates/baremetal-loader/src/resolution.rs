@@ -177,6 +177,23 @@ pub const OWN_SCALE: Site = Site {
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
 
+/// FidelityFX's render size, its method +0x28ef680: `jne` to the Series S scale (2/3, +0x615d95c)
+/// past the Series X one (1.0, +0x5fc6ed8). With `BAREMETAL_RENDER_SCALE` and FidelityFX (7, 9)
+/// the jump is always taken, so FidelityFX renders at 2/3 of the output, as the title's own
+/// upscaler does; the Series S flag it stores at +0x90 stays as it was.
+pub const FFX_SCALE: Site = Site {
+    at: 0x28ef6a6,
+    what: "FidelityFX's render scale",
+    bytes: &[0x75, 0x0a, 0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03], // jne +10 ; vmovss xmm0, [1.0]
+};
+
+/// What goes at [`FFX_SCALE`]: `jmp +10` in place of `jne +10`.
+pub fn ffx_scale_code() -> Vec<u8> {
+    let mut c = FFX_SCALE.bytes.to_vec();
+    c[0] = 0xeb;
+    c
+}
+
 /// The upscaler picker, +0x7e93f0, to its first `ret`.
 pub const PICKER: Site = Site {
     at: 0x7e93f0,
@@ -322,6 +339,10 @@ impl Requested {
         }
         if let Some(s) = self.render_scale {
             asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
+            // shortcut: FidelityFX takes only the Series S scale (2/3), patch its constant's load when another scale is wanted.
+            if self.upscaler == Some(7) {
+                asked.push((vec![(&FFX_SCALE, ffx_scale_code())], "2/3".to_string()));
+            }
         }
         if let Some(kind) = self.upscaler {
             asked.push((
@@ -505,6 +526,8 @@ mod tests {
         assert_eq!(own[6..], 0.5f32.to_le_bytes());
         assert_eq!(OWN_SCALE.bytes[6..], (2.0f32 / 3.0).to_le_bytes());
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
+        assert_eq!(ffx_scale_code()[..2], [0xeb, 0x0a]);
+        assert_eq!(ffx_scale_code()[2..], FFX_SCALE.bytes[2..]);
         assert_eq!(
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]

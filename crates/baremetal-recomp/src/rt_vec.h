@@ -512,21 +512,24 @@ RT_NHI float64x2_t nh_xnang(float64x2_t r) {
   return vreinterpretq_f64_u64(vbslq_u64(un, vdupq_n_u64(0xFFF8000000000000ull), vreinterpretq_u64_f64(r)));
 }
 
+/* The cold scalar fallbacks take their inputs by address and return the result bits in a vector register:
+ * an X128 returned by value comes back in a general-register pair, and the phi with the fast result would
+ * then move every fast result through general registers too (fmov/mov.d pairs on the hot path). */
 /* FMA: fma(ng ? -a : a, b, sc ? -c : c) with one rounding, as fmaf/fma. */
-RT_NHS X128 nh_fma_ps_slow(X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_ps_scalar(a, b, c, ng, sc); }
-RT_NHS X128 nh_fma_pd_slow(X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_pd_scalar(a, b, c, ng, sc); }
-RT_NHS X128 nh_fma_ss_slow(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_ss_scalar(d, a, b, c, ng, sc); }
-RT_NHS X128 nh_fma_sd_slow(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_sd_scalar(d, a, b, c, ng, sc); }
+RT_NHS float32x4_t nh_fma_ps_slow(const X128 *a, const X128 *b, const X128 *c, int ng, int sc) { return nh_x2f(h_fma_ps_scalar(*a, *b, *c, ng, sc)); }
+RT_NHS float32x4_t nh_fma_pd_slow(const X128 *a, const X128 *b, const X128 *c, int ng, int sc) { return nh_x2f(h_fma_pd_scalar(*a, *b, *c, ng, sc)); }
+RT_NHS float32x4_t nh_fma_ss_slow(const X128 *d, const X128 *a, const X128 *b, const X128 *c, int ng, int sc) { return nh_x2f(h_fma_ss_scalar(*d, *a, *b, *c, ng, sc)); }
+RT_NHS float32x4_t nh_fma_sd_slow(const X128 *d, const X128 *a, const X128 *b, const X128 *c, int ng, int sc) { return nh_x2f(h_fma_sd_scalar(*d, *a, *b, *c, ng, sc)); }
 RT_NHI X128 h_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) {
   float32x4_t va = nh_x2f(a), vb = nh_x2f(b), vc = nh_x2f(c);
-  if (__builtin_expect(!nh_ord3f(va, vb, vc), 0)) return nh_fma_ps_slow(a, b, c, ng, sc);
-  if (ng) va = vnegq_f32(va);
-  if (sc) vc = vnegq_f32(vc);
-  return nh_f2x(nh_xnanf(vfmaq_f32(vc, va, vb)));
+  float32x4_t r = vfmaq_f32(sc ? vnegq_f32(vc) : vc, ng ? vnegq_f32(va) : va, vb);
+  uint32x4_t ok = vandq_u32(vandq_u32(vceqq_f32(va, va), vceqq_f32(vb, vb)), vandq_u32(vceqq_f32(vc, vc), vceqq_f32(r, r)));
+  if (__builtin_expect(vminvq_u32(ok) == 0, 0)) return nh_f2x(nh_fma_ps_slow(&a, &b, &c, ng, sc));
+  return nh_f2x(r);
 }
 RT_NHI X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) {
   float64x2_t va = nh_x2g(a), vb = nh_x2g(b), vc = nh_x2g(c);
-  if (__builtin_expect(!nh_ord3g(va, vb, vc), 0)) return nh_fma_pd_slow(a, b, c, ng, sc);
+  if (__builtin_expect(!nh_ord3g(va, vb, vc), 0)) return nh_f2x(nh_fma_pd_slow(&a, &b, &c, ng, sc));
   if (ng) va = vnegq_f64(va);
   if (sc) vc = vnegq_f64(vc);
   return nh_g2x(nh_xnang(vfmaq_f64(vc, va, vb)));
@@ -534,7 +537,7 @@ RT_NHI X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) {
 /* Scalar forms: lane 0 only, so only lane 0 of the inputs is checked; the other lanes come from d. */
 RT_NHI X128 h_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   float32x4_t va = vdupq_n_f32(a.f[0]), vb = vdupq_n_f32(b.f[0]), vc = vdupq_n_f32(c.f[0]);
-  if (__builtin_expect(!nh_ord3f(va, vb, vc), 0)) return nh_fma_ss_slow(d, a, b, c, ng, sc);
+  if (__builtin_expect(!nh_ord3f(va, vb, vc), 0)) return nh_f2x(nh_fma_ss_slow(&d, &a, &b, &c, ng, sc));
   if (ng) va = vnegq_f32(va);
   if (sc) vc = vnegq_f32(vc);
   d.f[0] = vgetq_lane_f32(nh_xnanf(vfmaq_f32(vc, va, vb)), 0);
@@ -542,20 +545,23 @@ RT_NHI X128 h_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
 }
 RT_NHI X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   float64x2_t va = vdupq_n_f64(a.g[0]), vb = vdupq_n_f64(b.g[0]), vc = vdupq_n_f64(c.g[0]);
-  if (__builtin_expect(!nh_ord3g(va, vb, vc), 0)) return nh_fma_sd_slow(d, a, b, c, ng, sc);
+  if (__builtin_expect(!nh_ord3g(va, vb, vc), 0)) return nh_f2x(nh_fma_sd_slow(&d, &a, &b, &c, ng, sc));
   if (ng) va = vnegq_f64(va);
   if (sc) vc = vnegq_f64(vc);
   d.g[0] = vgetq_lane_f64(nh_xnang(vfmaq_f64(vc, va, vb)), 0);
   return d;
 }
 
-/* add/sub/mul/div ps and haddps: the vector operation when both inputs are ordered. */
+/* add/sub/mul/div ps and haddps: the vector result when both inputs and the result are ordered. A NaN result
+ * from ordered inputs takes the scalar path (which gives the x86 default NaN), so no fix-up sits on the
+ * result's dependency chain; the same for fma_ps below. */
 #define NH_FB(nm, vop) \
-  RT_NHS X128 nh_v##nm##ps_slow(X128 a, X128 b) { return h_v##nm##ps_scalar(a, b); } \
+  RT_NHS float32x4_t nh_v##nm##ps_slow(const X128 *a, const X128 *b) { return nh_x2f(h_v##nm##ps_scalar(*a, *b)); } \
   RT_NHI X128 h_v##nm##ps(X128 a, X128 b) { \
     float32x4_t va = nh_x2f(a), vb = nh_x2f(b); \
-    if (__builtin_expect(!nh_ord2f(va, vb), 0)) return nh_v##nm##ps_slow(a, b); \
-    return nh_f2x(nh_xnanf(vop(va, vb))); \
+    float32x4_t r = vop(va, vb); \
+    if (__builtin_expect(!nh_ord3f(va, vb, r), 0)) return nh_f2x(nh_v##nm##ps_slow(&a, &b)); \
+    return nh_f2x(r); \
   }
 NH_FB(add, vaddq_f32) NH_FB(sub, vsubq_f32) NH_FB(mul, vmulq_f32) NH_FB(div, vdivq_f32) NH_FB(hadd, vpaddq_f32)
 
@@ -595,9 +601,9 @@ RT_NHI X128 h_vpackssdw(X128 a, X128 b) {
   X128 x; memcpy(&x, &r, 16); return x;
 }
 /* cvtps2ph in the current rounding mode (imm bit 2) or nearest-even: fcvtn rounds as the scalar fcvt does. */
-RT_NHS X128 nh_vcvtps2ph_slow(X128 a, int imm) { return h_vcvtps2ph_scalar(a, imm); }
+RT_NHS float32x4_t nh_vcvtps2ph_slow(const X128 *a, int imm) { return nh_x2f(h_vcvtps2ph_scalar(*a, imm)); }
 RT_NHI X128 h_vcvtps2ph(X128 a, int imm) {
-  if (((imm & 4) ? 0 : (imm & 3)) != 0) return nh_vcvtps2ph_slow(a, imm);
+  if (((imm & 4) ? 0 : (imm & 3)) != 0) return nh_f2x(nh_vcvtps2ph_slow(&a, imm));
   float16x4_t h = vcvt_f16_f32(nh_x2f(a));
   X128 r = xz(); memcpy(&r, &h, 8); return r;
 }

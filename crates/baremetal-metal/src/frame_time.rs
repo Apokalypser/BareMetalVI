@@ -223,6 +223,170 @@ metrics! {
     MirrorImage => ("mirror_image", Count),
     MirrorSampler => ("mirror_sampler", Count),
     MirrorNull => ("mirror_null", Count),
+    ViewTableSame => ("view_table_same", Count),
+    ViewTableDiffers => ("view_table_differs", Count),
+    ViewTableNew => ("view_table_new", Count),
+    ViewTableDropped => ("view_table_dropped", Count),
+    GpuViewHit => ("gpu_view_hit", Count),
+    GpuViewPinned => ("gpu_view_pinned", Count),
+    GpuViewJobs => ("gpu_view_jobs", Count),
+    GpuViewFallback => ("gpu_view_fallback", Count),
+    GpuViewDropped => ("gpu_view_dropped", Count),
+    DescPagesSeen => ("desc_pages_seen", Count),
+    DescPagesChanged => ("desc_pages_changed", Count),
+    DescPagesNew => ("desc_pages_new", Count),
+    DescPagesChangedUnknown => ("desc_pages_changed_unknown", Count),
+    BakePar => ("bake_par", Count),
+    BakeParSerial => ("bake_par_serial", Count),
+    BakeParChecked => ("bake_par_checked", Count),
+    BakeParMismatch => ("bake_par_mismatch", Count),
+    BakeParTransient => ("bake_par_transient", Count),
+    ParForks => ("par_forks", Count),
+    ValueAheadLateMs => ("value_ahead_late_ms", Ms),
+    ValueAheadLate => ("value_ahead_late", Count),
+    ValueAheadLateLost => ("value_ahead_late_lost", Count),
+    LockWaitSubmit => ("lock_wait_submit", Ms),
+    LockWaitSync => ("lock_wait_sync", Ms),
+    LockWaitTimer => ("lock_wait_timer", Ms),
+    LockWaitList => ("lock_wait_list", Ms),
+    LockWaitResource => ("lock_wait_resource", Ms),
+    LockWaitFence => ("lock_wait_fence", Ms),
+    LockWaitOther => ("lock_wait_other", Ms),
+    IndirectOverlapSkipped => ("indirect_overlap_skipped", Count),
+    ValueAheadUsed => ("value_ahead_used", Count),
+    ValueAheadWaits => ("value_ahead_waits", Count),
+    ValueAheadFills => ("value_ahead_fills", Count),
+    ValueAheadHeldPending => ("value_ahead_held_pending", Count),
+    ValueAheadHeldNoFill => ("value_ahead_held_no_fill", Count),
+    HeldValueGpu => ("held_value_gpu", Count),
+    HeldValueCpu => ("held_value_cpu", Count),
+    HeldValueGpuMs => ("held_value_gpu_ms", Ms),
+    HeldValueCpuMs => ("held_value_cpu_ms", Ms),
+    HeldValueLong => ("held_value_long", Count),
+    GenPoolCreated => ("gen_pool_created", Count),
+    GenPoolReleased => ("gen_pool_released", Count),
+    GenMapped => ("gen_mapped", Count),
+    GenUnmapped => ("gen_unmapped", Count),
+    ResDepth => ("res_depth", Count),
+    ResTwin => ("res_twin", Count),
+    ResBuffer => ("res_buffer", Count),
+    ResDropped => ("res_dropped", Count),
+    ResTexture => ("res_texture", Count),
+    ResForget => ("res_forget", Count),
+    ResRelease => ("res_release", Count),
+    TableScanNew => ("table_scan_new", Count),
+    TableScanRepeat => ("table_scan_repeat", Count),
+    TableWhyMemory => ("table_why_memory", Count),
+    TableWhyResources => ("table_why_resources", Count),
+    TableWhySpans => ("table_why_spans", Count),
+    TableWhySame => ("table_why_same", Count),
+    TableRepeatMs => ("table_repeat_ms", Ms),
+    TableRepeatTouched => ("table_repeat_touched", Count),
+    RefreshDropSync => ("refresh_drop_sync", Ms),
+    RefreshDropSubmit => ("refresh_drop_submit", Ms),
+    RefreshDropOther => ("refresh_drop_other", Ms),
+    HeldAbsorb => ("held_absorb", Ms),
+    HeldParMs => ("held_par_ms", Ms),
+    ParScope => ("par_scope", Ms),
+    ParSpawn => ("par_spawn", Ms),
+    ParStart => ("par_start", Ms),
+    ParWork => ("par_work", Ms),
+    TargetsLocalHit => ("targets_local_hit", Count),
+    SplitPieces => ("split_pieces", Count),
+    SplitLists => ("split_lists", Count),
+    SplitCmds => ("split_cmds", Count),
+    SplitChunked => ("split_chunked", Count),
+    SplitChunks => ("split_chunks", Count),
+    QueueFenceChained => ("queue_fence_chained", Count),
+    ViewsSpinWon => ("views_spin_won", Count),
+    ViewsReads => ("views_reads", Count),
+    ViewsLockfreeMismatch => ("views_lockfree_mismatch", Count),
+    ViewsWrites => ("views_writes", Count),
+    ViewsWriteNew => ("views_write_new", Count),
+    ViewsWriteRace => ("views_write_race", Count),
+    M3bHeapProbe => ("m3b_heap_probe", Count),
+    M3bHeapOwned => ("m3b_heap_owned", Count),
+    M3bHeapOnePool => ("m3b_heap_one_pool", Count),
+    M3bHeapSplit => ("m3b_heap_split", Count),
+    M3bHeapGap => ("m3b_heap_gap", Count),
+    M3bFollowMoved => ("m3b_follow_moved", Count),
+    M3bViewRemap => ("m3b_view_remap", Count),
+    M3bViewTypedDiffers => ("m3b_view_typed_differs", Count),
+    M3bViewBufferSame => ("m3b_view_buffer_same", Count),
+    M3bViewBufferDiffers => ("m3b_view_buffer_differs", Count),
+    M3bViewTypedNew => ("m3b_view_typed_new", Count),
+    M3bViewBothVariants => ("m3b_view_both_variants", Count),
+    M3bGuestSlots => ("m3b_guest_slots", Count),
+    M3bGuestViews => ("m3b_guest_views", Count),
+    M3bPinSame => ("m3b_pin_same", Count),
+    M3bPinLive => ("m3b_pin_live", Count),
+    M3bPinLiveTagged => ("m3b_pin_live_tagged", Count),
+    M3bPinWrites => ("m3b_pin_writes", Count),
+    M3bPinSkipped => ("m3b_pin_skipped", Count),
+    M3bPinDropped => ("m3b_pin_dropped", Count),
+    M3bVerifySame => ("m3b_verify_same", Count),
+    M3bVerifyTyped => ("m3b_verify_typed", Count),
+    M3bVerifyDiffers => ("m3b_verify_differs", Count),
+    M3bVerifyUnpinned => ("m3b_verify_unpinned", Count),
+    M3bVerifyOtherGen => ("m3b_verify_other_gen", Count),
+    M3bVerifyDropped => ("m3b_verify_dropped", Count),
+    M3bVerifyNoStamp => ("m3b_verify_no_stamp", Count),
+    M3bVerifyNoStampNull => ("m3b_verify_no_stamp_null", Count),
+    M3bBindlessSame => ("m3b_bindless_same", Count),
+    M3bBindlessDiffers => ("m3b_bindless_differs", Count),
+    M3bBindlessUnpinned => ("m3b_bindless_unpinned", Count),
+    M3cGenAhead => ("m3c_gen_ahead", Count),
+    M3cGenBehind => ("m3c_gen_behind", Count),
+    M3cStaleUnknown => ("m3c_stale_unknown", Count),
+    M3cSlotVsharp => ("m3c_slot_vsharp", Count),
+    M3cSlotTex => ("m3c_slot_tex", Count),
+    M3cSlotRawNoV => ("m3c_slot_raw_no_v", Count),
+    M3cFreedConst => ("m3c_freed_const", Count),
+    M3cFreedPlacedBuf => ("m3c_freed_placed_buf", Count),
+    M3cFreedPlacedTex => ("m3c_freed_placed_tex", Count),
+    M3cFreedOther => ("m3c_freed_other", Count),
+    M3cNewConst => ("m3c_new_const", Count),
+    M3cNewPlacedBuf => ("m3c_new_placed_buf", Count),
+    M3cNewPlacedTex => ("m3c_new_placed_tex", Count),
+    M3cNewBuffer => ("m3c_new_buffer", Count),
+    M3cNewImage => ("m3c_new_image", Count),
+    M3cNewOther => ("m3c_new_other", Count),
+    ViewsSpinParked => ("views_spin_parked", Count),
+    TitleSpinWon => ("title_spin_won", Count),
+    TitleSpinParked => ("title_spin_parked", Count),
+    TargetsLocalMiss => ("targets_local_miss", Count),
+    RemirrorPre => ("remirror_pre", Ms),
+    RemirrorPreCurrent => ("remirror_pre_current", Count),
+    RemirrorPreSkipped => ("remirror_pre_skipped", Count),
+    RemirrorPreMismatch => ("remirror_pre_mismatch", Count),
+    RemirrorUnchanged => ("remirror_unchanged", Ms),
+    RemirrorChanged => ("remirror_changed", Ms),
+    RemirrorClassify => ("remirror_classify", Ms),
+    TableScanUnchanged => ("table_scan_unchanged", Count),
+    BakeParHeld => ("bake_par_held", Count),
+    BakeParHeldSegs => ("bake_par_held_segs", Count),
+    BakeVisit => ("bake_visit", Ms),
+    BakeVisitTexIdx => ("bake_visit_tex_idx", Ms),
+    BakeVisitTables => ("bake_visit_tables", Ms),
+    BakeVisitBytes => ("bake_visit_bytes", Ms),
+    BakeVisits => ("bake_visits", Count),
+    BakeTablesSeen => ("bake_tables_seen", Count),
+    BakeTablesDeduped => ("bake_tables_deduped", Count),
+    BakeTableRecords => ("bake_table_records", Count),
+    DescDepsSame => ("desc_deps_same", Count),
+    DescDepsMemory => ("desc_deps_memory", Count),
+    DescDepsResources => ("desc_deps_resources", Count),
+    DescDepsSpans => ("desc_deps_spans", Count),
+    ViewsOfChecked => ("views_of_checked", Count),
+    ViewsOfMissing => ("views_of_missing", Count),
+    CpuSlotConstant => ("cpu_slot_constant", Count),
+    CpuSlotPlaced => ("cpu_slot_placed", Count),
+    CpuSlotNull => ("cpu_slot_null", Count),
+    CpuSlotNullTex => ("cpu_slot_nulltex", Count),
+    CpuSlotTyped => ("cpu_slot_typed", Count),
+    CpuSlotImage => ("cpu_slot_image", Count),
+    CpuSlotBuffer => ("cpu_slot_buffer", Count),
+    CpuSlotOther => ("cpu_slot_other", Count),
     ViewMade => ("view_made", Count),
     ViewCached => ("view_cached", Count),
     TexbufMade => ("texbuf_made", Count),
@@ -250,6 +414,35 @@ metrics! {
     RefreshSpans => ("refresh_spans", Ms),
     Twin => ("twin", Ms),
     Backend => ("backend", Ms),
+    // E0 (konzept-submit-parallel): what a separate encoder thread would have to hand back.
+    PostBackend => ("post_backend", Ms),
+    SubmitFailed => ("submit_failed", Count),
+    EncodeSolo => ("encode_solo", Count),
+    EncodeAsync => ("encode_async", Count),
+    EncodeThread => ("encode_thread", Ms),
+    EncodeHead => ("encode_head", Ms),
+    EncPrologue => ("enc_prologue", Ms),
+    EncGuest => ("enc_guest", Ms),
+    EncLetGo => ("enc_let_go", Ms),
+    EncSettle => ("enc_settle", Ms),
+    EncNewCb => ("enc_new_cb", Ms),
+    EncCapture => ("enc_capture", Ms),
+    EncodeKeepDrop => ("encode_keep_drop", Ms),
+    EncodeBackendRest => ("encode_backend_rest", Ms),
+    EncodePlans => ("encode_plans", Ms),
+    EncodeJoinWait => ("encode_join_wait", Ms),
+    EncodeJoins => ("encode_joins", Count),
+    EncodeThreadRefused => ("encode_thread_refused", Count),
+    S0Noted => ("s0_noted", Count),
+    S0First => ("s0_first", Count),
+    S0Hazard => ("s0_hazard", Count),
+    EncodeThreadHeld => ("encode_thread_held", Count),
+    EncodeSoloSkipped => ("encode_solo_skipped", Count),
+    WorkerDirtyHeap => ("worker_dirty_heap", Count),
+    WorkerResident => ("worker_resident", Count),
+    WorkerPoolRange => ("worker_pool_range", Count),
+    SubmitUncommitted => ("submit_uncommitted", Count),
+    ExecutesOffThread => ("executes_off_thread", Count),
     Follow => ("follow", Ms),
     FollowVisited => ("follow_visited", Count),
     Released => ("released", Ms),
@@ -305,6 +498,20 @@ metrics! {
     ComputeBarrierPassBoundaries => ("compute_barrier_pass_boundaries", Count),
     RenderBarrierPassBoundaries => ("render_barrier_pass_boundaries", Count),
     Draws => ("draws", Count),
+    DrawsMeshDirect => ("draws_mesh_direct", Count),
+    DrawsMeshIndirect => ("draws_mesh_indirect", Count),
+    DrawsVertexDirect => ("draws_vertex_direct", Count),
+    DrawsVertexIndirect => ("draws_vertex_indirect", Count),
+    DrawsSameState => ("draws_same_state", Count),
+    DrawsSameStateIndirect => ("draws_same_state_indirect", Count),
+    DrawsSameStateArgs => ("draws_same_state_args", Count),
+    DrawRuns => ("draw_runs", Count),
+    ClearsFolded => ("clears_folded", Count),
+    RenderGated => ("render_gated", Count),
+    RenderGatedRecords => ("render_gated_records", Count),
+    RenderGatedChained => ("render_gated_chained", Count),
+    PresentHeld => ("present_held", Count),
+    DrawablePrefetched => ("drawable_prefetched", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
     EncBlit => ("enc_blit", Ms),
@@ -511,6 +718,22 @@ pub struct LockTiming {
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
+    // p44: the wait by lock kind.
+    let by_kind = match kind {
+        Metric::HoldSubmit => Metric::LockWaitSubmit,
+        Metric::HoldSync => Metric::LockWaitSync,
+        Metric::HoldTimer => Metric::LockWaitTimer,
+        Metric::HoldList
+        | Metric::HoldListTargets
+        | Metric::HoldListClearRtv
+        | Metric::HoldListClearDsv
+        | Metric::HoldListCopyResource
+        | Metric::HoldListCopyRegion => Metric::LockWaitList,
+        Metric::HoldResource => Metric::LockWaitResource,
+        Metric::HoldFence => Metric::LockWaitFence,
+        _ => Metric::LockWaitOther,
+    };
+    TOTAL.add(by_kind, nanos(held.duration_since(waiting)));
     TOTAL.add(Metric::LockTakes, 1);
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
@@ -590,13 +813,74 @@ fn idle_split(cbs: &mut [[f64; 3]]) -> [f64; 4] {
     [busy * 1e3, starved * 1e3, sched * 1e3, lat * 1e3]
 }
 
+/// p48: the submit thread's phase from now on (`SubmitPhase as u8`), with the idle trace on.
+#[derive(Clone, Copy)]
+pub enum SubmitPhase {
+    Idle,
+    Busy,
+    WaitTitle,
+    HoldSync,
+    HoldSubmit,
+    HoldOther,
+}
+
+static PHASES: Mutex<Vec<(f64, u8)>> = Mutex::new(Vec::new());
+
+pub fn submit_phase(phase: SubmitPhase) {
+    if idle_enabled() {
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        PHASES.lock().unwrap_or_else(|e| e.into_inner()).push((now, phase as u8));
+    }
+}
+
+/// p48: the starved gaps of `cbs` (sorted by GPU start, as `idle_split` leaves them), split by the
+/// submit thread's phase: `[idle, busy, wait_title, hold_sync, hold_submit, hold_other, unknown]` ms.
+fn starved_by_phase(cbs: &[[f64; 3]]) -> [f64; 7] {
+    let mut gaps = Vec::new();
+    let mut end = cbs.first().map_or(0.0, |c| c[1]);
+    for &[commit, start, stop] in cbs {
+        if start > end {
+            let s = (commit - end).clamp(0.0, start - end);
+            if s > 0.0 {
+                gaps.push((end, end + s));
+            }
+        }
+        end = end.max(stop);
+    }
+    let mut out = [0.0; 7];
+    let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    for &(a, b) in &gaps {
+        let first = phases.first().map_or(f64::MAX, |p| p.0);
+        if first > a {
+            out[6] += (first.min(b) - a).max(0.0);
+        }
+        for (i, &(t, p)) in phases.iter().enumerate() {
+            let next = phases.get(i + 1).map_or(f64::MAX, |n| n.0);
+            let (lo, hi) = (t.max(a), next.min(b));
+            if hi > lo {
+                out[p as usize] += hi - lo;
+            }
+        }
+    }
+    // Keep the phase in force 2 s back and everything after it (completions arrive late).
+    let cut = objc2_quartz_core::CACurrentMediaTime() - 2.0;
+    let keep_from = phases.iter().rposition(|p| p.0 <= cut).unwrap_or(0);
+    phases.drain(..keep_from);
+    out.map(|s| s * 1e3)
+}
+
 fn idle_report() -> String {
     let mut cbs = std::mem::take(&mut *CBS.lock().unwrap_or_else(|e| e.into_inner()));
     let [busy, starved, sched, lat] = idle_split(&mut cbs);
+    let by = starved_by_phase(&cbs);
+    let by = format!(
+        " starved_idle={:.1} starved_busy={:.1} starved_wait={:.1} starved_sync={:.1} starved_submit={:.1} starved_other={:.1} starved_unknown={:.1}",
+        by[0], by[1], by[2], by[3], by[4], by[5], by[6]
+    );
     let w: Vec<f64> = WAITS.iter().map(|w| w.swap(0, Relaxed) as f64 / 1e6).collect();
     let max = IN_FLIGHT_MAX.swap(IN_FLIGHT.load(Relaxed), Relaxed);
     format!(
-        " gpu_busy={busy:.1} idle_starved={starved:.1} idle_sched={sched:.1} sched_lat={lat:.1} in_flight_max={max} held_value={:.1} held_fence={:.1} held_action={:.1} event_wait={:.1} origin_wait={:.1}",
+        " gpu_busy={busy:.1} idle_starved={starved:.1} idle_sched={sched:.1} sched_lat={lat:.1} in_flight_max={max} held_value={:.1} held_fence={:.1} held_action={:.1} event_wait={:.1} origin_wait={:.1}{by}",
         w[0], w[1], w[2], w[3], w[4]
     )
 }

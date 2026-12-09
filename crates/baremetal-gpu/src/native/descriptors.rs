@@ -171,6 +171,11 @@ pub(crate) fn guest_words(
     base: impl FnOnce(usize) -> Option<(u64, u64, bool)>,
     owned: impl Fn(u64) -> bool,
 ) -> [u32; 5] {
+    if guest_nulls()
+        && let Some(kind) = null_marker(view)
+    {
+        return baremetal_backend::guest_descriptor::checked_words([0, 0, 0, kind]);
+    }
     let buffer = match view {
         View::Shader(r, d) if d.as_ref().is_none_or(|d| d[1] == BUFFER) => base(*r),
         View::Unordered(r, 0, d) if d.as_ref().is_none_or(|d| d[1] == BUFFER) => base(*r),
@@ -193,6 +198,65 @@ pub(crate) fn guest_words(
         return [0; 5];
     }
     baremetal_backend::guest_descriptor::checked_words(words)
+}
+
+/// `BAREMETAL_GUEST_NULLS=1`: null views go to the guest kernel as a marker V# (Stufe 1 of moving
+/// descriptor translation to the GPU). Read once.
+#[cfg(target_os = "macos")]
+fn guest_nulls() -> bool {
+    null_cases() != 0
+}
+
+/// Bits of the null cases `BAREMETAL_GUEST_NULLS` enables: `1` all, else a comma list of
+/// const, srvnone, srvbuf, srvtex, uav (diagnostic).
+#[cfg(target_os = "macos")]
+fn null_cases() -> u8 {
+    static CASES: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *CASES.get_or_init(|| {
+        let v = std::env::var("BAREMETAL_GUEST_NULLS").unwrap_or_default();
+        // Not srvtex: for a texture view of no resource the CPU keeps the slot's old entry, and
+        // the title draws through it (a zeroed entry lost geometry, konzept-gpu-deskriptoren §5h).
+        if v == "1" {
+            return 0x17;
+        }
+        v.split([',', '+']).fold(0, |b, c| b | match c.trim() {
+            "const" => 1, "srvnone" => 2, "srvbuf" => 4, "srvtex" => 8, "uav" => 16, _ => 0,
+        })
+    })
+}
+
+/// The marker of a view that shows nothing, as the CPU mirror reads it: a constant buffer or a
+/// buffer view of no resource is the null view (pair 0), a texture view of no resource a zeroed
+/// entry. Placed views and texture UAVs of no resource keep the CPU path.
+#[cfg(target_os = "macos")]
+fn null_marker(view: &View) -> Option<u32> {
+    use baremetal_backend::guest_descriptor::{NULL_BUFFER_DWORD3, NULL_IMAGE_DWORD3};
+    let (case, marker) = match view {
+        View::Constant(0, _) => (1, NULL_BUFFER_DWORD3),
+        View::Shader(0, None) => (2, NULL_BUFFER_DWORD3),
+        View::Shader(0, Some(d)) if d[1] == BUFFER => (4, NULL_BUFFER_DWORD3),
+        View::Shader(0, Some(_)) => (8, NULL_IMAGE_DWORD3),
+        View::Unordered(0, 0, Some(d)) if d[1] == BUFFER => (16, NULL_BUFFER_DWORD3),
+        _ => return None,
+    };
+    // Tests run without the variable: every case counts there.
+    (cfg!(test) || null_cases() & case != 0).then_some(marker)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn null_views_get_a_marker_and_others_none() {
+    use baremetal_backend::guest_descriptor::{NULL_BUFFER_DWORD3, NULL_IMAGE_DWORD3};
+    let buffer = { let mut d = [0; 10]; d[1] = BUFFER; d };
+    let texture = { let mut d = [0; 10]; d[1] = BUFFER + 1; d };
+    assert_eq!(null_marker(&View::Constant(0, 256)), Some(NULL_BUFFER_DWORD3));
+    assert_eq!(null_marker(&View::Constant(0x1000, 256)), None);
+    assert_eq!(null_marker(&View::Shader(0, None)), Some(NULL_BUFFER_DWORD3));
+    assert_eq!(null_marker(&View::Shader(0, Some(buffer))), Some(NULL_BUFFER_DWORD3));
+    assert_eq!(null_marker(&View::Shader(0, Some(texture))), Some(NULL_IMAGE_DWORD3));
+    assert_eq!(null_marker(&View::Shader(7, Some(texture))), None);
+    assert_eq!(null_marker(&View::Unordered(0, 0, Some(buffer))), Some(NULL_BUFFER_DWORD3));
+    assert_eq!(null_marker(&View::Unordered(0, 0, Some(texture))), None);
 }
 
 /// The DXGI formats of textures the native host knows.
@@ -329,6 +393,33 @@ pub(super) fn note_typed_use(heap: u64, at: usize, end: usize, pipeline: &str) {
     }
 }
 
+/// `BAREMETAL_TRACE_TYPED_FORMATS=1` (diagnostic): typed buffer views about to get a texture view,
+/// by host format, access and whether the format is the view's own (`explicit`) or guessed from
+/// a structured stride; with the mean element count. Logged and reset every 64 frames.
+pub(super) fn tracing_typed_formats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_TYPED_FORMATS").is_some_and(|v| v != "0"))
+}
+
+pub(super) fn note_typed_format(format: Format, writable: bool, explicit: bool, size: u32) {
+    static COUNTS: std::sync::Mutex<Option<(u64, HashMap<String, (u64, u64)>)>> = std::sync::Mutex::new(None);
+    let mut guard = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, map) = guard.get_or_insert_with(|| (crate::frame::current(), HashMap::new()));
+    let key = format!("{format:?}/{}/{}", if writable { "uav" } else { "srv" }, if explicit { "dxgi" } else { "stride" });
+    let e = map.entry(key).or_default();
+    e.0 += 1;
+    e.1 += u64::from(size);
+    let frame = crate::frame::current();
+    if frame >= *last + 64 {
+        let mut all: Vec<_> = map.drain().collect();
+        all.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let total: u64 = all.iter().map(|(_, (n, _))| n).sum();
+        let top = all.iter().take(16).map(|(k, (n, bytes))| format!("{k}={n}(avg {}B)", bytes / n)).collect::<Vec<_>>().join(" ");
+        tracing::info!(frame, frames = frame - *last, total, distinct = all.len(), top, "BAREMETAL_TRACE_TYPED_FORMATS");
+        *last = frame;
+    }
+}
+
 fn note_unmapped(dxgi: u32, pc: u32) {
     if !tracing_formats() {
         return;
@@ -434,6 +525,38 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
     std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
 }
 
+/// A buffer view's image word with `BAREMETAL_TYPED_RAW`: [`raw_typed_word`] for a typed view
+/// read raw, else `None` (a buffer view's image word is 0).
+pub(super) fn raw_image_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> Option<u32> {
+    if !typed_raw_on() {
+        return None;
+    }
+    let (dxgi, stride, flags, writable) = buffer_format(view, |r| registered_buffer(resources, r).is_some())?;
+    let (format, _, explicit) = typed_buffer_format(dxgi, stride, flags, writable)?;
+    if !raw_allowed(format, explicit) {
+        return None;
+    }
+    raw_typed_word(view, resources, format, writable)
+}
+
+/// `BAREMETAL_TYPED_RAW_ONLY` (diagnostic): reads only some typed views raw, to find which break
+/// a picture: `dxgi` (explicit formats), `stride` (formats guessed from a structured stride),
+/// `c32` (32-bit components), `small` (8- and 16-bit components), joined with `-`. Unset: all.
+fn raw_allowed(format: Format, explicit: bool) -> bool {
+    static ONLY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let wide = raw_typed_class(format, true).is_some();
+    let Some(only) = ONLY.get_or_init(|| std::env::var("BAREMETAL_TYPED_RAW_ONLY").ok()).as_deref() else { return true };
+    // Joined with `-` (`dxgi-small`): all must hold.
+    only.split('-').all(|w| match w {
+        "dxgi" => explicit,
+        "stride" => !explicit,
+        "c32" => wide,
+        "small" => !wide,
+        _ => true,
+    })
+}
+
+
 /// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
 /// UAV's W range. Other descriptors write zero.
 pub(super) fn image_word<T, S: std::hash::BuildHasher>(
@@ -441,6 +564,9 @@ pub(super) fn image_word<T, S: std::hash::BuildHasher>(
     resources: &HashMap<usize, Res<T>, S>,
     dropped: impl FnOnce(usize) -> usize,
 ) -> u32 {
+    if let Some(word) = raw_image_word(view, resources) {
+        return word;
+    }
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
     match view {
         View::Shader(..) | View::Placed(false, ..) => match decode(view, resources) {
@@ -749,7 +875,106 @@ pub(super) fn typed_buffer<T, S: std::hash::BuildHasher>(
     resources: &HashMap<usize, Res<T>, S>,
 ) -> Option<(Format, bool, bool)> {
     let (dxgi, stride, flags, writable) = buffer_format(view, |r| registered_buffer(resources, r).is_some())?;
-    typed_buffer_format(dxgi, stride, flags, writable)
+    let typed = typed_buffer_format(dxgi, stride, flags, writable)?;
+    // Read raw by the shader (`BAREMETAL_TYPED_RAW`): a plain buffer entry, never promoted.
+    if typed_raw_on() && raw_allowed(typed.0, typed.2) && raw_typed_word(view, resources, typed.0, writable).is_some() {
+        return None;
+    }
+    Some(typed)
+}
+
+/// A typed buffer view's format, whether or not the host reads it raw (for diagnostics).
+pub(super) fn typed_format<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> Option<Format> {
+    let (dxgi, stride, flags, writable) = buffer_format(view, |r| registered_buffer(resources, r).is_some())?;
+    typed_buffer_format(dxgi, stride, flags, writable).map(|(format, ..)| format)
+}
+
+/// `BAREMETAL_TYPED_RAW` (U2): typed buffer views of simple formats stay raw entries, and the
+/// translator reads them raw from what [`raw_typed_word`] puts in the view's image word.
+pub(super) fn typed_raw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::TYPED_RAW))
+}
+
+/// The raw class of a typed buffer format: 32-bit components in any number read and written as
+/// bits, 8- and 16-bit unsigned and 16-bit float components only read (a raw store of less than
+/// a dword would need a read-modify-write). `None`: the view keeps its texture.
+pub(super) fn raw_typed_class(format: Format, writable: bool) -> Option<u32> {
+    use baremetal_shader::emit::{TYPED_CLASS_32, TYPED_CLASS_F16, TYPED_CLASS_U16, TYPED_CLASS_U8};
+    use Format::*;
+    match format {
+        R32Float | R32Uint | R32Sint | Rg32Float | Rg32Uint | Rg32Sint | Rgba32Float | Rgba32Uint | Rgba32Sint => Some(TYPED_CLASS_32),
+        _ if writable => None,
+        R16Uint | Rg16Uint | Rgba16Uint => Some(TYPED_CLASS_U16),
+        R8Uint | Rg8Uint | Rgba8Uint => Some(TYPED_CLASS_U8),
+        R16Float | Rg16Float | Rgba16Float => Some(TYPED_CLASS_F16),
+        _ => None,
+    }
+}
+
+/// The image word of a typed buffer view of `format` read raw ([`VIEW_TYPED_RAW`], its class and
+/// element count), when its class allows it and it starts on a dword (raw reads take dwords).
+///
+/// [`VIEW_TYPED_RAW`]: baremetal_shader::emit::VIEW_TYPED_RAW
+/// `BAREMETAL_TYPED_RAW` with `BAREMETAL_TEXBUF_WINDOW`: the bytes from its start a read-only
+/// typed view read raw reaches, `size` without the window. The window's shared texture (#23, gfx.rs
+/// `texbuf_window`) lets such a view read past its end, and a title mesh does: stopping at the
+/// view's end broke it as `TEXBUF_WINDOW=0` does. The host entry ([`super::host`]'s buffer paths)
+/// and the element count both take this size.
+pub(super) fn raw_entry_size(addr: u64, size: u32, element: u32) -> u32 {
+    static WINDOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*WINDOW.get_or_init(|| baremetal_core::switches::TEXBUF_WINDOW.on()) {
+        return size;
+    }
+    window_reach(addr, size, element)
+}
+
+/// [`raw_entry_size`]'s window: the view's window of 256 elements (a multiple of 16 bytes), widened
+/// to a power of two of elements that holds the view, as `texbuf_window` sizes the shared texture.
+/// The pool buffer's end bounds it where the entry is made (a wider range that does not resolve
+/// falls back to the view's own).
+fn window_reach(addr: u64, size: u32, element: u32) -> u32 {
+    let elem = u64::from(element.max(1));
+    let window = 256 * elem / 16 * 16;
+    if window == 0 || !(addr % window).is_multiple_of(elem) {
+        return size;
+    }
+    let skip = addr % window / elem;
+    let width = (skip + u64::from(size) / elem).next_power_of_two().max(window / elem).min(1 << 26);
+    (width.saturating_sub(skip) * elem).min(u64::from(u32::MAX)).max(u64::from(size)) as u32
+}
+
+/// `BAREMETAL_TYPED_RAW`: [`raw_entry_size`] for `view` if it is a read-only typed view read raw,
+/// else `size`.
+pub(super) fn raw_view_entry_size<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>, addr: u64, size: u32) -> u32 {
+    if !typed_raw_on() {
+        return size;
+    }
+    let Some((dxgi, stride, flags, false)) = buffer_format(view, |r| registered_buffer(resources, r).is_some()) else { return size };
+    let Some((format, _, explicit)) = typed_buffer_format(dxgi, stride, flags, false) else { return size };
+    if raw_typed_class(format, false).is_none() || !raw_allowed(format, explicit) || addr % 4 != 0 {
+        return size;
+    }
+    raw_entry_size(addr, size, format.block().1 as u32)
+}
+
+pub(super) fn raw_typed_word<T, S: std::hash::BuildHasher>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>, S>,
+    format: Format,
+    writable: bool,
+) -> Option<u32> {
+    use baremetal_shader::emit::{VIEW_TYPED_CLASS_SHIFT, VIEW_TYPED_COUNT_BITS, VIEW_TYPED_RAW};
+    let class = raw_typed_class(format, writable)?;
+    // shortcut: decodes the view a second time on top of its caller; only with the switch on.
+    let Some(Decoded::Buffer { addr, size }) = decode(view, resources) else { return None };
+    if addr == 0 || addr % 4 != 0 {
+        return None;
+    }
+    let element = format.block().1 as u32;
+    let reach = if writable { size } else { raw_entry_size(addr, size, element) };
+    let count = (reach / element.max(1)).min(VIEW_TYPED_COUNT_BITS);
+    Some(VIEW_TYPED_RAW | class << VIEW_TYPED_CLASS_SHIFT | count)
 }
 
 fn buffer_format(view: &View, buffer: impl Fn(usize) -> bool) -> Option<(u32, u32, u32, bool)> {
@@ -1491,8 +1716,53 @@ mod tests {
         );
     }
 
+    /// `BAREMETAL_TYPED_RAW`: the image word of a typed view read raw (class, element count), and
+    /// the views that keep their texture (packed or normalized formats, small writable elements,
+    /// views off a dword).
+    #[test]
+    fn typed_views_of_simple_formats_get_a_raw_image_word() {
+        use baremetal_shader::emit::{TYPED_CLASS_32, TYPED_CLASS_F16, TYPED_CLASS_U16, TYPED_CLASS_U8, VIEW_TYPED_CLASS_SHIFT as SHIFT, VIEW_TYPED_RAW as RAW};
+        let resources = Resources::from([(8, Res::Buffer(0x1000, 4096))]);
+        let srv = |fmt, stride, first: u32, count| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[4], d[6], d[7]) = (fmt, BUFFER, first, count, stride);
+            View::Shader(8, Some(d))
+        };
+        let uav = |fmt, stride, first: u32, count| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[2], d[4], d[5]) = (fmt, BUFFER, first, count, stride);
+            View::Unordered(8, 0, Some(d))
+        };
+        // Structured views typed by their stride: 32-bit components, read and written.
+        assert_eq!(super::raw_typed_word(&srv(0, 16, 0, 8), &resources, Format::Rgba32Float, false), Some(RAW | TYPED_CLASS_32 << SHIFT | 8));
+        // With the window: on to the end of the view's 256-element window, or a power of two past it.
+        assert_eq!(super::window_reach(0x1000, 8 * 16, 16), 256 * 16);
+        assert_eq!(super::window_reach(0x1040, 8 * 16, 16), 252 * 16);
+        assert_eq!(super::window_reach(0x1000, 300 * 4, 4), 512 * 4);
+        assert_eq!(super::window_reach(0x1002, 8, 4), 8, "a view off its element keeps its size");
+        assert_eq!(super::raw_typed_word(&uav(0, 4, 3, 20), &resources, Format::R32Float, true), Some(RAW | TYPED_CLASS_32 << SHIFT | 20));
+        // Small elements only read; packed and normalized formats never.
+        assert_eq!(super::raw_typed_class(Format::R16Uint, false), Some(TYPED_CLASS_U16));
+        assert_eq!(super::raw_typed_class(Format::Rgba8Uint, false), Some(TYPED_CLASS_U8));
+        assert_eq!(super::raw_typed_class(Format::Rgba16Float, false), Some(TYPED_CLASS_F16));
+        assert_eq!(super::raw_typed_class(Format::R16Uint, true), None);
+        assert_eq!(super::raw_typed_class(Format::Rgba8Unorm, false), None);
+        assert_eq!(super::raw_typed_class(Format::Rgb10a2Unorm, false), None);
+        assert_eq!(super::raw_typed_class(Format::R16Sint, false), None);
+        // A view that starts off a dword keeps its texture: raw reads take dwords.
+        let off = srv(57, 0, 1, 8);
+        let Some(Decoded::Buffer { addr, .. }) = decode(&off, &resources) else { panic!("not a buffer") };
+        assert_eq!(addr % 4, 2, "R16_UINT view at element 1");
+        assert_eq!(super::raw_typed_word(&off, &resources, Format::R16Uint, false), None);
+    }
+
     #[test]
     fn typed_and_structured_buffer_views_carry_texture_buffer_formats() {
+        // shortcut: checks the texture-view path, which `BAREMETAL_TYPED_RAW` replaces for these
+        // views; the raw path runs in the typed_views_* and formatted_* store tests.
+        if crate::native::descriptors::typed_raw_on() {
+            return;
+        }
         let resources = Resources::from([(8, Res::Buffer(0x1000, 4096))]);
         let srv = |fmt, stride, flags| {
             let mut d = [0u32; 10];

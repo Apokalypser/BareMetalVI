@@ -300,8 +300,9 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
-    VIEW_WRITES_BYTES,
+    VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_RECORDS, VIEW_GENERATIONS, VIEW_RECORD_TAG, VIEW_NULL_INDEX, VIEW_BASE, VIEW_WRITE_BITS, VIEW_WRITES,
+    VIEW_WRITES_BYTES, VIEW_TYPED_RAW, VIEW_TYPED_CLASS_SHIFT, VIEW_TYPED_COUNT_BITS, TYPED_CLASS_32,
+    TYPED_CLASS_U16, TYPED_CLASS_U8, TYPED_CLASS_F16,
 };
 
 /// The loop limit without an override: 2^14.
@@ -522,11 +523,24 @@ impl BarrierFence {
     }
 }
 
+/// M3b.4 diagnosis (`Options::view_lookup` bit): a lookup does its reads but keeps the slot's
+/// own index, to tell a slower shader from a wrong index.
+pub const VIEW_LOOKUP_SLOW_ONLY: u8 = 0x80;
+/// M3b.4 diagnosis: a lookup binds its two tables but reads nothing, the slot kept.
+pub const VIEW_LOOKUP_BIND_ONLY: u8 = 0x40;
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
     /// Use the native heap's W range metadata for 3D unordered views.
     pub volume_uav_range: bool,
+    /// Typed buffer accesses read and write raw where the view-stride table's image word says
+    /// so ([`VIEW_TYPED_RAW`]), else as before (`BAREMETAL_TYPED_RAW`).
+    pub typed_raw: bool,
+    /// M3b (`BAREMETAL_VIEW_LOOKUP`): resource-heap descriptors index the host's view table by
+    /// the view the slot's record names ([`VIEW_RECORDS`], [`VIEW_GENERATIONS`]), not by slot.
+    /// Bits 1, 2, 4: the sites; [`VIEW_LOOKUP_SLOW_ONLY`]: the reads only, the slot kept.
+    pub view_lookup: u8,
     /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
     pub lds_bounds: bool,
     /// Let thread zero run recognized constant LDS initializers independently of EXEC.
@@ -1234,6 +1248,8 @@ fn emit_fast(
         wave32_host: options.wave32_host,
         zero_copy_memory: options.zero_copy_memory,
         volume_uav_range: options.volume_uav_range,
+        typed_raw: options.typed_raw,
+        view_lookup: options.view_lookup,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
@@ -2668,6 +2684,8 @@ mod tests {
             wave32_host: false,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,

@@ -151,8 +151,8 @@ fn pass(m: &Metal, n: u64, output: &Rc<Texture>) -> UpscalePass<Rc<Texture>> {
     ];
     UpscalePass {
         color: rendered(m, j),
-        depth: texture(m, Format::R32Float, IN, &vec![0; IN[0] * IN[1] * 4]),
-        motion: texture(m, Format::Rg16Float, IN, &vec![0; IN[0] * IN[1] * 4]),
+        depth: Some(texture(m, Format::R32Float, IN, &vec![0; IN[0] * IN[1] * 4])),
+        motion: Some(texture(m, Format::Rg16Float, IN, &vec![0; IN[0] * IN[1] * 4])),
         output: output.clone(),
         jitter: j,
         reset: n == 0,

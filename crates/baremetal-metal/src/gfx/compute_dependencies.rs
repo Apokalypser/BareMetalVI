@@ -58,7 +58,17 @@ impl PoolRanges {
         if len == 0 {
             return None;
         }
-        let pools = self.0.get()?.borrow();
+        let cell = self.0.get()?;
+        let guard;
+        let pools = if super::encode_worker() {
+            crate::frame_time::count(crate::frame_time::Metric::WorkerPoolRange, 1);
+            // SAFETY: pools change only on the submit thread, which waits while threads encode
+            // side by side; a guarded borrow would write its count from several threads.
+            unsafe { cell.try_borrow_unguarded() }.ok()?
+        } else {
+            guard = cell.borrow();
+            &*guard
+        };
         let (&base, &(end, backing)) = pools.range(..=gpu).next_back()?;
         if gpu.checked_add(len)? > end {
             return None;

@@ -27,6 +27,8 @@ super::switches! {
         "Allows an explicit Series X request on Macs with less than 24 GB of physical memory when set to 1 (#8)";
     APP_ICON: String = "saved launcher icon", App, Stable, Value,
         "Scripts: ICNS file the staged app bundle uses; empty uses the default icon for that run";
+    APU_ASYNC: Bool = "off", App, Experimental, Set,
+        "Audio decoder: a worker thread per connection decodes queued Opus packets, not the title thread that queues them";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
@@ -35,12 +37,22 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
+    LIFT_LD128_PAIR: Bool = "off", App, Experimental, Set,
+        "Lift input: aligned 128-bit shared loads as two acquire loads instead of a load and a full load barrier under RT_TSO";
+    LIFT_LEAN_SPILL: Bool = "off", App, Experimental, Set,
+        "Lift input: lifted functions spill and reload only the registers they name, not all of them, around calls and returns";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
+    LIFT_ST128_PAIR: Bool = "off", App, Experimental, Set,
+        "Lift input: aligned 128-bit shared stores as two release stores instead of a full barrier under RT_TSO";
+    LIFT_X128_VEC: Bool = "off", App, Experimental, Set,
+        "Lift input: keep 128-bit vector locals in SIMD registers instead of general-register pairs (bit copies only)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    NATIVE_MEMORY_FUNCTIONS: Bool = "off", App, Experimental, Set,
+        "Imports: memcpy, memmove and memset of the vcruntime140.dll a title ships are the host ones, not the lifted ones";
     NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
@@ -424,6 +436,8 @@ super::switches! {
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
+    TRACE_BAKE_PREP: Bool = "off", Gpu, Diagnostic, Set,
+        "Scans each list at Close and again at submit; logs how often the bake scan's heap indices changed";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
@@ -566,6 +580,10 @@ super::switches! {
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
+    FENCES_BEFORE_PUMP: Bool = "off", Metal, Experimental, Set,
+        "Raises the title's finished fences before held work is pumped, not only after it";
+    FENCE_EXPRESS: Bool = "off", Metal, Experimental, Set,
+        "Raises the title's fence values from the timer thread while another thread holds the title lock";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
@@ -584,10 +602,16 @@ super::switches! {
         "Turns off the on-disk Metal binary pipeline archive; the plain library cache still works";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
+    PASS_BUFFER_RECYCLE: Bool = "off", Metal, Experimental, Set,
+        "Gives gate buffers and gate tables of finished command buffers out again instead of making new ones";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    VIEW_LOOKUP: Bool = "off", Gpu, Experimental, Set,
+        "M3b: shaders read a slot's view record and index the view table (not usable before M3b.3 binds t253/t254)";
+    TYPED_RAW: Bool = "off", Gpu, Experimental, Set,
+        "Typed buffer views of simple formats are read as raw buffers in the shader, without a texture view (U2)";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,

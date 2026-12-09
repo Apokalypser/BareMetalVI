@@ -44,13 +44,13 @@ fn pass_with(m: &Metal, depth: [usize; 2], infinite: usize) -> UpscalePass<Rc<Te
     }
     UpscalePass {
         color: texture(m, Format::Rgba16Float, IN, &colour),
-        depth: texture(
+        depth: Some(texture(
             m,
             Format::R32Float,
             depth,
             &vec![0; depth[0] * depth[1] * 4],
-        ),
-        motion: texture(m, Format::Rg16Float, IN, &vec![0; IN[0] * IN[1] * 4]),
+        )),
+        motion: Some(texture(m, Format::Rg16Float, IN, &vec![0; IN[0] * IN[1] * 4])),
         output: texture(
             m,
             Format::R32Uint,
@@ -206,8 +206,8 @@ fn the_titles_jitter_builds_up_the_detail() {
             .collect();
         let pass = UpscalePass {
             color: texture(&m, Format::Rgba16Float, [iw, ih], &colour),
-            depth: depth.clone(),
-            motion: motion.clone(),
+            depth: Some(depth.clone()),
+            motion: Some(motion.clone()),
             output: output.clone(),
             jitter: j,
             reset: n == 0,

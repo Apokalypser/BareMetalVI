@@ -23,6 +23,23 @@ macro_rules! env_set {
     }};
 }
 
+/// Diagnostic (`BAREMETAL_TRACE_HOLD`): addresses a queue head was held on; fills over them have their
+/// path through the submit pipeline logged ("hold: … fill" lines). Called only with that trace on.
+static WATCHED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn watch_address(address: u64) {
+    let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if w.len() < 64 && !w.contains(&address) {
+        w.push(address);
+    }
+}
+
+/// Whether a fill of `len` bytes at `dst` covers a watched address.
+pub(crate) fn watched_fill(dst: u64, len: u64) -> bool {
+    let end = dst.saturating_add(len);
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&a| dst <= a && a < end)
+}
+
 /// Whether the pass trace's window is open (`BAREMETAL_TRACE_PASSES`, see `glue::pass_present`):
 /// false unless that variable is set, so every pass-trace line costs one relaxed load otherwise.
 static PASS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -58,6 +75,8 @@ pub(crate) mod glue;
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
 mod present_dump;
+#[cfg(target_os = "macos")]
+mod phase;
 #[cfg(target_os = "macos")]
 mod metalfx;
 pub mod prep_error;

@@ -142,6 +142,27 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result
     }
 }
 
+/// `BAREMETAL_HIDE_FILES`: whether the title's path names a file listed there (by its last path
+/// component, case ignored). Read once. Diagnostic, for measurement runs only.
+fn hidden(path: &str) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        std::env::var("BAREMETAL_HIDE_FILES")
+            .map(|v| v.split(',').map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+    names.iter().any(|n| *n == file)
+}
+
+#[test]
+fn hidden_matches_the_last_component_only() {
+    let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_ascii_lowercase();
+    assert_eq!(file("G:\\movies.rpf"), "movies.rpf");
+    assert_eq!(file("G:/a/MOVIES.RPF"), "movies.rpf");
+    assert_eq!(file("movies.rpf"), "movies.rpf");
+}
+
 // The factory.
 
 type Factory = *const Object;
@@ -156,6 +177,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
+    if hidden(&name) {
+        tracing::info!(path = name, "dstorage: file hidden (BAREMETAL_HIDE_FILES)");
+        return from_win32(&std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
     let file = match open_for_reading(path, &name) {
         Ok(file) => file,
         Err(error) => {

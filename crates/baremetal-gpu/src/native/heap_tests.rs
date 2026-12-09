@@ -1343,6 +1343,11 @@ fn a_texture_entry_never_written_or_null_has_size_0() {
 /// through the same heap entry that `buffer_store_dwordx4` writes (`#255`).
 #[test]
 fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
+    // shortcut: checks the texture-view path, which `BAREMETAL_TYPED_RAW` replaces for these
+    // views; the raw path runs in the typed_views_* and formatted_* store tests.
+    if crate::native::descriptors::typed_raw_on() {
+        return;
+    }
     use crate::native::list::Binding;
     // Table at s4: entry 0 (dwords 0..4) is the tested UAV, entry 1 (dwords 4..8) is a raw output UAV.
     // Lane 0 stores `[v1..v4]` to element 1 of entry 0 with `buffer_store_format_xyzw ... idxen`,
@@ -1830,6 +1835,26 @@ fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
     f.put(0x2_0010, &elem1);
     f.put(0x2_1000, &[0xCAFE_BABEu32; 8]);
 
+    // `BAREMETAL_TYPED_RAW`: the SRV stays a raw entry, which the shader reads raw whatever the
+    // scan flags say: element 1 and the view's 8 records (from the image word), no texture view.
+    // The texture-view steps below don't apply.
+    if crate::native::descriptors::typed_raw_on() {
+        let mut srv_desc = [0u32; 16];
+        (srv_desc[0], srv_desc[1], srv_desc[6]) = (2, 1, 8); // RGBA32_FLOAT, BUFFER, 8 elements
+        [srv_desc[10], srv_desc[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv_desc, start);
+        assert!(t.host.mirror(start).unwrap());
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso_srv_wrong);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.host.typed_views(), 0);
+        assert_eq!(f.get(0x2_1000, 5), [elem1[0], elem1[1], elem1[2], elem1[3], 8]);
+        let _ = (&pso_srv_right, &pso_uav_wrong);
+        return;
+    }
     // 1. Fresh SRV slot (`mirror()` wrote `[gpu, 0, size]`): wrong scan reads zeros, no crash.
     let mut srv_desc = [0u32; 16];
     (srv_desc[0], srv_desc[1], srv_desc[6]) = (2, 1, 8); // RGBA32_FLOAT, BUFFER, 8 elements

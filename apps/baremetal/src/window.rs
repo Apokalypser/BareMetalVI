@@ -750,6 +750,9 @@ struct FrameSample {
     /// Unavailable until the game has issued its first present.
     fps: Option<f64>,
     worst_ms: f64,
+    /// Frames presented so far, and seconds since the first sample: for naming frames to dump.
+    frames: u64,
+    secs: u64,
 }
 
 impl FrameSample {
@@ -765,6 +768,7 @@ impl FrameSample {
 #[derive(Default)]
 struct FrameStats {
     since: Option<(std::time::Instant, u64)>,
+    start: Option<std::time::Instant>,
 }
 
 impl FrameStats {
@@ -774,9 +778,10 @@ impl FrameStats {
             return None;
         }
         let (frames, worst_ms) = read();
+        let secs = now.duration_since(*self.start.get_or_insert(now)).as_secs();
         let (then, before) = self.since.replace((now, frames))?;
         let fps = (frames > 0).then(|| (frames - before) as f64 / now.duration_since(then).as_secs_f64());
-        Some(FrameSample { fps, worst_ms })
+        Some(FrameSample { fps, worst_ms, frames, secs })
     }
 }
 
@@ -837,6 +842,10 @@ fn title_text_for(
     let activity = prewarm
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
+    let activity = match frame {
+        Some(f) if prewarm.is_none() && f.frames > 0 => format!("frame {} · {} s · {activity}", f.frames, f.secs),
+        _ => activity,
+    };
     let branch_suffix = if branch == "main" { String::new() } else { format!(" ({branch})") };
     let gpu_memory = if prewarm.is_some() {
         String::new()
@@ -1307,7 +1316,7 @@ mod tests {
     #[test]
     fn title_shows_build_console_and_live_stats() {
         use baremetal_hle::console::Console;
-        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0, frames: 0, secs: 0 };
         let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
         let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, Some(&frame), &host, None);
         assert_eq!(title.split(" | ").nth(1), Some("41d6563"));
@@ -1319,10 +1328,13 @@ mod tests {
             title_text_for("baremetal", "unknown", "detached", Console::SeriesX, None, &HostStats::UNAVAILABLE, None),
             "baremetal | unknown (detached) | Series X | — fps | — avg / — worst | Mem — (GPU —) | CPU — / GPU —"
         );
+        let counted = FrameSample { frames: 3300, secs: 110, ..frame };
+        let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, Some(&counted), &host, None);
+        assert_eq!(title.split(" | ").nth(3), Some("frame 3300 · 110 s · 30.0 fps"));
         let missing_gpu = HostStats { footprint_gb: 12.3, ..HostStats::UNAVAILABLE };
         let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, None, &missing_gpu, None);
         assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB (GPU —)"));
-        let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0 };
+        let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0, frames: 0, secs: 0 };
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
             "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
@@ -1332,7 +1344,7 @@ mod tests {
     #[test]
     fn title_replaces_fps_with_prewarm_progress() {
         use baremetal_hle::console::Console;
-        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0, frames: 0, secs: 0 };
         let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, ..HostStats::UNAVAILABLE };
         for progress in ["Preparing shaders: 1 / 4", "Compiling compute pipelines: 1 / 2"] {
             let title = title_text_for(

@@ -56,6 +56,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && !matches!(kind, Quick::General) {
                 let n = self.quick_run_prefix(heap, entries, views, deps);
+                // M3b: this batch path writes buffer entries past mirror_quick, so pin them here.
+                #[cfg(target_os = "macos")]
+                for &(index, record, kind) in &entries[..n] {
+                    if matches!(kind, Quick::Buffer { .. }) { self.m3b_pin(heap, index, record, false); }
+                }
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -121,7 +126,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     pages.write_at(8 * index, &address);
                 }
                 if let Some(pages) = &*strides {
-                    Self::write_stride_words(pages, index, stride, 0);
+                    let image = match kind { Quick::Buffer { image, .. } => image, _ => 0 };
+                    Self::write_stride_words(pages, index, stride, image);
                 }
             }
         };

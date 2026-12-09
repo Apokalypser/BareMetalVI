@@ -374,6 +374,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) back: super::textures::Back<B>,
     /// Keys of textures realized but not yet uploaded once.
     pub(super) unloaded: HashSet<usize>,
+    /// Movie planes read while still being written: read again at every submission until a whole
+    /// read finds them unchanged (`Title::begin_sync_apply`). shortcut: a key released meanwhile
+    /// stays until reused; a few words per movie.
+    pub(super) settling: HashSet<usize>,
     /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
     pub(super) barrier_owned: HashSet<usize>,
     /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
@@ -396,6 +400,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     #[cfg(target_os = "macos")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
+    /// The held-segment workers' scans (`BAREMETAL_BAKE_PAR`).
+    pub(super) held_par_scratch: Vec<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
     #[cfg(target_os = "macos")]
     pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
@@ -452,6 +458,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) retired_epoch: u64,
     pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     pub(super) pending_epochs: PendingEpochs<B::Fence>,
+    /// P5 (`BAREMETAL_VALUE_AHEAD`): fills on the GPU that waits may count as written.
+    pub(super) ahead: std::cell::RefCell<Ahead<B>>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
     /// GPU copy named a level it would have been made without ([`Self::full_levels`]).
     pub(super) full: HashSet<usize>,
@@ -582,6 +590,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             budget: Default::default(),
             back,
             unloaded: Default::default(),
+            settling: Default::default(),
             barrier_owned: Default::default(),
             barrier_mapped: Default::default(),
             sync_serial: 0,
@@ -597,6 +606,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             bake_scan_scratch: None,
             #[cfg(target_os = "macos")]
             held_scan_scratch: None,
+            held_par_scratch: Vec::new(),
             held_reval_scratch: Default::default(),
             #[cfg(target_os = "macos")]
             held_scanned: Default::default(),
@@ -632,6 +642,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch: 0,
             queue_fences: Default::default(),
             pending_epochs: VecDeque::new(),
+            ahead: Default::default(),
             full: Default::default(),
             heap_read: Default::default(),
             alias_copies: Default::default(),
@@ -753,6 +764,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own
     /// copy of the value (read from memory) is raised to.
+    /// The title's fences by key (`BAREMETAL_FENCE_EXPRESS` keeps clones made under the lock).
+    pub(crate) fn fences_by_key(&self) -> impl Iterator<Item = (usize, &Rc<B::Fence>)> {
+        self.fences.iter().map(|(k, f)| (*k, f))
+    }
+
     pub fn completed(&mut self) -> Vec<(usize, u64)> {
         let values: Vec<(usize, u64)> = self
             .fences
@@ -841,6 +857,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
+            if env_set!("BAREMETAL_TRACE_HOLD") {
+                for c in &list.cmds {
+                    if let super::list::Cmd::Fill { dst, len, .. } = c
+                        && super::watched_fill(*dst, *len as u64)
+                    {
+                        tracing::info!("hold: pushed fill {dst:#x} on queue {queue:#x}, own waits {}", waits.len());
+                    }
+                }
+            }
             self.held.push(queue, Item::Segment(Rc::new(list), waits));
         }
         // After the lists: what they wrote into objects that placed views of other formats read.
@@ -1060,10 +1085,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            ahead,
             ..
         } = self;
         let memory = host.memory();
-        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let ahead: &std::cell::RefCell<Ahead<B>> = ahead;
+        let ahead_on = value_ahead();
+        if ahead_on {
+            ahead.borrow_mut().prune(&host.backend);
+        }
+        let read = |address: u64, bytes: u8| {
+            let memory_value = read_title(&memory, address, bytes);
+            if !ahead_on {
+                return memory_value;
+            }
+            let found = ahead.borrow().leaves(address, bytes, memory_value.unwrap_or(0));
+            match found {
+                Some((value, producers)) => {
+                    let mut a = ahead.borrow_mut();
+                    for producer in producers {
+                        if !a.used.contains(&producer) {
+                            a.used.push(producer);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    baremetal_metal::frame_time::count(Metric::ValueAheadUsed, 1);
+                    Some(value)
+                }
+                None => memory_value,
+            }
+        };
         let fence_of =
             |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>, unmade: &Unmade| {
                 wait_fence(&host.backend, waiting, unmade, token)
@@ -1141,8 +1192,40 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            match host.execute(&q, &refs, &[], &signals) {
+            // P5: wait on the GPU for the producers whose fills met a wait; signal ours if we fill.
+            let (ahead_waits, ahead_sig) = if ahead_on {
+                let has_fill = refs.iter().any(|l| l.cmds.iter().any(|c| matches!(c, super::list::Cmd::Fill { .. })));
+                ahead.borrow_mut().before_run(&host.backend, queue, has_fill)
+            } else {
+                (Vec::new(), None)
+            };
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(Metric::ValueAheadWaits, ahead_waits.len() as u64);
+            let wait_refs: Vec<(&Rc<B::Fence>, u64)> = ahead_waits.iter().map(|(f, v)| (f, *v)).collect();
+            if let Some((f, v)) = &ahead_sig {
+                signals.push((&**f, *v));
+            }
+            let watched: Vec<u64> = if env_set!("BAREMETAL_TRACE_HOLD") {
+                refs.iter().flat_map(|l| l.cmds.iter()).filter_map(|c| match c {
+                    super::list::Cmd::Fill { dst, len, .. } if super::watched_fill(*dst, *len as u64) => Some(*dst),
+                    _ => None,
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            for dst in &watched {
+                tracing::info!("hold: run starts fill {dst:#x} on queue {queue:#x}");
+            }
+            let result = execute_split(host, &q, &refs, &wait_refs, &signals);
+            host.keep_for_encode(lists.clone());
+            for dst in &watched {
+                tracing::info!("hold: run sent fill {dst:#x}");
+            }
+            match result {
                 Ok(()) => {
+                    if let Some((_, order)) = &ahead_sig {
+                        ahead.borrow_mut().note_fills(&refs, queue, *order);
+                    }
                     back.submitted(host, textures, ours);
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
@@ -1179,6 +1262,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     host.take_written();
                     stats.refused += 1;
                     tracing::warn!(error = %e, "a piece of title work was refused");
+                    // Its fills were not noted; the fence must still reach its value for later waits.
+                    if let Some((f, v)) = &ahead_sig {
+                        host.backend.signal(f, *v);
+                    }
                     if let Some((f, v)) = &epoch_sig {
                         host.backend.signal(f, *v);
                     }
@@ -1196,7 +1283,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Some(QueuedAction::Present(queue, surface, planes)) => {
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
                     match host.backend.try_present(queue, surface, &planes) {
-                        Ok(false) => return false,
+                        Ok(false) => {
+                            #[cfg(target_os = "macos")]
+                            baremetal_metal::frame_time::count(Metric::PresentHeld, 1);
+                            return false;
+                        }
                         Ok(true) => {}
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                     }
@@ -1214,9 +1305,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
+        // P5 diagnostics: was a fill touching the wait already on the GPU when the head was first held?
+        #[cfg(target_os = "macos")]
+        if ahead_on && baremetal_metal::frame_time::enabled() {
+            let mut a = ahead.borrow_mut();
+            for (_, kind) in &done.held {
+                if let HoldKind::Value(waits) = kind {
+                    let pending = waits.iter().any(|w| a.leaves(w.address, w.bytes, 0).is_some());
+                    baremetal_metal::frame_time::count(if pending { Metric::ValueAheadHeldPending } else { Metric::ValueAheadHeldNoFill }, 1);
+                    if !pending && a.late.len() < 256 {
+                        let now = std::time::Instant::now();
+                        a.late.extend(waits.iter().map(|w| (w.address, now)));
+                    }
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         for (_, kind, held_for) in &done.released {
             use baremetal_metal::frame_time::{Wait, waited};
+            if let HoldKind::Value(waits) = kind && baremetal_metal::frame_time::enabled() {
+                use baremetal_metal::frame_time::{count, Metric};
+                let ns = held_for.as_nanos() as u64;
+                if waits.iter().any(|w| super::host::p41_gpu_written(w.address)) {
+                    count(Metric::HeldValueGpu, 1);
+                    count(Metric::HeldValueGpuMs, ns);
+                } else {
+                    count(Metric::HeldValueCpu, 1);
+                    count(Metric::HeldValueCpuMs, ns);
+                }
+                if ns > 2_000_000 { count(Metric::HeldValueLong, 1); }
+            }
             let kind = match kind {
                 HoldKind::Value(_) => Wait::HeldValue,
                 HoldKind::Fence { .. } => Wait::HeldFence,
@@ -1231,6 +1349,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             for (queue, kind) in done.held.iter().filter(|(_, k)| !matches!(k, HoldKind::Action { .. })) {
                 let what = hold_text(kind, &read, &|t| fence_of(t, waiting, unmade));
                 tracing::info!("hold: queue {queue:#x} held on {what}");
+                if let HoldKind::Value(waits) = kind {
+                    waits.iter().for_each(|w| super::watch_address(w.address));
+                }
             }
             for (queue, kind, held_for) in &done.released {
                 if matches!(kind, HoldKind::Action { .. }) && *held_for < TRACE_ACTION_HOLD {
@@ -1342,8 +1463,197 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 }
 
+/// P8 (`BAREMETAL_SPLIT_CMDS=N`): the least commands a chunk of a piece has; 0 = no split.
+fn split_cmds() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("BAREMETAL_SPLIT_CMDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// P8: `host.execute` of a piece, in chunks of whole lists of at least `split_cmds()` commands.
+fn execute_split<B: PresentBackend + super::host::DescriptorBackend>(
+    host: &NativeHost<B>,
+    q: &B::Queue,
+    refs: &[&NativeList<B>],
+    waits: &[(&Rc<B::Fence>, u64)],
+    signals: &[(&B::Fence, u64)],
+) -> Result<(), String> {
+    let per = split_cmds();
+    #[cfg(target_os = "macos")]
+    if baremetal_metal::frame_time::enabled() && !refs.is_empty() {
+        use baremetal_metal::frame_time::{count, Metric as M};
+        count(M::SplitPieces, 1);
+        count(M::SplitLists, refs.len() as u64);
+        count(M::SplitCmds, refs.iter().map(|l| l.cmds.len() as u64).sum());
+    }
+    if per == 0 || refs.len() < 2 {
+        return host.execute(q, refs, waits, signals);
+    }
+    let mut chunks = Vec::new();
+    let (mut from, mut acc) = (0, 0);
+    for (i, l) in refs.iter().enumerate() {
+        acc += l.cmds.len();
+        if acc >= per && i + 1 < refs.len() {
+            chunks.push(from..i + 1);
+            from = i + 1;
+            acc = 0;
+        }
+    }
+    if chunks.is_empty() {
+        return host.execute(q, refs, waits, signals);
+    }
+    chunks.push(from..refs.len());
+    #[cfg(target_os = "macos")]
+    {
+        use baremetal_metal::frame_time::{count, Metric as M};
+        count(M::SplitChunked, 1);
+        count(M::SplitChunks, chunks.len() as u64);
+    }
+    let last = chunks.len() - 1;
+    for (i, r) in chunks.into_iter().enumerate() {
+        let s: &[(&B::Fence, u64)] = if i == last { signals } else { &[] };
+        let done = host.execute(q, &refs[r], waits, s);
+        if i == last {
+            return done;
+        }
+        if let Err(e) = done {
+            tracing::warn!(error = %e, chunk = i, "a chunk of a split piece of title work was refused");
+        }
+    }
+    unreachable!("the last chunk returns")
+}
+
 /// The value a wait tests: from the pool when the address lies in one, else read from the
 /// process's own memory (which may fault-free fail: the read is checked by the kernel).
+/// `BAREMETAL_VALUE_AHEAD=1` (P5): waits may be met by fills already on the GPU.
+fn value_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_VALUE_AHEAD").as_deref() == Ok("1"))
+}
+
+/// P5: fills sent to the GPU and not yet finished, and each queue's fence their pieces signal.
+pub(super) struct Ahead<B: GraphicsBackend> {
+    /// (start, end, byte, producing queue, its fence value), in send order.
+    fills: Vec<(u64, u64, u8, usize, u64)>,
+    fences: HashMap<usize, (Rc<B::Fence>, u64)>,
+    /// Producers (queue, fence value) whose fills met a wait and that have not finished.
+    used: Vec<(usize, u64)>,
+    /// p44: addresses of holds that had no fill on the GPU, and when they were held.
+    late: Vec<(u64, std::time::Instant)>,
+}
+
+impl<B: GraphicsBackend> Default for Ahead<B> {
+    fn default() -> Self {
+        Self { fills: Vec::new(), fences: HashMap::default(), used: Vec::new(), late: Vec::new() }
+    }
+}
+
+impl<B: GraphicsBackend> Ahead<B> {
+    fn done(&self, backend: &B, (queue, value): (usize, u64)) -> bool {
+        self.fences.get(&queue).is_none_or(|(f, _)| backend.completed(f) >= value)
+    }
+
+    /// Forgets what the GPU finished: memory holds it now.
+    fn prune(&mut self, backend: &B) {
+        let mut fills = std::mem::take(&mut self.fills);
+        fills.retain(|f| !self.done(backend, (f.3, f.4)));
+        self.fills = fills;
+        let mut used = std::mem::take(&mut self.used);
+        used.retain(|&p| !self.done(backend, p));
+        self.used = used;
+    }
+
+    /// The value `bytes` at `address` will hold once the noted fills ran, and its producer: the last
+    /// noted fill touching those bytes decides, and only if it covers them all.
+    fn leaves(&self, address: u64, bytes: u8, memory: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+        fills_leave(&self.fills, address, bytes, memory)
+    }
+
+    /// The GPU waits for a piece about to run on `queue`, and the signal it gives if it fills.
+    fn before_run(&mut self, backend: &B, queue: usize, has_fill: bool) -> (Vec<(Rc<B::Fence>, u64)>, Option<(Rc<B::Fence>, u64)>) {
+        let waits = self
+            .used
+            .iter()
+            .filter(|&&p| !self.done(backend, p))
+            .filter_map(|&(q, v)| self.fences.get(&q).map(|(f, _)| (f.clone(), v)))
+            .collect();
+        let sig = if has_fill {
+            let entry = match self.fences.entry(queue) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                std::collections::hash_map::Entry::Vacant(e) => backend.create_fence(0).ok().map(|f| e.insert((Rc::new(f), 0))),
+            };
+            entry.map(|(f, v)| {
+                *v += 1;
+                (f.clone(), *v)
+            })
+        } else {
+            None
+        };
+        (waits, sig)
+    }
+
+    fn note_fills(&mut self, lists: &[&NativeList<B>], queue: usize, order: u64) {
+        for l in lists {
+            for c in &l.cmds {
+                if let super::list::Cmd::Fill { dst, len, value } = c {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let end = dst.saturating_add(*len as u64);
+                        self.late.retain(|&(address, at)| {
+                            if *dst <= address && address < end {
+                                if env_set!("BAREMETAL_TRACE_HOLD") {
+                                    tracing::info!("hold: late fill {address:#x} sent on queue {queue} after {:?}", at.elapsed());
+                                }
+                                baremetal_metal::frame_time::count(Metric::ValueAheadLate, 1);
+                                baremetal_metal::frame_time::count(Metric::ValueAheadLateMs, at.elapsed().as_nanos() as u64);
+                                false
+                            } else if at.elapsed().as_secs() >= 1 {
+                                baremetal_metal::frame_time::count(Metric::ValueAheadLateLost, 1);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    self.fills.push((*dst, dst.saturating_add(*len as u64), *value, queue, order));
+                    #[cfg(target_os = "macos")]
+                    baremetal_metal::frame_time::count(Metric::ValueAheadFills, 1);
+                }
+            }
+        }
+    }
+}
+
+/// [`Ahead::leaves`] over `fills` (start, end, byte, queue, fence value), in send order: `memory`'s
+/// bytes at `address` with every noted fill laid over them in order (the last write of each byte
+/// wins), and the producers of the fills that touched them; `None` when none did.
+fn fills_leave(fills: &[(u64, u64, u8, usize, u64)], address: u64, bytes: u8, memory: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    let n = u64::from(bytes.min(8));
+    let end = address.checked_add(n)?;
+    let mut v = memory.to_le_bytes();
+    let mut producers = Vec::new();
+    for f in fills.iter().filter(|f| f.0 < end && address < f.1) {
+        for b in f.0.max(address)..f.1.min(end) {
+            v[(b - address) as usize] = f.2;
+        }
+        producers.push((f.3, f.4));
+    }
+    if producers.is_empty() {
+        return None;
+    }
+    v[n as usize..].fill(0);
+    Some((u64::from_le_bytes(v), producers))
+}
+
+#[cfg(test)]
+#[test]
+fn fills_leave_lays_fills_over_memory() {
+    let fills = [(0x100, 0x110, 0x01, 1, 1), (0x108, 0x110, 0x02, 2, 1)];
+    assert_eq!(fills_leave(&fills, 0x100, 4, 0).map(|r| r.0), Some(0x0101_0101));
+    assert_eq!(fills_leave(&fills, 0x104, 8, 0).map(|r| r.0), Some(0x0202_0202_0101_0101));
+    assert_eq!(fills_leave(&fills, 0x10c, 8, 0xffff_ffff_ffff_ffff).map(|r| r.0), Some(0xffff_ffff_0202_0202));
+    assert_eq!(fills_leave(&fills, 0x200, 4, 7), None);
+}
+
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
     let at = match memory.resolve(address, n as u64) {

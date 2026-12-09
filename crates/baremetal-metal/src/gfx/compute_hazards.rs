@@ -173,6 +173,66 @@ impl Wave {
     }
 }
 
+/// `BAREMETAL_INDIRECT_OVERLAP=1` (P6): no automatic barrier between back-to-back indirect dispatches.
+fn indirect_overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_INDIRECT_OVERLAP").as_deref() == Ok("1"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SamePipeRaw {
+    Off,
+    Partial,
+    Raw,
+    PartialCount,
+    RawCount,
+}
+
+/// `BAREMETAL_SAME_PIPE_RAW`: `partial`, `raw`, `partial-count`, `raw-count`; anything else off.
+/// An `any-` prefix also counts write-after-write and write-after-read (a read-write UAV is a WAW).
+fn same_pipe_raw_mode() -> SamePipeRaw {
+    static MODE: std::sync::OnceLock<SamePipeRaw> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_same_pipe_raw(std::env::var("BAREMETAL_SAME_PIPE_RAW").ok().as_deref()))
+}
+
+fn same_pipe_hazards() -> u16 {
+    static MASK: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| hazard_mask(std::env::var("BAREMETAL_SAME_PIPE_RAW").ok().as_deref()))
+}
+
+fn hazard_mask(v: Option<&str>) -> u16 {
+    if v.is_some_and(|s| s.starts_with("any-")) { RAW | WAW | WAR } else { RAW }
+}
+
+fn parse_same_pipe_raw(v: Option<&str>) -> SamePipeRaw {
+    match v.map(|s| s.strip_prefix("any-").unwrap_or(s)) {
+        Some("partial") => SamePipeRaw::Partial,
+        Some("raw") => SamePipeRaw::Raw,
+        Some("partial-count") => SamePipeRaw::PartialCount,
+        Some("raw-count") => SamePipeRaw::RawCount,
+        _ => SamePipeRaw::Off,
+    }
+}
+
+/// Counts the same-pipeline read-after-write pairs `BAREMETAL_SAME_PIPE_RAW` separates (or would):
+/// each pipeline's first pair is logged, the total at powers of two.
+fn note_same_pipe_raw(key: usize, mode: SamePipeRaw, flags: u16) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !seen.contains(&key);
+    if first {
+        seen.push(key);
+    }
+    let pipelines = seen.len();
+    drop(seen);
+    if first || n.is_power_of_two() {
+        tracing::info!(pipeline = format!("{key:#x}"), flags = format!("{flags:#x}"), first, n, pipelines, ?mode, "same-pipeline read after write: barrier kept (a count mode only logs)");
+    }
+}
+
 pub(super) fn plan<'d, 'r>(
     metal: &Metal,
     dispatches: &'d [Dispatch<'r, Metal>],
@@ -206,8 +266,23 @@ pub(super) fn plan<'d, 'r>(
             static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let same_pipe_free = *SAME_PIPE_FREE.get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
             // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
-            let same_pipe = same_pipe_free
+            let mut same_pipe = same_pipe_free
                 && active.last().is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
+            // M3b.4 (`BAREMETAL_SAME_PIPE_RAW`): a back-to-back dispatch of one pipeline that reads
+            // what the one before wrote still gets its barrier (`partial`: only where the ranges
+            // differ, not an accumulation in place; `raw`: any read after write). `…-count` only
+            // logs the pairs it would separate, for scenes where more barriers could hang.
+            if same_pipe && !barrier {
+                let raw_mode = same_pipe_raw_mode();
+                if raw_mode != SamePipeRaw::Off {
+                    let flags = wave.iter().flat_map(|a: &Access| next.iter().map(move |b: &Access| a.classify(*b))).fold(0u16, |f, x| f | x);
+                    let partial_only = matches!(raw_mode, SamePipeRaw::Partial | SamePipeRaw::PartialCount);
+                    if flags & same_pipe_hazards() != 0 && (!partial_only || flags & PARTIAL != 0) {
+                        note_same_pipe_raw(std::ptr::from_ref(&*d.pipeline.0).cast::<u8>() as usize, raw_mode, flags);
+                        same_pipe = !matches!(raw_mode, SamePipeRaw::Partial | SamePipeRaw::Raw);
+                    }
+                }
+            }
             if !barrier && !same_pipe && conflicts(&wave, &next) {
                 barrier = true;
                 if trace || mode != DependencyMode::Off {
@@ -234,6 +309,18 @@ pub(super) fn plan<'d, 'r>(
             wave.extend_from_slice(&next);
         }
         previous_unknown = unknown;
+        // P6: between two indirect dispatches only the title's barriers order them.
+        if barrier
+            && !recorded.is_set()
+            && indirect_overlap()
+            && d.indirect.is_some()
+            && active.last().is_some_and(|(p, _)| p.indirect.is_some())
+        {
+            barrier = false;
+            if frame_time::enabled() {
+                frame_time::count(Metric::IndirectOverlapSkipped, 1);
+            }
+        }
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
         active.push((d, before));
     }
@@ -570,4 +657,22 @@ mod tests {
             RAW | COVERED_SYNTHETIC | CONSERVATIVE
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn same_pipe_raw_reads_its_four_modes_and_is_off_otherwise() {
+    assert_eq!(parse_same_pipe_raw(Some("partial")), SamePipeRaw::Partial);
+    assert_eq!(parse_same_pipe_raw(Some("raw")), SamePipeRaw::Raw);
+    assert_eq!(parse_same_pipe_raw(Some("partial-count")), SamePipeRaw::PartialCount);
+    assert_eq!(parse_same_pipe_raw(Some("raw-count")), SamePipeRaw::RawCount);
+    assert_eq!(parse_same_pipe_raw(Some("1")), SamePipeRaw::Off);
+    assert_eq!(parse_same_pipe_raw(None), SamePipeRaw::Off);
+    assert_eq!(parse_same_pipe_raw(Some("any-partial")), SamePipeRaw::Partial);
+    assert_eq!(hazard_mask(Some("any-raw-count")), RAW | WAW | WAR);
+    assert_eq!(hazard_mask(Some("raw")), RAW);
+    let w = Access { start: 0, end: 16, writes: true, pool_pairs: false };
+    let r = Access { start: 8, end: 24, writes: false, pool_pairs: false };
+    assert_eq!(w.classify(r) & (RAW | PARTIAL), RAW | PARTIAL);
+    assert_eq!(w.classify(Access { start: 0, end: 16, writes: false, pool_pairs: false }) & PARTIAL, 0);
 }

@@ -44,6 +44,11 @@ CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS); fi
+# BAREMETAL_LIFT_ST128_PAIR: aligned 128-bit shared stores as two release stores instead of a full barrier (rt.h);
+# off by default, 1 enables. Being in CFLAGS, it keys compiler_key.
+if [[ ${BAREMETAL_LIFT_ST128_PAIR:-0} != 0 ]]; then CFLAGS+=(-DRT_ST128_PAIR); fi
+# BAREMETAL_LIFT_X128_VEC: X128 locals in SIMD registers instead of general-register pairs (rt.h); off by default.
+if [[ ${BAREMETAL_LIFT_X128_VEC:-0} != 0 ]]; then CFLAGS+=(-DRT_X128_VEC); fi
 log() { echo "$(date +%H:%M:%S) $*"; }
 mkdir -p "$LIFT/rt" "$LIFT/input"
 shopt -s nullglob

@@ -3,7 +3,7 @@
 use super::*;
 use baremetal_backend::guest_descriptor::{
     CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestDifference, GuestDifferenceKind,
-    GuestEntry, GuestFeedback, GuestJob, VIEW_TAG, valid_slot,
+    GuestEntry, GuestFeedback, GuestJob, NULL_BUFFER_DWORD3, NULL_IMAGE_DWORD3, VIEW_TAG, valid_slot,
 };
 use baremetal_shader::emit::HEAP_VIEWS;
 use objc2_foundation::NSString;
@@ -25,7 +25,7 @@ pub(super) const UNKNOWN_SLOT: (u64, u32) = (0, u32::MAX);
 
 #[derive(Default)]
 pub(crate) struct Translator {
-    kernels: OnceCell<Result<[Pipeline; 3], String>>,
+    kernels: OnceCell<Result<[Pipeline; 4], String>>,
     pub(super) pending: RefCell<Vec<Pending>>,
     pool: Arc<BufferPool>,
 }
@@ -117,6 +117,10 @@ impl GuestSlots {
         Some(Some((gpu, size)))
     }
 }
+
+/// The slots resolve lazily (a cache written as they are read): the threads that encode one
+/// submission side by side (`super::encode_worker`) take turns.
+static GUEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Default)]
 pub(super) struct HeapState {
@@ -234,6 +238,7 @@ impl HeapState {
         if !self.has_active.get() {
             return None;
         }
+        let _lock = super::encode_worker().then(|| GUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
         let mut state = self.state.borrow_mut();
         let mut mru = [PageMru::default(); 4];
         state.resolve_index(heap_buf, index, &mut mru)
@@ -246,6 +251,7 @@ impl HeapState {
         ranges: &[crate::backend::HeapRange],
         mut visit: impl FnMut(u64, u64, bool, bool),
     ) -> bool {
+        let _lock = super::encode_worker().then(|| GUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
         let mut state = self.state.borrow_mut();
         let mut mru = [PageMru::default(); 4];
         let entries = heap_buf.contents().as_ptr().cast::<[u64; 3]>();
@@ -456,13 +462,15 @@ pub(crate) struct Pending {
     sink: Sink,
     reported: bool,
     compact: bool,
+    /// An `apply_views` job (`BAREMETAL_GPU_VIEWS`): `table` is the view table, no feedback.
+    views: bool,
 }
 
 impl Translator {
-    fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
+    pub(super) fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 4], &str> {
         self.kernels.get_or_init(|| {
             let source = format!(
-                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n{}",
+                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define NULL_BUFFER_DWORD3 {NULL_BUFFER_DWORD3}u\n#define NULL_IMAGE_DWORD3 {NULL_IMAGE_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n{}",
                 shader::SOURCE
             );
             let lib = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None)
@@ -476,6 +484,7 @@ impl Translator {
                 pipeline("translate_guest")?,
                 pipeline("compare_guest")?,
                 pipeline("translate_guest_compact")?,
+                pipeline("apply_views")?,
             ])
         }).as_ref().map_err(String::as_str)
     }
@@ -505,6 +514,46 @@ impl Metal {
                 tracing::warn!(reason, "Metal guest descriptor job fell back to CPU (#46)");
                 frame_time::count(Metric::GuestFallback, job.entries.len() as u64);
                 job.entries.iter().map(|entry| entry.index).collect()
+            }
+        }
+    }
+
+    /// Stages an `apply_views` job (`BAREMETAL_GPU_VIEWS`); false if it could not be.
+    pub fn stage_views(&self, heap: &Heap, jobs: &[[u32; 4]]) -> bool {
+        let staged = (|| -> Result<Pending, &str> {
+            let table = heap.views.borrow().clone().ok_or("no view table")?;
+            self.guest.kernels(self)?;
+            let pool = &self.guest.pool;
+            let entries = pool.take(self, std::mem::size_of_val(jobs), false)?;
+            let feedback = pool.take(self, size_of::<FeedbackHeader>(), false)?;
+            // SAFETY: both shared buffers are exclusive until this job finishes and hold the writes.
+            unsafe {
+                entries.buffer().contents().cast::<[u32; 4]>().as_ptr().copy_from_nonoverlapping(jobs.as_ptr(), jobs.len());
+                feedback.buffer().contents().cast::<[u32; 6]>().as_ptr().write([0; 6]);
+            }
+            Ok(Pending {
+                entries,
+                feedback,
+                shadow: None,
+                table,
+                heap: heap.buf().clone(),
+                addresses: None,
+                strides: None,
+                params: Params { table_words: 0, first_pair: 0, pair_end: 0, flags: 0, count: jobs.len() as u32 },
+                sink: heap.guest.feedback.get_or_init(Sink::default).clone(),
+                reported: false,
+                compact: false,
+                views: true,
+            })
+        })();
+        match staged {
+            Ok(pending) => {
+                self.guest.pending.borrow_mut().push(pending);
+                true
+            }
+            Err(reason) => {
+                tracing::warn!(reason, "view table job not staged (BAREMETAL_GPU_VIEWS)");
+                false
             }
         }
     }
@@ -622,6 +671,7 @@ impl Metal {
             sink,
             reported: false,
             compact: false,
+            views: false,
         })
     }
 
@@ -706,6 +756,7 @@ impl Metal {
             sink,
             reported: false,
             compact: true,
+            views: false,
         })
     }
 
@@ -718,7 +769,7 @@ impl Metal {
         if pending.is_empty() {
             return Ok(());
         }
-        let [translate, compare, translate_compact] = self.guest.kernels(self)?;
+        let [translate, compare, translate_compact, apply_views] = self.guest.kernels(self)?;
         let mut prev_heap: Option<*const ProtocolObject<dyn MTLBuffer>> = None;
         for job in &mut pending {
             let heap_ptr = ProtocolObject::from_ref(&*job.heap) as *const ProtocolObject<dyn MTLBuffer>;
@@ -754,7 +805,7 @@ impl Metal {
                     },
                 );
             };
-            dispatch(if job.compact { translate_compact } else { translate });
+            dispatch(if job.views { apply_views } else if job.compact { translate_compact } else { translate });
             if job.params.flags & 1 != 0 {
                 e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
                 dispatch(compare);
@@ -855,6 +906,9 @@ impl Pending {
 
     fn read_feedback(&mut self) {
         self.reported = true;
+        if self.views {
+            return;
+        }
         let p = self
             .feedback
             .buffer()
@@ -927,6 +981,11 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        if !self.reported && self.views {
+            // The entries keep their last words until their slots are mirrored again.
+            frame_time::count(Metric::GpuViewFallback, u64::from(self.params.count));
+            return;
+        }
         if !self.reported {
             let mut report = self.sink.lock().unwrap();
             if self.compact {

@@ -930,6 +930,10 @@ struct BackTarget {
 ///
 /// shortcut: copied back before a fence value is shown to the title; a title that instead polls a
 /// label the GPU writes into memory may read a frame late.
+/// Whether GPU writes wait to be copied back into title memory: fences then reach the title only
+/// through the locked path, after the copy (`BAREMETAL_FENCE_EXPRESS`).
+pub(crate) static COPY_BACK_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     /// A fence of ours per title queue, and the last value queued on it.
     fences: FastMap<usize, (Rc<B::Fence>, u64)>,
@@ -1013,6 +1017,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
             })
         }).collect();
         if !targets.is_empty() {
+            COPY_BACK_PENDING.store(true, std::sync::atomic::Ordering::Release);
             self.pending.push((fence, value, targets));
         }
     }
@@ -1533,6 +1538,11 @@ const MIN_SYNC_HOT: usize = 32;
 const PROBE_PAGES: usize = 8;
 /// Bytes sampled per page when probing a large hot texture.
 const PROBE_SAMPLE: usize = 256;
+/// Small windows spread between those, so every band of rows has one: a movie decodes its planes
+/// band by band, and a probe that catches the first bands uploads them; the later ones then went
+/// unseen until the next frame (horizontal bands of old picture in the boot movie, 09.12.).
+const PROBE_BANDS: usize = 64;
+const PROBE_BAND_SAMPLE: usize = 64;
 /// Hot textures up to this size whose last write its samples missed are read whole at every probe
 /// (a glyph cache gets a few glyphs at a time). Those written so that the samples showed it (a
 /// streamed texture, written whole after its blank upload) are read whole now and then
@@ -1697,6 +1707,13 @@ fn probe_read(
     const PAGE: usize = 4096;
     let pages = size.div_ceil(PAGE);
     let mut offsets = [0usize; PROBE_PAGES + 24];
+    static BANDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let nb = *BANDS.get_or_init(|| if std::env::var("BAREMETAL_PROBE_BANDS").as_deref() == Ok("0") { 0 } else { PROBE_BANDS });
+    let mut bands = [0usize; PROBE_BANDS];
+    let bands = &mut bands[..nb];
+    for (k, b) in bands.iter_mut().enumerate() {
+        *b = ((2 * k + 1) * size / (2 * nb)) & !(PROBE_BAND_SAMPLE - 1);
+    }
     let mut count = 0usize;
     let mut push = |off: usize| {
         if off < size && !offsets[..count].contains(&off) && count < offsets.len() {
@@ -1719,6 +1736,13 @@ fn probe_read(
     }
     for &off in &offsets[..count] {
         let n = PROBE_SAMPLE.min(size - off);
+        if !super::safe_read((at + off) as *const u8, &mut scratch[..n]) {
+            scratch[..n].fill(0);
+        }
+        seen(&scratch[..n]);
+    }
+    for &off in bands.iter() {
+        let n = PROBE_BAND_SAMPLE.min(size - off);
         if !super::safe_read((at + off) as *const u8, &mut scratch[..n]) {
             scratch[..n].fill(0);
         }
@@ -2028,13 +2052,15 @@ fn apply_probe<B: ResourceBackend>(
 /// The key of a texture a view names by address and description (no resource object): a number no
 /// object address has (the top bit is set).
 pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
-    let mut h = blake3::Hasher::new();
-    h.update(&address.to_le_bytes());
+    // One 64-byte input hashed at once (the same bytes, so the same key, as fed piecewise before).
+    let mut bytes = [0u8; 64];
+    bytes[..8].copy_from_slice(&address.to_le_bytes());
     for (i, w) in description.iter().enumerate() {
         // Words 1 and 13 are padding (stack bytes in the title's records).
-        h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
+        let w = if i == 1 || i == 13 { 0 } else { *w };
+        bytes[8 + 4 * i..12 + 4 * i].copy_from_slice(&w.to_le_bytes());
     }
-    let b = h.finalize();
+    let b = blake3::hash(&bytes);
     (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
 }
 
@@ -2060,6 +2086,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             !reached
         });
+        COPY_BACK_PENDING.store(!self.back.pending.is_empty(), std::sync::atomic::Ordering::Release);
         if done.is_empty() {
             return;
         }
@@ -2207,6 +2234,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // The owner's texture, with the levels it has (all of them once a copy named its top).
             let dropped = self.host.dropped_count(owner);
             self.host.set_dropped_levels(key, dropped, info.layout.mips.len().max(1) - dropped);
+            super::list_local::targets_changed();
             self.copies_of.insert(key, (owner, info));
             SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if switch::on(switch::REMIRROR) {
@@ -2276,6 +2304,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             0
         };
+        super::list_local::targets_changed();
         let partial = dropped > info.dropped_levels();
         self.textures.insert(
             key,
@@ -2409,6 +2438,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             *due = self.sync_serial.saturating_add(ALIAS_DUE);
         }
         let mut first = false;
+        // S0 diagnostic: marks Prep(N) hands Sync(N+1); a first mark on a texture a sync would read
+        // (not loaded yet, or hot) is a hazard if Sync(N+1) ran beside Prep(N).
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::frame_time::enabled() {
+            use baremetal_metal::frame_time::{count, Metric};
+            count(Metric::S0Noted, 1);
+            if let Some(t) = self.textures.get(&key).filter(|t| !t.gpu_written) {
+                count(Metric::S0First, 1);
+                if self.unloaded.contains(&key) || t.hot_until != 0 {
+                    count(Metric::S0Hazard, 1);
+                }
+            }
+        }
         if let Some(t) = self.textures.get_mut(&key) {
             first = !t.gpu_written;
             t.gpu_written = true;
@@ -2686,6 +2728,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             b => b,
         };
         let t = self.textures.get_mut(&owner).expect("found above");
+        super::list_local::targets_changed();
         let old_host_bytes = t.host_bytes;
         t.texture = tex.clone();
         t.dropped = 0;
@@ -2786,6 +2829,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
+        super::list_local::targets_changed();
         let was_sharer = self.copies_of.remove(&key).map(|(owner, _)| owner);
         self.covered.remove(&key);
         self.full.remove(&key);
@@ -3572,6 +3616,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             })
             .collect();
         for (key, info) in stale {
+            super::list_local::targets_changed();
             self.copies_of.remove(&key);
             self.host.evict_texture(key);
             self.pending.insert(key, info);
@@ -3619,6 +3664,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 b => b,
             };
             if let Some(t) = self.textures.get_mut(&key) {
+                super::list_local::targets_changed();
                 let old_host_bytes = t.host_bytes;
                 t.texture = new_tex.clone();
                 t.dropped = new_dropped;
@@ -4239,6 +4285,8 @@ impl Title<baremetal_metal::metal::Metal> {
             write_audit,
             shared,
             upload_in_flight,
+            unloaded,
+            settling,
             ..
         } = self;
         let started = std::time::Instant::now();
@@ -4267,6 +4315,8 @@ impl Title<baremetal_metal::metal::Metal> {
                 let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
                 cost.first += u64::from(t.last.is_none());
                 t.probe.replace(r.probe);
+                // A whole read that found nothing new: the plane has settled.
+                settling.remove(&key);
                 if t.sampled_sees_writes {
                     t.unchanged_whole = t.unchanged_whole.saturating_add(1);
                 } else {
@@ -4279,6 +4329,32 @@ impl Title<baremetal_metal::metal::Metal> {
                 cost.unchanged += 1;
                 continue;
             };
+            // A texture the title rewrites whole (a movie's planes, a ring of three) read while it was
+            // still being written: memory moved on by the time the read is applied. Read again at the
+            // next submission instead of the next frame's probe round, so the half-written copy is
+            // gone before the title shows that plane (the intro's horizontal stripes).
+            static TORN: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+            let (reread, trace) = *TORN.get_or_init(|| (
+                std::env::var("BAREMETAL_TORN_REREAD").as_deref() != Ok("0"),
+                std::env::var("BAREMETAL_TRACE_MOVIE").as_deref() == Ok("1"),
+            ));
+            if (reread || trace) && t.sampled_sees_writes && !t.info.render_target() && t.info.size > PROBE_PAGES * PROBE_SAMPLE {
+                let now = probe_hash(Some(&host.memory()), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, &mut Vec::new());
+                let moved = now != r.probe;
+                // Torn, or a re-read of a torn one that still differed: again until a read matches.
+                if reread && (moved || settling.contains(&key)) {
+                    settling.insert(key);
+                    unloaded.insert(key);
+                }
+                if trace && t.info.size >= 1 << 20 {
+                    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                    tracing::info!(
+                        "movie upload key={:#x} at={:#x} fmt={} {}x{} size={} uploads={} serial={} sees={} moved={} t={:.1}",
+                        r.key, t.info.memory as usize, t.info.format, t.info.width, t.info.height, t.info.size, t.uploads,
+                        sync_serial, t.sampled_sees_writes, moved, T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
             let target = baremetal_metal::gfx::upload_target(&t.texture);
             if seen_targets.insert(target.ptr_id()) {
                 uploads.push(PendingUpload {
@@ -4629,6 +4705,14 @@ pub(super) fn batches(jobs: Vec<Job>) -> Vec<Vec<Job>> {
 
 /// Reads, hashes and detiles the textures of `jobs`, in their order. This is the bulk of a texture
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
+thread_local! {
+    /// A reading thread's buffer for title texture memory ([`Job::read`]), kept between batches.
+    static TILED: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The largest [`TILED`] buffer a reading thread keeps (up to `SYNC_THREADS` of them).
+const TILED_KEEP_MAX: usize = 64 << 20;
+
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     prepare_with(jobs, helpers::on())
 }
@@ -4640,12 +4724,17 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
-        let mut tiled = Vec::new();
+        // With the kept helpers (`pooled`), kept from batch to batch on threads that live on: a
+        // fresh buffer each batch grew, zeroed and faulted in its pages again.
+        let mut tiled = if pooled { TILED.take() } else { Vec::new() };
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(job) = jobs.get(i) else { break };
             let ready = job.read(&mut tiled);
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
+        }
+        if pooled && tiled.capacity() <= TILED_KEEP_MAX {
+            TILED.set(tiled);
         }
     };
     if !(pooled && jobs.len() > 1 && helpers::run(&work)) {

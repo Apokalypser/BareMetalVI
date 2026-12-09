@@ -216,8 +216,18 @@ pub(super) fn serves(dll: &str) -> bool {
             && baremetal_loader::native::dll::find(dll).is_none())
 }
 
+/// With `BAREMETAL_NATIVE_MEMORY_FUNCTIONS`, the copy and fill functions of a title's own `vcruntime140.dll` are
+/// the host's too. Its lifted ones store 16 bytes at a time, each a shared store (a barrier under `RT_TSO`); the
+/// order of a copy's stores is unspecified on x86 as well (wide copies use non-temporal stores), and a later
+/// release store still orders them.
+fn native_memory(dll: &str, name: &str) -> bool {
+    dll.starts_with("vcruntime140")
+        && matches!(name, "memcpy" | "memmove" | "memset")
+        && baremetal_core::switches::NATIVE_MEMORY_FUNCTIONS.on()
+}
+
 pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    if !serves(dll) {
+    if !serves(dll) && !native_memory(dll, name) {
         return None;
     }
     heap::lookup(name)

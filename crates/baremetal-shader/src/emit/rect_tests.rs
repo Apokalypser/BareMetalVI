@@ -36,6 +36,8 @@ fn vertex_id_rectangles_complete_position_and_interpolants() {
         wave32_host: false,
         zero_copy_memory: false,
         volume_uav_range: false,
+        typed_raw: false,
+        view_lookup: 0,
         rect_list: true,
         copy_params: [0; 32],
         bvh_no_hit: false,

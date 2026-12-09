@@ -13,7 +13,7 @@
 
 #[cfg(target_os = "macos")]
 use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// Helper threads beside the calling thread: `textures::SYNC_THREADS` less the caller.
@@ -52,6 +52,31 @@ struct Pool {
     busy: Mutex<()>,
     /// Helpers that started.
     helpers: AtomicUsize,
+    /// `State::epoch` and `State::running` as last written under the lock, read while spinning.
+    epoch_seen: AtomicU64,
+    left: AtomicUsize,
+}
+
+/// `BAREMETAL_TEXTURE_HELPERS_SPIN_US`: how long a helper watches for the next piece of work, and
+/// the caller for the helpers to finish, before sleeping on the condvar (0, the default: at once).
+/// Waking a sleeping thread costs tens of microseconds, some 20 times a frame.
+fn spin() -> std::time::Duration {
+    static US: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("BAREMETAL_TEXTURE_HELPERS_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    }))
+}
+
+/// Spins while `busy` holds, at most [`spin`] long.
+fn spin_while(busy: impl Fn() -> bool) {
+    let limit = spin();
+    if limit.is_zero() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    while busy() && start.elapsed() < limit {
+        std::hint::spin_loop();
+    }
 }
 
 impl Pool {
@@ -75,6 +100,8 @@ fn pool() -> Option<&'static Pool> {
             done: Condvar::new(),
             busy: Mutex::new(()),
             helpers: AtomicUsize::new(0),
+            epoch_seen: AtomicU64::new(0),
+            left: AtomicUsize::new(0),
         }));
         let started = (0..HELPERS)
             .filter(|i| {
@@ -97,6 +124,7 @@ fn pool() -> Option<&'static Pool> {
 fn help(pool: &'static Pool) {
     let mut seen = 0;
     loop {
+        spin_while(|| pool.epoch_seen.load(Ordering::Acquire) == seen);
         let task = {
             let mut s = pool.state();
             while s.epoch == seen {
@@ -115,6 +143,7 @@ fn help(pool: &'static Pool) {
         let mut s = pool.state();
         s.panicked |= panicked;
         s.running -= 1;
+        pool.left.store(s.running, Ordering::Release);
         if s.running == 0 {
             pool.done.notify_all();
         }
@@ -149,12 +178,15 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
         s.task = Some(Task(task));
         s.epoch += 1;
         s.running = pool.helpers.load(Ordering::Acquire);
+        pool.left.store(s.running, Ordering::Release);
+        pool.epoch_seen.store(s.epoch, Ordering::Release);
     }
     pool.wake.notify_all();
 
     struct Finish(&'static Pool);
     impl Drop for Finish {
         fn drop(&mut self) {
+            spin_while(|| self.0.left.load(Ordering::Acquire) > 0);
             let mut s = self.0.state();
             while s.running > 0 {
                 s = self.0.done.wait(s).unwrap_or_else(|e| e.into_inner());

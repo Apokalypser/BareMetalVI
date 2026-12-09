@@ -46,6 +46,7 @@ fn builder_fenced() -> bool {
 /// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
+    let o = Options { view_lookup: lookup_split(container, o.view_lookup), ..o };
     #[cfg(target_os = "macos")]
     return fenced_builder(builder_fenced(), container, o);
     #[cfg(not(target_os = "macos"))]
@@ -53,6 +54,30 @@ fn fenced_options(container: &[u8], o: Options) -> Options {
         let _ = container;
         o
     }
+}
+
+/// M3b.4 bisection, `BAREMETAL_VIEW_LOOKUP_SPLIT=k:r`: the lookup only in shaders whose container
+/// hash is `r` modulo `2^k` (each logged once, as `view lookup split on`). Part of the cache key.
+fn lookup_split(container: &[u8], mask: u8) -> u8 {
+    // `k:r[,k:r…]`: on where any term matches (a pair search keeps one set on, bisects another).
+    static SPLIT: std::sync::OnceLock<Option<Vec<(u32, u64)>>> = std::sync::OnceLock::new();
+    let split = SPLIT.get_or_init(|| {
+        let v = std::env::var("BAREMETAL_VIEW_LOOKUP_SPLIT").ok()?;
+        v.split(',').map(|t| { let (k, r) = t.split_once(':')?; Some((k.parse().ok()?, r.parse().ok()?)) }).collect()
+    });
+    let Some(terms) = split else { return mask };
+    if mask == 0 {
+        return 0;
+    }
+    let h = u64::from_le_bytes(blake3::hash(container).as_bytes()[..8].try_into().expect("8 bytes"));
+    if !terms.iter().any(|&(k, r)| h & (u64::MAX >> (64 - k.clamp(1, 64))) == r) {
+        return 0;
+    }
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(h) {
+        tracing::info!(hash = format!("{h:016x}"), "view lookup split on");
+    }
+    mask
 }
 
 /// [`fenced_options`] with the switch `on`.
@@ -66,11 +91,36 @@ pub(super) fn sample_mask_on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
 }
 
+/// M3b: `BAREMETAL_VIEW_LOOKUP`. The host binds `t254`/`t253` for such shaders, or refuses
+/// their draws (`NativeHost::m3b_table`): never an unbound root SRV.
+fn view_lookup() -> u8 {
+    // `BAREMETAL_VIEW_LOOKUP_SHADERS=0`: the host keeps the table, shaders read slots (M3b.3d).
+    // Otherwise its value is the mask of lookup sites (`Options::view_lookup`; 1 = all, as 7).
+    if !baremetal_core::switch_on!(baremetal_core::switches::VIEW_LOOKUP) {
+        return 0;
+    }
+    let mask = match std::env::var("BAREMETAL_VIEW_LOOKUP_SHADERS").ok().and_then(|v| v.parse::<u8>().ok()) {
+        Some(0) => 0,
+        Some(1) | None => 7,
+        Some(mask) => mask & 7,
+    };
+    // M3b.4 (`BAREMETAL_VIEW_LOOKUP_SLOW=1`): the lookup's reads without its index (a cache key).
+    // `=bind`: the two tables bound, nothing read.
+    match std::env::var("BAREMETAL_VIEW_LOOKUP_SLOW").ok().as_deref() {
+        Some("bind") if mask != 0 => return mask | baremetal_shader::emit::VIEW_LOOKUP_BIND_ONLY,
+        Some(v) if mask != 0 && v != "0" => return mask | baremetal_shader::emit::VIEW_LOOKUP_SLOW_ONLY,
+        _ => {}
+    }
+    mask
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
         wave32_host: true,
         volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
+        typed_raw: baremetal_core::switch_on!(baremetal_core::switches::TYPED_RAW),
+        view_lookup: view_lookup(),
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),

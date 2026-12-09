@@ -102,6 +102,13 @@ pub(crate) fn sync_host(this: This, value: u64) {
     set_if(this, |now| now != value, value);
 }
 
+/// [`sync_host`] without the title lock (`BAREMETAL_FENCE_EXPRESS`): only ever raises the value;
+/// lowering (rewinds) stays with the locked path.
+#[cfg(target_os = "macos")]
+pub(crate) fn raise_host(this: This, value: u64) {
+    set_if(this, |now| value > now, value);
+}
+
 extern "system" fn completed(this: This) -> u64 {
     #[cfg(target_os = "macos")]
     crate::native::glue::fence_poll(this);

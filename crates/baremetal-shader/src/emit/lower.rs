@@ -15,6 +15,7 @@ use super::container::SigElement;
 use super::graphics;
 use super::shader::{
     Shader, VIEW_INTEGER, VIEW_MIN_LOD_STEPS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
+    TYPED_CLASS_32, TYPED_CLASS_F16, TYPED_CLASS_U8, VIEW_TYPED_CLASS_SHIFT, VIEW_TYPED_COUNT_BITS, VIEW_TYPED_RAW,
 };
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -219,6 +220,10 @@ pub(crate) struct Parts<'a> {
     /// See [`Options::zero_copy_memory`](super::Options).
     pub zero_copy_memory: bool,
     pub volume_uav_range: bool,
+    /// [`super::Options::typed_raw`].
+    pub typed_raw: bool,
+    /// [`super::Options::view_lookup`].
+    pub view_lookup: u8,
     /// See [`Options::rect_list`](super::Options).
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
@@ -9483,6 +9488,13 @@ impl<'a> Lower<'a> {
                 if props.0 & 0xFFF == 10 && self.x.zero_copy_memory && d2.is_some_and(|x| as_data(self, x)) {
                     records = self.typed_records(site, first, records);
                 }
+                // `BAREMETAL_TYPED_RAW`: an entry written raw has no texture to size; its
+                // element count is in its image word.
+                if props.0 & 0xFFF == 10 && let Some((is_raw, word)) = self.typed_raw_image(h) {
+                    let bits = self.s.m.i32(VIEW_TYPED_COUNT_BITS);
+                    let n = self.s.m.bin(self.cur, Bin::And, word, bits);
+                    records = self.s.m.select(self.cur, is_raw, n, records);
+                }
                 let mut v = vec![(2, records)];
                 let d3 = (u32::from(first) + 3 < count)
                     .then(|| inst.write(Reg::S(code + first + 3)))
@@ -9801,6 +9813,107 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let held = self.s.m.cmp(c, pred::NE, records, zero);
         self.s.m.select(c, held, records, size)
+    }
+
+    /// `Options::typed_raw`: for typed handle `h` whose heap index is known, whether the host
+    /// wrote its entry raw ([`VIEW_TYPED_RAW`] in the view's image word), and that word.
+    fn typed_raw_image(&mut self, h: V) -> Option<(V, V)> {
+        if !self.x.typed_raw {
+            return None;
+        }
+        let index = *self.s.view_index.get(&h)?;
+        let c = self.cur;
+        let views = self.s.m.i32(super::HEAP_VIEWS);
+        let at = self.s.m.bin(c, Bin::Add, index, views);
+        let word = self.view_word(at);
+        let (bit, zero) = (self.s.m.i32(VIEW_TYPED_RAW), self.s.m.i32(0));
+        let x = self.s.m.bin(self.cur, Bin::And, word, bit);
+        let raw = self.s.m.cmp(self.cur, pred::NE, x, zero);
+        Some((raw, word))
+    }
+
+    /// A raw typed view's element size (the view-stride table), components and whether
+    /// `element` is inside it, from its image `word`: `(size, components, inside, class)`.
+    fn typed_raw_shape(&mut self, h: V, word: V, element: V) -> Option<(V, V, V, V)> {
+        let index = *self.s.view_index.get(&h)?;
+        let size = self.stride_at(index);
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (shift, three, count_bits) = (k(self, VIEW_TYPED_CLASS_SHIFT), k(self, 3), k(self, VIEW_TYPED_COUNT_BITS));
+        let class = self.s.m.bin(c, Bin::LShr, word, shift);
+        let class = self.s.m.bin(c, Bin::And, class, three);
+        let records = self.s.m.bin(c, Bin::And, word, count_bits);
+        let inside = self.s.m.cmp(c, pred::IULT, element, records);
+        // Component bytes: 4, 2 (16-bit integers and floats) or 1.
+        let (c32, c8) = (k(self, TYPED_CLASS_32), k(self, TYPED_CLASS_U8));
+        let (is32, is8) = (self.s.m.cmp(c, pred::EQ, class, c32), self.s.m.cmp(c, pred::EQ, class, c8));
+        let (four, two, one) = (k(self, 4), k(self, 2), k(self, 1));
+        let bytes = self.s.m.select(c, is8, one, two);
+        let bytes = self.s.m.select(c, is32, four, bytes);
+        let components = self.s.m.bin(c, Bin::UDiv, size, bytes);
+        Some((size, components, inside, class))
+    }
+
+    /// `count` channels of element `element` of the raw typed view `h` (typed handle, for its
+    /// index) reads through `raw`, as dwords, as the texture buffer path gives them: 32-bit
+    /// components as bits, 16- and 8-bit unsigned integers widened, 16-bit floats as 32-bit
+    /// floats; a channel past the format 0 (the fourth 1, as an integer for an integer view); all
+    /// 0 past the view's end.
+    fn typed_raw_channels(&mut self, h: V, raw: V, word: V, element: V, count: u32) -> Option<Vec<V>> {
+        let (size, components, inside, class) = self.typed_raw_shape(h, word, element)?;
+        let integer = self.integer_view(h);
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (zero, one, two, five, k31) = (k(self, 0), k(self, 1), k(self, 2), k(self, 5), k(self, 31));
+        let byte = self.s.m.bin(c, Bin::Mul, element, size);
+        // Outside the view: its first element, read and dropped (no read past the entry).
+        let byte = self.s.m.select(c, inside, byte, zero);
+        let (c32, c8, c16f) = (k(self, TYPED_CLASS_32), k(self, TYPED_CLASS_U8), k(self, TYPED_CLASS_F16));
+        let (is32, is8, isf16) = (
+            self.s.m.cmp(c, pred::EQ, class, c32),
+            self.s.m.cmp(c, pred::EQ, class, c8),
+            self.s.m.cmp(c, pred::EQ, class, c16f),
+        );
+        let (b32, b16, b8) = (k(self, 32), k(self, 16), k(self, 8));
+        let bits = self.s.m.select(c, is8, b8, b16);
+        let bits = self.s.m.select(c, is32, b32, bits);
+        let wide = self.s.m.bin(c, Bin::Shl, one, bits);
+        let wide = self.s.m.bin(c, Bin::Sub, wide, one);
+        let all = k(self, u32::MAX);
+        let mask = self.s.m.select(c, is32, all, wide);
+        let (float_one, int_one) = (k(self, 1.0f32.to_bits()), one);
+        let w_default = match integer {
+            Some((int, _)) => self.s.m.select(c, int, int_one, float_one),
+            None => float_one,
+        };
+        let three = k(self, 3);
+        let start = self.s.m.bin(c, Bin::Shl, byte, three);
+        let mut out = Vec::new();
+        for ch in 0..count {
+            let c = self.cur;
+            let chv = k(self, ch);
+            let present = self.s.m.cmp(c, pred::IULT, chv, components);
+            // A channel past the format reads the first again (dropped below): no read past the element.
+            let read = self.s.m.select(c, present, chv, zero);
+            // Its bit from the view's start: elements under a dword (R8, R16, RG8) start inside one.
+            let at = self.s.m.bin(c, Bin::Mul, read, bits);
+            let at = self.s.m.bin(c, Bin::Add, start, at);
+            let sh = self.s.m.bin(c, Bin::And, at, k31);
+            let dw = self.s.m.bin(c, Bin::LShr, at, five);
+            let dw = self.s.m.bin(c, Bin::Shl, dw, two);
+            let x = self.raw_dword(raw, dw);
+            let c = self.cur;
+            let x = self.s.m.bin(c, Bin::LShr, x, sh);
+            let x = self.s.m.bin(c, Bin::And, x, mask);
+            let f32t = self.s.t.f32;
+            let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+            let f = self.as_int(f);
+            let x = self.s.m.select(c, isf16, f, x);
+            let missing = if ch == 3 { w_default } else { zero };
+            let x = self.s.m.select(c, present, x, missing);
+            out.push(self.s.m.select(c, inside, x, zero));
+        }
+        Some(out)
     }
 
     /// The dword at byte `at` of raw buffer `h`.
@@ -11605,7 +11718,70 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(byte_offset);
         let addr = self.s.m.bin(entry, Bin::Add, base, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        self.s.m.bin(entry, Bin::LShr, addr, shift)
+        let index = self.s.m.bin(entry, Bin::LShr, addr, shift);
+        self.view_lookup(entry, index, sampler, 1)
+    }
+
+    /// M3b ([`super::Options::view_lookup`]): the heap index of resource-heap slot `index`:
+    /// `base + view` when its record is a view's whose generation is live, else the table's null
+    /// index (`t253` head). Samplers and the switch off: `index` itself.
+    /// `site`: the bit of [`super::Options::view_lookup`] this caller needs (1 fixed address,
+    /// 2 global or vector address, 4 scalar load), to find which callers' lookups go wrong.
+    fn view_lookup(&mut self, c: usize, index: V, sampler: bool, site: u8) -> V {
+        if sampler || self.x.view_lookup & site == 0 {
+            return index;
+        }
+        let records = self.s.root_srv_handle(super::VIEW_RECORDS);
+        let generations = self.s.root_srv_handle(super::VIEW_GENERATIONS);
+        if self.x.view_lookup & super::VIEW_LOOKUP_BIND_ONLY != 0 {
+            return index;
+        }
+        let load = |l: &mut Self, h: V, at: V, dwords: u32| -> Vec<V> {
+            let iu = l.s.m.undef(l.s.t.i32);
+            let mask = l.s.m.i8((1u8 << dwords) - 1);
+            let four = l.s.m.i32(4);
+            let r = l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, l.s.t.res_ret, 139, &[h, at, iu, mask, four]);
+            (0..dwords).map(|i| { let x = l.s.m.extract(c, r, i); l.as_int(x) }).collect()
+        };
+        // The slot table ends at entry VIEW_BASE (zero: untagged), and its root address is not
+        // bounds-checked: an index past it (an inactive lane's, or any the title computes) read
+        // other memory, whose words could pass as a tag and swap the descriptor.
+        let last = self.s.m.i32(super::VIEW_BASE);
+        let inside_table = self.s.m.cmp(c, pred::IULT, index, last);
+        let row = self.s.m.select(c, inside_table, index, last);
+        let eight = self.s.m.i32(8);
+        let at = self.s.m.bin(c, Bin::Mul, row, eight);
+        let slot = load(self, records, at, 2);
+        let one = self.s.m.i32(1);
+        let view = self.s.m.bin(c, Bin::Sub, slot[0], one);
+        let rec = [slot[0], view, slot[1]];
+        // The table's head: [views, base, null index], then generation `v` at dword 4 + v.
+        let zero = self.s.m.i32(0);
+        let head = load(self, generations, zero, 2);
+        let (count, base) = (head[0], head[1]);
+        // A miss keeps the slot's own entry (still mirrored), not the null view.
+        let null = index;
+        // A view past the table is never read: its generation load goes to view 0's.
+        let inside = self.s.m.cmp(c, pred::IULT, rec[1], count);
+        let view = self.s.m.select(c, inside, rec[1], zero);
+        let four = self.s.m.i32(4);
+        let g_at = self.s.m.bin(c, Bin::Add, view, four);
+        let g_at = self.s.m.bin(c, Bin::Mul, g_at, four);
+        let live = load(self, generations, g_at, 1)[0];
+        let tagged = self.s.m.cmp(c, pred::NE, rec[0], zero);
+        let current = self.s.m.cmp(c, pred::EQ, live, rec[2]);
+        let entry = self.s.m.bin(c, Bin::Add, base, view);
+        let v = self.s.m.select(c, inside, entry, null);
+        let v = self.s.m.select(c, tagged, v, null);
+        let v = self.s.m.select(c, current, v, null);
+        if self.x.view_lookup & super::VIEW_LOOKUP_SLOW_ONLY != 0 {
+            // A tag is a view + 1 below the table's size: never all ones, so `index` is kept,
+            // but the compiler cannot drop the reads.
+            let never = self.s.m.i32(u32::MAX);
+            let hit = self.s.m.cmp(c, pred::EQ, rec[0], never);
+            return self.s.m.select(c, hit, v, index);
+        }
+        v
     }
 
     /// The heap index of a descriptor every lane shares, computed in the
@@ -11754,7 +11930,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.view_lookup(c, index, sampler, 2))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -11797,7 +11974,8 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.view_lookup(c, index, sampler, 4))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -17838,6 +18016,8 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let mut tail = None;
+            // The lanes the store below runs in (`BAREMETAL_TYPED_RAW` takes some).
+            let mut store_guard = guard;
             // Where the write starts in the view, and how many bytes it may
             // cover (for its marks).
             let (byte, bytes);
@@ -17872,6 +18052,43 @@ impl<'a> Lower<'a> {
                     }
                     _ => (element, 16),
                 };
+                // `BAREMETAL_TYPED_RAW`: an entry the host wrote raw (32-bit components only) is
+                // stored raw, its whole element (1, 2 or 4 dwords), and nothing past its end; the
+                // texture store below runs in the other lanes.
+                if let Some((is_raw, word)) = self.typed_raw_image(h) {
+                    let raw = self.handle(site, src, false, (11 | u, 0))?;
+                    let (size, components, inside, _) = self.typed_raw_shape(h, word, element).ok_or("a raw typed view")?;
+                    let c = self.cur;
+                    let at = self.s.m.bin(c, Bin::Mul, element, size);
+                    let mut words = vals.clone();
+                    let izero = self.s.m.i32(0);
+                    words.resize(4, izero);
+                    let lanes = self.s.m.bin(c, Bin::And, is_raw, inside);
+                    let lanes = match guard {
+                        Some(g) => self.s.m.bin(c, Bin::And, lanes, g),
+                        None => lanes,
+                    };
+                    for (n, mask) in [(1u32, 1u8), (2, 3), (4, 0xF)] {
+                        let nv = self.s.m.i32(n);
+                        let this = self.s.m.cmp(self.cur, pred::EQ, components, nv);
+                        let this = self.s.m.bin(self.cur, Bin::And, lanes, this);
+                        let g = self.begin_guarded(Some(this));
+                        let mut a = vec![raw, at, iu];
+                        a.extend(&words);
+                        a.push(self.s.m.i8(mask));
+                        a.push(self.s.m.i32(4));
+                        let void = self.s.t.void;
+                        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &a);
+                        self.mark_view_write(h, byte, bytes, None);
+                        self.end_guarded(g, &[]);
+                    }
+                    let t = self.s.m.bool(true);
+                    let typed_lanes = self.s.m.bin(self.cur, Bin::Xor, is_raw, t);
+                    store_guard = Some(match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, typed_lanes, g),
+                        None => typed_lanes,
+                    });
+                }
                 (69, "bufferStore.f32")
             } else {
                 match index {
@@ -17903,7 +18120,7 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(store_guard);
             let void = self.s.t.void;
             match tail {
                 Some(t) => self.tail_store(t, args[0], byte, &vals),
@@ -17996,6 +18213,8 @@ impl<'a> Lower<'a> {
         }
         let mut typed_h = None;
         let mut split = None;
+        // The channels of a typed load read raw (`BAREMETAL_TYPED_RAW`), as dwords.
+        let mut raw_chans: Option<Vec<V>> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -18007,14 +18226,43 @@ impl<'a> Lower<'a> {
             typed_h = Some(h);
             let index = index.unwrap_or(self.s.m.i32(0));
             let index = self.typed_index(index);
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            match self.typed_raw_image(h) {
+                // `BAREMETAL_TYPED_RAW`: the host wrote the entry raw for a simple format; the
+                // texture path stays for the others.
+                Some((is_raw, word)) => {
+                    let raw = self.handle(site, src, false, (11 | u, 0))?;
+                    let zero = self.s.m.i32(0);
+                    let at = self.begin_guarded(Some(is_raw));
+                    let xs = self.typed_raw_channels(h, raw, word, index, count).ok_or("a raw typed view")?;
+                    let xs = self.end_guarded(at, &xs.iter().map(|&x| (x, zero)).collect::<Vec<_>>());
+                    let t = self.s.m.bool(true);
+                    let typed_lanes = self.s.m.bin(self.cur, Bin::Xor, is_raw, t);
+                    let at = self.begin_guarded(Some(typed_lanes));
+                    let r = self.s.op(self.cur, "bufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 68, &[h, index, iu]);
+                    let ys: Vec<(V, V)> = (0..count)
+                        .map(|k| {
+                            let y = self.s.m.extract(self.cur, r, k);
+                            (self.as_int(y), zero)
+                        })
+                        .collect();
+                    let ys = self.end_guarded(at, &ys);
+                    raw_chans = Some(
+                        xs.iter()
+                            .zip(&ys)
+                            .map(|(&x, &y)| self.s.m.select(self.cur, is_raw, x, y))
+                            .collect::<Vec<_>>(),
+                    );
+                    self.s.m.undef(self.s.t.res_ret)
+                }
+                None => self.s.op(
+                    c,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, index, iu],
+                ),
+            }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -18077,7 +18325,10 @@ impl<'a> Lower<'a> {
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                    let f = self.s.m.extract(c, r, ch);
+                    let f = match &raw_chans {
+                        Some(xs) => self.as_float(xs[ch as usize]),
+                        None => self.s.m.extract(c, r, ch),
+                    };
                     let mut h = self
                         .s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
@@ -18100,11 +18351,15 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         for k in 0..count {
-            let x = match &split {
-                Some(xs) => xs[k as usize],
-                None => self.s.m.extract(c, r, k),
+            let x = match (&split, &raw_chans) {
+                (Some(xs), _) => self.as_int(xs[k as usize]),
+                // Already dwords.
+                (None, Some(xs)) => xs[k as usize],
+                (None, None) => {
+                    let x = self.s.m.extract(c, r, k);
+                    self.as_int(x)
+                }
             };
-            let x = self.as_int(x);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -22800,6 +23055,8 @@ mod tests {
             wave32_host: false,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -22872,12 +23129,58 @@ mod tests {
             wave32_host,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: if VIEW_LOOKUP.with(std::cell::Cell::get) { 7 } else { 0 },
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
             view_marks: false,
         })
+    }
+
+    thread_local! {
+        /// M3b tests: lower with `Options::view_lookup`.
+        static VIEW_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// M3b.2: resource-heap descriptors read the slot's record (`t254`) and the view generations
+    /// (`t253`) with the switch, and neither without it.
+    #[test]
+    fn view_lookup_reads_the_record_and_generations_only_when_on() {
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xE030_2000,
+            0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let used = || {
+            vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }]
+        };
+        let layout = || vec![root(RootType::Table, 0, 0)];
+        let off = lower_with(&words, layout(), used()).expect("off");
+        VIEW_LOOKUP.with(|c| c.set(true));
+        let on = lower_with(&words, layout(), used());
+        VIEW_LOOKUP.with(|c| c.set(false));
+        let on = on.expect("on");
+        let lookup = [super::super::VIEW_RECORDS, super::super::VIEW_GENERATIONS];
+        assert!(lookup.iter().all(|s| !off.root_srvs.contains(s)), "off: {:?}", off.root_srvs);
+        assert!(lookup.iter().all(|s| on.root_srvs.contains(s)), "on: {:?}", on.root_srvs);
+        assert!(on.dxil.len() > off.dxil.len());
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.
@@ -23306,6 +23609,8 @@ mod tests {
             wave32_host: false,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -23702,6 +24007,8 @@ mod tests {
             wave32_host: true,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25236,6 +25543,8 @@ mod tests {
             wave32_host: true,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25587,6 +25896,8 @@ mod tests {
             wave32_host,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
@@ -25926,6 +26237,8 @@ mod tests {
                 wave32_host: true,
                 zero_copy_memory: false,
                 volume_uav_range: false,
+                typed_raw: false,
+                view_lookup: 0,
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
@@ -26013,6 +26326,8 @@ mod tests {
             wave32_host: true,
             zero_copy_memory: false,
             volume_uav_range: false,
+            typed_raw: false,
+            view_lookup: 0,
             rect_list: false,
             copy_params: [0; 32],
         })

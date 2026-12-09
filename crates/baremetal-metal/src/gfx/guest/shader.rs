@@ -49,6 +49,27 @@ Entry translate_v(uint4 v, device const uint *table,
     return {base.gpu + offset, 0, size};
 }
 
+// A null-view marker (`BAREMETAL_GUEST_NULLS`): the heap's null view (pair 0) or a zeroed entry.
+bool null_entry(uint4 v, device const Entry *heap, constant Params &p, thread Entry &entry) {
+    if (v.x != 0 || v.y != 0 || v.z != 0) return false;
+    if (v.w == NULL_BUFFER_DWORD3) { entry = heap[p.first_pair]; entry.size = 0; return true; }
+    if (v.w == NULL_IMAGE_DWORD3) { entry = Entry{}; return true; }
+    return false;
+}
+
+void write_null(uint index, Entry entry, device Entry *heap, device uint4 *addresses,
+                device uint *strides, constant Params &p) {
+    heap[index] = entry;
+    if (p.flags & 2u) {
+        addresses[2 * index] = uint4(0);
+        addresses[2 * index + 1] = uint4(0);
+    }
+    if ((p.flags & 4u) && index < HEAP_VIEWS) {
+        strides[index] = 0;
+        if (p.flags & 8u) strides[HEAP_VIEWS + index] = 0;
+    }
+}
+
 kernel void translate_guest(device const JobEntry *job [[buffer(0)]],
                             device const uint *table [[buffer(1)]],
                             device Entry *heap [[buffer(2)]],
@@ -65,6 +86,12 @@ kernel void translate_guest(device const JobEntry *job [[buffer(0)]],
         return;
     }
     uint4 v = uint4(slot[4], slot[5], slot[6], slot[7]);
+    Entry null;
+    if (null_entry(v, heap, p, null)) {
+        if (p.flags & 1u) shadow[id] = null;
+        else write_null(index, null, heap, addresses, strides, p);
+        return;
+    }
     Entry entry = translate_v(v, table, p, heap, stride);
     if (!entry.gpu) {
         uint at = atomic_fetch_add_explicit(&feedback->counts[Fallback], 1u, memory_order_relaxed);
@@ -95,6 +122,11 @@ kernel void translate_guest_compact(device const CompactEntry *job [[buffer(0)]]
                                     uint id [[thread_position_in_grid]]) {
     uint index = job[id].index, stride = 0;
     uint4 v = uint4(job[id].v[0], job[id].v[1], job[id].v[2], job[id].v[3]);
+    Entry null;
+    if (null_entry(v, heap, p, null)) {
+        write_null(index, null, heap, addresses, strides, p);
+        return;
+    }
     Entry entry = translate_v(v, table, p, heap, stride);
     if (!entry.gpu) {
         uint at = atomic_fetch_add_explicit(&feedback->counts[Fallback], 1u, memory_order_relaxed);
@@ -130,5 +162,20 @@ kernel void compare_guest(device const JobEntry *job [[buffer(0)]],
         uint at = atomic_fetch_add_explicit(&feedback->logged, 1u, memory_order_relaxed);
         if (at < 64) feedback->diffs[at] = {id, kind, gpu, cpu};
     }
+}
+
+struct ViewEntry { uint generation, pad; Entry entry; };
+
+// `BAREMETAL_GPU_VIEWS`: job = (entry index, view index, generation, 0); a view whose table entry
+// changed generation since is left alone (its slots are mirrored again on the CPU).
+kernel void apply_views(device const uint4 *job [[buffer(0)]],
+                        device const ViewEntry *views [[buffer(1)]],
+                        device Entry *heap [[buffer(2)]],
+                        constant Params &p [[buffer(7)]],
+                        uint id [[thread_position_in_grid]]) {
+    if (id >= p.count) return;
+    uint4 j = job[id];
+    ViewEntry v = views[j.y];
+    if (v.generation == j.z) heap[j.x] = v.entry;
 }
 "#;

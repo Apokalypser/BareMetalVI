@@ -332,6 +332,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     // leave the texels untouched (`emit`, "Atomic locks").
     let options = baremetal_shader::emit::Options {
         volume_uav_range: false,
+        typed_raw: false,
+        view_lookup: 0,
         frame_seconds_at: None,
         view_marks: true,
         atomic_locks: atomic_locks(),

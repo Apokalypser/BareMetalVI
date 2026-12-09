@@ -53,6 +53,12 @@ pub(crate) struct Upscale {
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
     refused: bool,
+    /// Zero motion (RG16Float, the title's motion format) at the input size, for frames whose
+    /// motion is a null descriptor.
+    still: Option<RawTexture>,
+    /// Depth at the far plane (R32Float 0, reversed depth) at the input size, for frames whose
+    /// depth is no texture.
+    far: Option<RawTexture>,
     /// Every 64 frames, centre crops of the colour, the output before the copy (FidelityFX's, or
     /// with its dispatches left out last frame's composited output), MetalFX's output and the
     /// output after the copy, read once their command buffer has run.
@@ -83,6 +89,35 @@ impl Metal {
             tracing::warn!(%error, "metalfx: MetalFX could not run; FidelityFX's output is used");
         }
     }
+}
+
+/// A shared all-zero texture of `format` (4 bytes a texel) and `size`: zero motion, or depth at
+/// the far plane.
+fn zeros(m: &Metal, format: MTLPixelFormat, [w, h]: [usize; 2]) -> Result<RawTexture, String> {
+    // SAFETY: a plain 2D descriptor; Metal validates it at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format,
+            w,
+            h,
+            false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Shared);
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    let t = m.dev.newTextureWithDescriptor(&td).ok_or("no zero texture")?;
+    let zeros = vec![0u8; w * 4];
+    for y in 0..h {
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y, z: 0 },
+            size: MTLSize { width: w, height: 1, depth: 1 },
+        };
+        // SAFETY: one row of `w` 4-byte texels into a shared texture.
+        unsafe {
+            t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&zeros[..]).cast(), w * 4);
+        }
+    }
+    Ok(t)
 }
 
 /// A 1x1 R16Float exposure of 1. MetalFX's auto exposure wrote an all-zero output on a frame
@@ -128,8 +163,17 @@ impl Upscale {
         pass: &UpscalePass<Rc<Texture>>,
         order: Option<&Order<'_>>,
     ) -> Result<bool, String> {
-        let [color, depth, motion, fsr] = [&pass.color, &pass.depth, &pass.motion, &pass.output];
-        let [color, depth, motion, fsr] = [&color.tex, &depth.tex, &motion.tex, &fsr.tex];
+        let [color, fsr] = [&pass.color.tex, &pass.output.tex];
+        let size = [color.width(), color.height()];
+        let fits = |t: &Option<RawTexture>| t.as_ref().is_some_and(|t| [t.width(), t.height()] == size);
+        if pass.motion.is_none() && !fits(&self.still) {
+            self.still = Some(zeros(m, MTLPixelFormat::RG16Float, size)?);
+        }
+        if pass.depth.is_none() && !fits(&self.far) {
+            self.far = Some(zeros(m, MTLPixelFormat::R32Float, size)?);
+        }
+        let motion = pass.motion.as_ref().map_or_else(|| self.still.as_ref().expect("made above"), |t| &t.tex);
+        let depth = pass.depth.as_ref().map_or_else(|| self.far.as_ref().expect("made above"), |t| &t.tex);
         let desc = TemporalDesc {
             input: [color.width(), color.height()],
             output: [fsr.width(), fsr.height()],

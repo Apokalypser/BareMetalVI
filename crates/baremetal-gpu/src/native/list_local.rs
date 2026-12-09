@@ -91,6 +91,7 @@ enum Retired {
     Render(Rc<MetalRenderPipeline>),
     Binding(Rc<Binding>),
     Root(Root<Metal>),
+    Targets(Rc<Targets<Metal>>),
 }
 
 // SAFETY: `Retired` values are moved by value into `RETIRED` without cloning, dropping, or
@@ -115,6 +116,96 @@ fn retire_render(rc: Rc<MetalRenderPipeline>) {
 }
 fn retire_binding(rc: Rc<Binding>) {
     retire(Retired::Binding(rc));
+}
+fn retire_targets(rc: Rc<Targets<Metal>>) {
+    retire(Retired::Targets(rc));
+}
+
+/// p46: a list's render-target set, its own (made under `TITLE`) or a published one.
+pub(crate) enum TargetSet<B: GraphicsBackend> {
+    Own(Targets<B>),
+    Shared(Arc<TitleOwned<Targets<B>>>),
+}
+
+impl<B: GraphicsBackend> TargetSet<B> {
+    /// Caller holds `TITLE` (see `TitleOwned`).
+    fn get<'a, P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
+        &'a self,
+        t: &Title<P>,
+    ) -> &'a Targets<B> {
+        match self {
+            TargetSet::Own(s) => s,
+            TargetSet::Shared(s) => s.get(t),
+        }
+    }
+}
+
+/// p46 (`BAREMETAL_TARGETS_LOCAL=1`): `OMSetRenderTargets` from `PUBLISHED_TARGETS` without `TITLE`.
+pub(super) fn targets_local() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && std::env::var("BAREMETAL_TARGETS_LOCAL").as_deref() == Ok("1"))
+}
+
+/// The records of an `OMSetRenderTargets`: color slots in order, then depth.
+pub(super) type TargetsKey = (Vec<Option<(u32, usize, [u32; 6])>>, Option<(u32, usize, [u32; 6])>);
+
+struct PublishedTargets {
+    set: Arc<TitleOwned<Targets<Metal>>>,
+    formats: TargetFormats,
+    keys: Vec<usize>,
+    epoch: u64,
+}
+
+fn published_targets() -> &'static RwLock<HashMap<TargetsKey, PublishedTargets>> {
+    static MAP: OnceLock<RwLock<HashMap<TargetsKey, PublishedTargets>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::default()))
+}
+
+/// Bumped under `TITLE` whenever what `target_of` / `depth_target_of` resolve to may change.
+static TARGETS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn targets_changed() {
+    TARGETS_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// A cache hit: binds the published set of `key` to `l` without `TITLE`. Only the list's mutex is
+/// held; only `Arc`s are cloned (see `with_plain_list`).
+pub(super) fn targets_fast(l: &mut MetalList, key: &TargetsKey) -> bool {
+    let epoch = TARGETS_EPOCH.load(Ordering::Acquire);
+    let map = published_targets().read().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = map.get(key).filter(|p| p.epoch == epoch) else {
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::TargetsLocalMiss, 1);
+        return false;
+    };
+    l.targets_ready = true;
+    l.targets = p.formats.clone();
+    l.target_keys.clone_from(&p.keys);
+    l.fast.target_sets.push(TargetSet::Shared(p.set.clone()));
+    l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
+    l.fast.targets_pending = true;
+    baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::TargetsLocalHit, 1);
+    true
+}
+
+/// Publishes the targets the locked path just bound to `l` under `key`. Caller holds `TITLE`.
+pub(super) fn publish_targets(t: &MetalTitle, key: TargetsKey, l: &MetalList) {
+    let set = TitleOwned::new(t, Rc::new(l.list.clone_targets()), retire_targets);
+    let mut map = published_targets().write().unwrap_or_else(|e| e.into_inner());
+    // shortcut: dropped wholesale at 4096 sets (views of freed resources stay until then).
+    if map.len() >= 4096 {
+        map.clear();
+    }
+    let epoch = TARGETS_EPOCH.load(Ordering::Acquire);
+    map.insert(key, PublishedTargets { set, formats: l.targets.clone(), keys: l.target_keys.clone(), epoch });
+}
+
+/// Binds the targets a cache hit left pending. Caller holds `TITLE`.
+pub(super) fn apply_pending_targets(t: &MetalTitle, l: &mut MetalList) {
+    if !std::mem::take(&mut l.fast.targets_pending) {
+        return;
+    }
+    let set = l.fast.target_sets[l.fast.current_targets as usize].get(t).clone();
+    l.list.set_render_targets(&set.color, set.depth.as_ref());
 }
 
 pub(super) fn retire_list(list: MetalList) {
@@ -543,8 +634,10 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     last_compute_roots: Option<(u64, u64, Span)>,
     last_graphics_roots: Option<(u64, u64, Span)>,
     last_vertex: Option<(u64, Span)>,
-    target_sets: Vec<Targets<B>>,
+    target_sets: Vec<TargetSet<B>>,
     current_targets: u32,
+    /// p46: `current_targets` came from a cache hit and is not yet bound to the list.
+    targets_pending: bool,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd)>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
@@ -577,6 +670,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             last_vertex: None,
             target_sets: Vec::new(),
             current_targets: u32::MAX,
+            targets_pending: false,
             cmds: Vec::new(),
             taken: false,
         }
@@ -977,7 +1071,7 @@ impl FastCmd {
                     targets: if *targets == u32::MAX {
                         Targets { color: Vec::new(), depth: None }
                     } else {
-                        fast.target_sets[*targets as usize].clone()
+                        fast.target_sets[*targets as usize].get(t).clone()
                     },
                     vertex: fast.resolve_vertex_span(*vertex),
                     index: *index,
@@ -1006,7 +1100,7 @@ fn ambient_cmd(
     let pso = compute.map(|c| fast.compute_pipes[c.0 as usize].get(t).clone());
     let request = super::ambient::request(role, pso.as_deref())?;
     if request.stage.is_sky() {
-        let sky = fast.target_sets.get(targets as usize)?.color.first()?.clone();
+        let sky = fast.target_sets.get(targets as usize)?.get(t).color.first()?.clone();
         return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
     }
     let (_, roots) = compute?;
@@ -1074,6 +1168,14 @@ pub(super) fn build_segments(
     }
     let current_ins = by_seg.pop().unwrap_or_default();
     let mut out = Vec::with_capacity(done_len + 1);
+    static MERGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *MERGED.get_or_init(|| std::env::var("BAREMETAL_SEGMENTS_MERGED").as_deref() == Ok("1")) {
+        for ((seg_list, waits), ins) in l.done.iter().zip(by_seg) {
+            out.push((seg_list.snapshot_merged(ins), waits.clone()));
+        }
+        out.push((l.list.snapshot_merged(current_ins), l.waits_slice().to_vec()));
+        return out;
+    }
     for ((seg_list, waits), ins) in l.done.iter().zip(by_seg) {
         let mut snap = seg_list.snapshot();
         snap.merge_cmds(ins);
@@ -1152,13 +1254,73 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
     let fast_mode = scan_fast_mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
+    let prep = super::textures::bake::prep_trace::on();
+    if prep {
+        lists.each(|l| {
+            let (found, fp) = t.bake_prep_scan(|s| visit_list(t, s, l));
+            super::textures::bake::prep_trace::compare(prep_key(l), &found, fp);
+        });
+    }
+    if super::textures::bake::repeat_trace::on() {
+        lists.each(|l| {
+            let (found, fp) = t.bake_prep_scan(|s| visit_list(t, s, l));
+            super::textures::bake::repeat_trace::note(prep_key(l), &found, fp);
+        });
+        super::textures::bake::repeat_trace::report();
+    }
+    let prep_t = std::time::Instant::now();
     {
         let _list_scan = baremetal_metal::frame_time::Timer::new(
             baremetal_metal::frame_time::Metric::SyncNamedListScan,
         );
         let mut fast_verify = (fast_mode == FastMode::Verify)
             .then(|| HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1));
-        lists.each(|l| {
+        let par = match (bake_par(), lists) {
+            (Some(workers), glue::Lists::Owned(owned)) if fast_verify.is_none() && fast_mode == FastMode::On => Some((workers, *owned)),
+            _ => None,
+        };
+        let par_done = match par {
+            Some((workers, owned)) if bake_par_verify() => {
+                // Serial, parallel, serial again: a mismatch between two equal serial scans is the
+                // parallel scan's, not the title writing a table meanwhile.
+                lists.each(|l| visit_list(t, &mut scan, l));
+                let mut ps = HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1);
+                if par_scan(t, &mut ps, owned, workers) {
+                    let same = ps.found_sorted_by_work() == scan.found_sorted_by_work();
+                    baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BakeParChecked, 1);
+                    if !same {
+                        // Again serially: the title may have written a table between the two scans.
+                        let mut s2 = HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1);
+                        lists.each(|l| visit_list(t, &mut s2, l));
+                        let serial = scan.found_sorted_by_work();
+                        let metric = if s2.found_sorted_by_work() == serial {
+                            let par = ps.found_sorted_by_work();
+                            for w in 0..2 {
+                                for ((ha, a), (hb, b)) in par[w].iter().zip(serial[w].iter()) {
+                                    if ha != hb || a != b {
+                                        let only_par: Vec<_> = a.iter().filter(|i| !b.contains(i)).take(8).collect();
+                                        let only_serial: Vec<_> = b.iter().filter(|i| !a.contains(i)).take(8).collect();
+                                        tracing::warn!(work = w, heap = format!("{ha:#x}/{hb:#x}"), par = a.len(), serial = b.len(), ?only_par, ?only_serial, "BAREMETAL_BAKE_PAR=verify: parallel scan disagreed");
+                                        break;
+                                    }
+                                }
+                                if par[w].len() != serial[w].len() {
+                                    tracing::warn!(work = w, par = par[w].len(), serial = serial[w].len(), "BAREMETAL_BAKE_PAR=verify: heap counts differ");
+                                }
+                            }
+                            baremetal_metal::frame_time::Metric::BakeParMismatch
+                        } else {
+                            baremetal_metal::frame_time::Metric::BakeParTransient
+                        };
+                        baremetal_metal::frame_time::count(metric, 1);
+                    }
+                }
+                true
+            }
+            Some((workers, owned)) => par_scan(t, &mut scan, owned, workers),
+            None => false,
+        };
+        if !par_done { lists.each(|l| {
             let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
             for (seg_list, _) in &l.done {
                 scan.visit_native_list(t, seg_list);
@@ -1219,62 +1381,13 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                     }
                 }
             }
-        });
+        }); }
         if let Some(fs) = fast_verify {
             let legacy_res = scan.found_sorted_by_work();
             let fast_res = fs.found_sorted_by_work();
             if legacy_res != fast_res {
                 let mut scan2 = HeapDrawScan::new_fast(t.host.memory(), false);
-                lists.each(|l| {
-                    let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
-                    for (seg_list, _) in &l.done {
-                        scan2.visit_native_list(t, seg_list);
-                    }
-                    scan2.visit_native_list(t, &l.list);
-                    for (_, _, fcmd) in &l.fast.cmds {
-                        let (b, roots, h_slot, indirect, dispatch) = match fcmd {
-                            FastCmd::Draw {
-                                pipe,
-                                roots,
-                                heaps: (Some(h_slot), _),
-                                indirect,
-                                ..
-                            } => {
-                                let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
-                                (&**b_arc.get(t), *roots, h_slot, indirect, false)
-                            }
-                            FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
-                                let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
-                                (b, *roots, h_slot, indirect, true)
-                            }
-                            _ => continue,
-                        };
-                        if !is_heap_draw(b) {
-                            continue;
-                        }
-                        let heap = l.fast.heaps[*h_slot as usize].get(t);
-                        root_refs.clear();
-                        for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
-                            match entry {
-                                FastRootEntry::None => {}
-                                FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
-                                FastRootEntry::Table(th_slot, idx) => {
-                                    let th = l.fast.heaps[th_slot as usize].get(t);
-                                    root_refs.push((slot, RootRef::Table(th, idx)));
-                                }
-                                FastRootEntry::Constants(w) => {
-                                    root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
-                                }
-                            }
-                        }
-                        let roots = root_refs.iter().copied();
-                        if dispatch {
-                            scan2.visit_dispatch(t, b, heap, roots, *indirect);
-                        } else {
-                            scan2.visit_draw(t, b, heap, roots, *indirect);
-                        }
-                    }
-                });
+                lists.each(|l| visit_list(t, &mut scan2, l));
                 if scan2.found_sorted_by_work() == legacy_res {
                     baremetal_metal::frame_time::count(
                         baremetal_metal::frame_time::Metric::BakeScanFastMismatch,
@@ -1293,20 +1406,215 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             }
         }
     }
+    if prep {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::textures::bake::prep_trace::LIST_SCAN_NS.fetch_add(prep_t.elapsed().as_nanos() as u64, Relaxed);
+        super::textures::bake::prep_trace::report();
+    }
     t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
 }
 
+/// `BAREMETAL_BAKE_PAR=1|N|verify`: workers of the bake list scan (`None`: serial).
+pub(crate) fn bake_par() -> Option<usize> {
+    static ON: OnceLock<Option<usize>> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("BAREMETAL_BAKE_PAR").as_deref() {
+        Ok("1") | Ok("verify") => Some(4),
+        Ok(n) => n.parse().ok().filter(|&n: &usize| n > 1),
+        Err(_) => None,
+    })
+}
+
+pub(crate) fn bake_par_verify() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_BAKE_PAR").as_deref() == Ok("verify"))
+}
+
+/// Fast commands a worker takes at a time.
+const PAR_CHUNK: usize = 128;
+
+use super::textures::bake::Par;
+
+enum ParItem<'a> {
+    Native(&'a super::list::NativeList<Metal>),
+    Fast(&'a MetalList, usize, usize),
+}
+
+thread_local! {
+    /// Worker scans kept between submissions (submit thread).
+    static PAR_POOL: std::cell::RefCell<Vec<super::textures::bake::HeapDrawScan<Metal>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The bake list scan of `lists` on `workers` threads into `scan`; `false`: not done (too little
+/// work, or a heap was missed), scan serially. Under the title lock.
+fn par_scan(t: &MetalTitle, scan: &mut super::textures::bake::HeapDrawScan<Metal>, lists: &[&MetalList], workers: usize) -> bool {
+    use super::textures::bake::HeapDrawScan;
+    use super::list::NativeHeap;
+    let mut items = Vec::new();
+    let mut heaps: Vec<&Rc<NativeHeap<Metal>>> = Vec::new();
+    use super::textures::bake::native_list_heaps;
+    for &l in lists {
+        for (seg, _) in &l.done {
+            native_list_heaps(seg, &mut heaps);
+            items.push(ParItem::Native(seg));
+        }
+        native_list_heaps(&l.list, &mut heaps);
+        items.push(ParItem::Native(&l.list));
+        for h in &l.fast.heaps {
+            heaps.push(h.get(t));
+        }
+        let n = l.fast.cmds.len();
+        for at in (0..n).step_by(PAR_CHUNK) {
+            items.push(ParItem::Fast(l, at, (at + PAR_CHUNK).min(n)));
+        }
+    }
+    heaps.sort_by_key(|h| Rc::as_ptr(h));
+    heaps.dedup_by_key(|h| Rc::as_ptr(h));
+    if items.len() < 2 {
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BakeParSerial, 1);
+        return false;
+    }
+    // What a worker would otherwise do to the title: open the scope, then cache readability.
+    scan.open_scope(t);
+    for h in &heaps {
+        t.host.records_readable_heap(h);
+    }
+    let workers = workers.min(items.len());
+    let memory = t.host.memory();
+    let maps = t.host.mapping_list().1;
+    let mut scans: Vec<HeapDrawScan<Metal>> = PAR_POOL.with_borrow_mut(std::mem::take);
+    scans.truncate(workers);
+    for s in &mut scans {
+        s.clear_reuse_with_maps(memory.clone(), true, maps.clone());
+    }
+    while scans.len() < workers {
+        scans.push(HeapDrawScan::new_fast_with_maps(memory.clone(), true, maps.clone()));
+    }
+    for s in &mut scans {
+        s.par_prepare(&heaps);
+    }
+    let resources = t.host.resources_borrow();
+    let shared = Par(std::ptr::from_ref(&*resources).cast::<()>());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (title, work) = (Par(t), Par(&items));
+    let p36_scope = baremetal_metal::frame_time::start();
+    let scans_at = Par(scans.as_mut_ptr());
+    super::textures::bake::par_run(scans.len(), &|w| {
+        {
+            let (title, work, next, shared) = (&title, &work, &next, &shared);
+            let p36_at = p36_scope;
+            {
+                let _p36 = super::textures::bake::par_worker_timer(p36_at);
+                let (t, items) = (title.get(), work.get());
+                // SAFETY: worker `w` alone uses scan `w` (see `Par`).
+                let scan = unsafe { &mut *scans_at.get().add(w) };
+                crate::native::host::PAR_RESOURCES.with(|c| c.set(shared.get()));
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    match *item {
+                        ParItem::Native(nl) => scan.visit_native_list(t, nl),
+                        ParItem::Fast(l, a, b) => visit_fast_range(t, scan, l, a..b),
+                    }
+                }
+                crate::native::host::PAR_RESOURCES.with(|c| c.set(std::ptr::null()));
+            }
+        }
+    });
+    super::textures::bake::par_scope_done(p36_scope);
+    drop(resources);
+    let missed = scans.iter().any(HeapDrawScan::par_missed);
+    if !missed {
+        for s in &mut scans {
+            scan.absorb_par(t, s);
+        }
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BakePar, 1);
+    } else {
+        for s in &mut scans {
+            let _ = s.take_found_par();
+        }
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BakeParSerial, 1);
+    }
+    PAR_POOL.with_borrow_mut(|p| *p = scans);
+    !missed
+}
+
+/// `BAREMETAL_TRACE_BAKE_PREP` key: the command buffers survive the move to the submit thread, the list itself does not.
+/// shortcut: two lists with no commands share a key, fine for a diagnostic count.
+pub(super) fn prep_key(l: &MetalList) -> usize {
+    l.list.cmds.as_ptr() as usize ^ (l.fast.cmds.as_ptr() as usize).rotate_left(17)
+}
+
+/// One list's heap-reading work (segments, the open list, fast commands) into `scan`.
+pub(super) fn visit_list(t: &MetalTitle, scan: &mut super::textures::bake::HeapDrawScan<Metal>, l: &MetalList) {
+    for (seg_list, _) in &l.done {
+        scan.visit_native_list(t, seg_list);
+    }
+    scan.visit_native_list(t, &l.list);
+    visit_fast_range(t, scan, l, 0..l.fast.cmds.len());
+}
+
+/// The fast commands `range` of `l` into `scan` ([`visit_list`]; a slice of them per bake-scan worker).
+fn visit_fast_range(t: &MetalTitle, scan: &mut super::textures::bake::HeapDrawScan<Metal>, l: &MetalList, range: Range<usize>) {
+    use super::textures::bake::{RootRef, is_heap_draw};
+    let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
+    for (_, _, fcmd) in &l.fast.cmds[range] {
+        let (b, roots, h_slot, indirect, dispatch) = match fcmd {
+            FastCmd::Draw {
+                pipe,
+                roots,
+                heaps: (Some(h_slot), _),
+                indirect,
+                ..
+            } => {
+                let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
+                (&**b_arc.get(t), *roots, h_slot, indirect, false)
+            }
+            FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
+                let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                (b, *roots, h_slot, indirect, true)
+            }
+            _ => continue,
+        };
+        if !is_heap_draw(b) {
+            continue;
+        }
+        let heap = l.fast.heaps[*h_slot as usize].get(t);
+        root_refs.clear();
+        for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+            match entry {
+                FastRootEntry::None => {}
+                FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
+                FastRootEntry::Table(th_slot, idx) => {
+                    let th = l.fast.heaps[th_slot as usize].get(t);
+                    root_refs.push((slot, RootRef::Table(th, idx)));
+                }
+                FastRootEntry::Constants(w) => {
+                    root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                }
+            }
+        }
+        let roots = root_refs.iter().copied();
+        if dispatch {
+            scan.visit_dispatch(t, b, heap, roots, *indirect);
+        } else {
+            scan.visit_draw(t, b, heap, roots, *indirect);
+        }
+    }
+}
+
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
-pub(super) fn sync_targets(l: &mut MetalList) {
+pub(super) fn sync_targets(t: &MetalTitle, l: &mut MetalList) {
     if !enabled() {
         return;
     }
+    // The locked path bound `l.list`'s targets itself; a pending hit is superseded.
+    l.fast.targets_pending = false;
     let cur = l.list.current_targets();
     if cur.color.is_empty() && cur.depth.is_none() {
         l.fast.current_targets = u32::MAX;
-    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.same(cur)) {
-        l.fast.target_sets.push(l.list.clone_targets());
+    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.get(t).same(cur)) {
+        l.fast.target_sets.push(TargetSet::Own(l.list.clone_targets()));
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
     } else {
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
@@ -1315,6 +1623,7 @@ pub(super) fn sync_targets(l: &mut MetalList) {
 
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
 pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
+    apply_pending_targets(t, l);
     if let Some(pair) = l.fast.bound_heaps {
         let (res, samp) = FastState::resolve_heaps(&l.fast.heaps, t, pair);
         l.list.set_heaps(res.as_ref(), samp.as_ref());
@@ -1372,7 +1681,7 @@ pub(super) fn dematerialize_state(t: &MetalTitle, l: &mut MetalList) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(false, slot, Some((h_slot, idx)));
     }
-    sync_targets(l);
+    sync_targets(t, l);
 }
 
 pub(super) fn set_root_constants(l: &mut MetalList, compute: bool, slot: usize, offset: usize, words: &[u32]) {

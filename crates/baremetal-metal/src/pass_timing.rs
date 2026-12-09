@@ -60,6 +60,8 @@ pub(crate) struct Totals {
     buffers: (f64, u64),
     /// Command buffers not sampled.
     unsampled: u64,
+    /// G3: each timed pass's ticks by its kind (render, compute, blit), for the size histogram.
+    sizes: HashMap<String, Vec<u64>>,
     since: Option<Instant>,
 }
 
@@ -69,6 +71,8 @@ impl Totals {
         let e = self.passes.entry(key.text.clone()).or_default();
         e.0 += 1;
         e.1 += ticks;
+        let kind = key.text.split(' ').next().unwrap_or("").to_owned();
+        self.sizes.entry(kind).or_default().push(ticks);
         let all = key.programs.iter().map(|p| p.1).sum::<usize>().max(1) as f64;
         if key.programs.len() > 1 {
             self.shared += ticks;
@@ -173,6 +177,76 @@ impl PassTiming {
     /// What to move into a command buffer's completed handler.
     pub(crate) fn sink(&self, dev: &Retained<ProtocolObject<dyn MTLDevice>>) -> Sink {
         Sink { totals: self.totals.clone(), dev: dev.clone(), start: self.start }
+    }
+}
+
+/// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): the GPU clock for a title's timestamp writes, sampled at the end
+/// of a blit pass and resolved on the CPU when its command buffer completes
+/// (`Metal::encode_timestamp`; a blit pass's `resolveCounters` writes only zeros on Apple GPUs).
+/// Samples go round a ring; a sample is resolved long before the ring comes back.
+pub(crate) struct Clock {
+    pub(crate) buf: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
+    next: std::cell::Cell<usize>,
+}
+
+const CLOCK_SAMPLES: usize = 4096;
+
+impl Clock {
+    /// The clock if the switch is on and the GPU can sample timestamps at stage boundaries.
+    pub(crate) fn new(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Clock> {
+        if !baremetal_core::env_flag("BAREMETAL_GPU_TIMESTAMPS", true) {
+            return None;
+        }
+        Self::make(dev)
+    }
+
+    /// [`Self::new`] whatever the switch says.
+    pub(crate) fn make(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Clock> {
+        let made = (|| {
+            if !dev.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
+                return Err("no counter sampling at stage boundaries".to_string());
+            }
+            // SAFETY: a static string of the framework.
+            let wanted = unsafe { MTLCommonCounterSetTimestamp }.to_string();
+            let sets = dev.counterSets().ok_or("no counter sets")?;
+            let set = (0..sets.count())
+                .map(|i| sets.objectAtIndex(i))
+                .find(|s| s.name().to_string() == wanted)
+                .ok_or("no timestamp counter set")?;
+            let d = MTLCounterSampleBufferDescriptor::new();
+            d.setCounterSet(Some(&set));
+            d.setStorageMode(MTLStorageMode::Shared);
+            // SAFETY: Metal checks the count against its own limit.
+            unsafe { d.setSampleCount(CLOCK_SAMPLES) };
+            let buf = dev.newCounterSampleBufferWithDescriptor_error(&d).map_err(|e| e.localizedDescription().to_string())?;
+            Ok::<_, String>(Clock { buf, next: std::cell::Cell::new(0) })
+        })();
+        match made {
+            Ok(c) => {
+                tracing::info!("GPU timestamps: on (BAREMETAL_GPU_TIMESTAMPS)");
+                Some(c)
+            }
+            Err(e) => {
+                tracing::warn!("GPU timestamps: off, {e}; timestamps are the CPU clock when recorded");
+                None
+            }
+        }
+    }
+
+    /// The sample index of the next timestamp and a blit pass descriptor that takes it at its end.
+    pub(crate) fn blit(&self) -> (usize, Retained<MTLBlitPassDescriptor>) {
+        // A start sample too: without one Apple GPUs take only the first end sample of a buffer.
+        let i = self.next.get();
+        self.next.set((i + 2) % CLOCK_SAMPLES);
+        let d = MTLBlitPassDescriptor::blitPassDescriptor();
+        // SAFETY: index 0 of the attachment array always exists; `i` is inside the buffer.
+        unsafe {
+            let s = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            s.setSampleBuffer(Some(&self.buf));
+            s.setStartOfEncoderSampleIndex(i + 1);
+            s.setEndOfEncoderSampleIndex(i);
+        }
+        (i, d)
     }
 }
 
@@ -289,10 +363,12 @@ impl Sink {
         }
         let ns_per_tick = ns_per_tick(self.start, clocks(&self.dev));
         let (line, programs) = report(&t, ns_per_tick);
+        let sizes = std::mem::take(&mut t.sizes);
         *t = Totals { since: Some(Instant::now()), ..Totals::default() };
         drop(t);
         tracing::info!("pass timing: {line}");
         tracing::info!("pass timing by program: {programs}");
+        tracing::info!("pass timing by size: {}", sizes_line(&sizes, ns_per_tick));
     }
 
     /// Counts a command buffer not sampled (one the GPU failed).
@@ -342,6 +418,28 @@ fn report(t: &Totals, ns_per_tick: f64) -> (String, String) {
         by.push_str(&format!(" [{ms:.2} ms x{n}: {k}]"));
     }
     (line, by)
+}
+
+/// Upper bounds (µs) of the size histogram's buckets; the last is open.
+const BUCKETS_US: [f64; 5] = [10.0, 50.0, 200.0, 1000.0, f64::INFINITY];
+
+/// Per kind of pass: how many passes and how many ms fall under each of [`BUCKETS_US`].
+fn sizes_line(sizes: &HashMap<String, Vec<u64>>, ns_per_tick: f64) -> String {
+    let mut kinds: Vec<_> = sizes.iter().collect();
+    kinds.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::new();
+    for (kind, ticks) in kinds {
+        let mut b = [(0u64, 0f64); BUCKETS_US.len()];
+        for &t in ticks {
+            let us = t as f64 * ns_per_tick / 1e3;
+            let i = BUCKETS_US.iter().position(|&up| us < up).unwrap_or(BUCKETS_US.len() - 1);
+            b[i].0 += 1;
+            b[i].1 += us / 1e3;
+        }
+        let cells: Vec<String> = BUCKETS_US.iter().zip(b).map(|(up, (n, ms))| format!("<{up}us {n}/{ms:.1}ms")).collect();
+        out.push_str(&format!(" [{kind}: {}]", cells.join(" ")));
+    }
+    out
 }
 
 /// What a pass is filed under: its key, and its programs with their dispatch or draw counts.
@@ -435,6 +533,15 @@ mod tests {
         assert_eq!(t, vec![(5, 3), (7, 1)]);
         let pipes: Vec<(String, usize)> = t.iter().map(|&(k, n)| (format!("p{k}"), n)).collect();
         assert_eq!(key("render", "draws", 4, &pipes).text, "render 4 draws p5x3 p7x1");
+    }
+
+    #[test]
+    fn sizes_fall_into_their_buckets() {
+        let mut m = HashMap::default();
+        m.insert("render".to_owned(), vec![5, 20, 20, 5000]);
+        let line = sizes_line(&m, 1000.0);
+        assert!(line.contains("<10us 1/0.0ms <50us 2/0.0ms"), "{line}");
+        assert!(line.contains("<infus 1/5.0ms"), "{line}");
     }
 
     #[test]

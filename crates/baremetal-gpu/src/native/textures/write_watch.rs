@@ -126,6 +126,7 @@ impl GpuWrites {
                 Cmd::Copy { dst, len, .. }
                 | Cmd::Fill { dst, len, .. }
                 | Cmd::CopyTextureToBuffer { dst, len, .. } => Some((*dst, *len)),
+                Cmd::Timestamp { dst } => Some((*dst, 8)),
                 _ => None,
             })
             .flat_map(|(dst, len)| pools.pool_ranges(dst, len as u64))

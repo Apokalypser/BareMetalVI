@@ -103,7 +103,7 @@ pub(super) fn sweep() {
         STATS[2].fetch_add(1, Relaxed);
         return;
     };
-    let mut views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = super::VIEWS.write().unwrap_or_else(|e| e.into_inner());
     if heaps().1 != changes {
         STATS[2].fetch_add(1, Relaxed);
         return;
@@ -208,6 +208,11 @@ fn copy(addr: u64, out: &mut [u8]) -> Option<bool> {
     }
 }
 
+/// M3c.0: per view index, the last 8 generations it was freed in and whether each had a V#.
+#[cfg(target_os = "macos")]
+pub(crate) static M3C_FREED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, [(u32, bool); 8]>>> =
+    std::sync::LazyLock::new(Default::default);
+
 fn sweep_table(views: &mut Views, named: &[(u32, u32)]) -> u64 {
     let mut marked = std::mem::take(&mut views.reclaim.0);
     for &(i, g) in named {
@@ -231,8 +236,21 @@ fn sweep_table(views: &mut Views, named: &[(u32, u32)]) -> u64 {
         if views.index.get(&view) != Some(&(i as u32)) {
             continue;
         }
+        #[cfg(target_os = "macos")]
+        {
+            use baremetal_metal::frame_time::Metric as M;
+            let m = [M::M3cFreedConst, M::M3cFreedPlacedBuf, M::M3cFreedPlacedTex][..].get(super::m3c_kind(&view) as usize).copied().unwrap_or(M::M3cFreedOther);
+            baremetal_metal::frame_time::count(m, 1);
+            // M3c.0: would this view carry a console V# (were guest descriptors on)?
+            let v = crate::native::descriptors::guest_words(&view, |_| None, crate::resource::owned_buffer_address)[0] != 0;
+            let mut freed = M3C_FREED.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = freed.entry(i as u32).or_default();
+            ring.rotate_right(1);
+            ring[0] = (generation, v);
+        }
         views.index.remove(&view);
         views.list[i].1 = generation.wrapping_add(1).max(1);
+        super::mirror::set_generation(i, views.list[i].1);
         views.free.push(i as u32);
         freed += 1;
     }
@@ -253,7 +271,7 @@ fn get(bits: &[u64], i: usize) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn table() -> (usize, usize, u64) {
-    let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = super::VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let entry = size_of::<(View, u32)>();
     let bytes = views.list.capacity() * entry + views.index.len() * entry * 3 / 2;
     (views.list.len(), views.free.len(), bytes as u64)
@@ -273,6 +291,7 @@ mod tests {
             list: Vec::new(),
             index: Default::default(),
             by_resource: Default::default(),
+            by_placed: Default::default(),
             free: Vec::new(),
             reclaim: Marks::new(),
         };

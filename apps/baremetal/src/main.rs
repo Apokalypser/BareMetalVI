@@ -28,6 +28,12 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use console::{Console, ConsoleRequest};
 
+/// The host's Rust allocations go to mimalloc: the submission thread allocates and frees per command,
+/// and the system allocator's free and realloc paths were several percent of that thread.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "baremetal",

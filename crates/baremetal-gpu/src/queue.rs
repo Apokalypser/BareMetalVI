@@ -241,10 +241,36 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null.
-    unsafe { out.write(TIMESTAMP_FREQUENCY) };
+    unsafe { out.write(if gpu_timestamps() { NANOS } else { TIMESTAMP_FREQUENCY }) };
     S_OK
 }
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
+const NANOS: u64 = 1_000_000_000;
+
+/// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): GPU timestamps are the Metal GPU clock when the work before them
+/// is done, in nanoseconds of the host's uptime clock (`CLOCK_UPTIME_RAW`, the clock the GPU's
+/// timestamps share on Apple silicon); the frequency and calibration say so. A title that scales its
+/// quality by its measured GPU time sees the GPU's time, not how long recording took. Off, they are
+/// the guest clock when recorded (100 MHz).
+pub(crate) fn gpu_timestamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_os = "macos") && baremetal_core::env_flag("BAREMETAL_GPU_TIMESTAMPS", true))
+}
+
+/// The host uptime clock in nanoseconds, the domain of Metal's GPU timestamps.
+fn uptime_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        const CLOCK_UPTIME_RAW: u32 = 8;
+        // SAFETY: a libSystem call with a valid clock id.
+        unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    clock::ticks(NANOS)
+}
 
 extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
     if gpu.is_null() || cpu.is_null() {
@@ -253,7 +279,7 @@ extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> H
     let count = clock::counter();
     // SAFETY: both out pointers were checked for null.
     unsafe {
-        gpu.write(clock::ticks_from_counter(count, TIMESTAMP_FREQUENCY));
+        gpu.write(if gpu_timestamps() { uptime_ns() } else { clock::ticks_from_counter(count, TIMESTAMP_FREQUENCY) });
         cpu.write(count);
     }
     S_OK
@@ -263,7 +289,8 @@ extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> H
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
-    /// The guest clock in [`TIMESTAMP_FREQUENCY`] ticks per second.
+    /// The guest clock in [`TIMESTAMP_FREQUENCY`] ticks per second, or the GPU clock in ns
+    /// ([`gpu_timestamps`]).
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
@@ -287,10 +314,21 @@ impl Written {
     pub(crate) fn value(self) -> u64 {
         match self {
             Written::Value(v) => v,
+            Written::GpuTimestamp if fake_gpu_time() => FAKE_TICKS.fetch_add(1, Ordering::Relaxed),
+            Written::GpuTimestamp if gpu_timestamps() => uptime_ns(),
             Written::GpuTimestamp => clock::ticks(TIMESTAMP_FREQUENCY),
             Written::SystemTimestamp => clock::counter(),
         }
     }
+}
+
+/// M3b.4 diagnosis (`BAREMETAL_FAKE_GPU_TIME=1`): GPU timestamps one tick apart, so a title that
+/// measures its GPU time with them sees almost none (does it lower its quality on what it measures?).
+static FAKE_TICKS: AtomicU64 = AtomicU64::new(1 << 40);
+
+fn fake_gpu_time() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_FAKE_GPU_TIME"))
 }
 
 /// Frames presented so far.
@@ -696,12 +734,15 @@ mod tests {
                 slot(q, offset + 8);
             let mut hz = 0;
             assert_eq!(frequency(q, &mut hz), S_OK);
-            assert_eq!(hz, 100_000_000);
+            assert_eq!(hz, if gpu_timestamps() { NANOS } else { TIMESTAMP_FREQUENCY });
             let cpu_hz = u128::from(clock::counter_frequency());
             let pair = || {
                 let (mut gpu, mut cpu) = (0, 0);
                 assert_eq!(calibrate(q, &mut gpu, &mut cpu), S_OK);
-                assert_eq!(u128::from(gpu), u128::from(cpu) * u128::from(hz) / cpu_hz);
+                // The GPU clock (uptime) has its own epoch; the guest clock is the CPU counter's.
+                if !gpu_timestamps() {
+                    assert_eq!(u128::from(gpu), u128::from(cpu) * u128::from(hz) / cpu_hz);
+                }
                 (gpu, cpu)
             };
             let before = pair();

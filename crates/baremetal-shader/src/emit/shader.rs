@@ -20,6 +20,19 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// view at index `i`, in 256ths of a mip ([`VIEW_MIN_LOD_STEPS`]; 0 for
 /// none).
 pub const VIEW_STRIDES: u8 = 255;
+/// M3b (`Options::view_lookup`): the root SRV slot (`t254`) of the title's resource heap itself,
+/// from its first byte: the shader reads a slot's record `[VIEW_RECORD_TAG, view, generation]`.
+/// M3b.4: now the host's slot table instead, `[view + 1, generation]` a slot (0: no view), written
+/// when the slot is mirrored, so a lookup sees the record the slot's entry was made from.
+pub const VIEW_RECORDS: u8 = 254;
+/// M3b: the root SRV slot (`t253`) of the host's view table: dwords 0-2 the number of views,
+/// the heap index of view 0 ([`VIEW_BASE`]) and the null entry's index; dword `4 + v` the live
+/// generation of view `v`.
+pub const VIEW_GENERATIONS: u8 = 253;
+/// M3b: the tag of a view record (`b"vVIE"`, `guest_descriptor::VIEW_TAG`).
+pub const VIEW_RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+/// M3b: the view index the host keeps as the null view: what a slot without a live record reads.
+pub const VIEW_NULL_INDEX: u32 = 0;
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.
@@ -29,13 +42,32 @@ pub const VIEW_MIN_LOD_STEPS: u32 = 256;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a buffer view's image word (dword [`HEAP_VIEWS`]` + i` of the view-stride table): a typed
+/// view the host wrote as a raw entry, which typed accesses read and write raw
+/// (`Options::typed_raw`), with its class at [`VIEW_TYPED_CLASS_SHIFT`] and its element count in
+/// [`VIEW_TYPED_COUNT_BITS`].
+pub const VIEW_TYPED_RAW: u32 = 1 << 31;
+/// The shift of a raw typed view's component class (two bits): [`TYPED_CLASS_32`],
+/// [`TYPED_CLASS_U16`], [`TYPED_CLASS_U8`] or [`TYPED_CLASS_F16`].
+pub const VIEW_TYPED_CLASS_SHIFT: u32 = 29;
+/// The bits of a raw typed view's element count.
+pub const VIEW_TYPED_COUNT_BITS: u32 = (1 << 27) - 1;
+/// Raw typed classes: 32-bit components (passed as bits), 16-bit and 8-bit unsigned integers,
+/// 16-bit floats.
+pub const TYPED_CLASS_32: u32 = 0;
+pub const TYPED_CLASS_U16: u32 = 1;
+pub const TYPED_CLASS_U8: u32 = 2;
+pub const TYPED_CLASS_F16: u32 = 3;
 /// Where the title-memory page table is bound: `t0` (a raw root SRV) in
 /// this space (see `emit` "Title memory").
 pub const MEMORY_SPACE: u32 = 2;
 /// Heap indices are clamped below these (views, samplers): the host's heaps
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices").
-pub const HEAP_VIEWS: u32 = 1 << 21;
+pub const HEAP_VIEWS: u32 = 1 << 22;
+/// M3b: where the view table starts in a resource heap (`Options::view_lookup`): the title's
+/// slots and the pairs lie below it, the views at `VIEW_BASE + view`, below `HEAP_VIEWS - 2`.
+pub const VIEW_BASE: u32 = 1 << 21;
 pub const HEAP_SAMPLERS: u32 = 2048;
 /// The heap index of the host's null raw buffer view (the null raw
 /// unordered access view at the index below), read instead of a slot that

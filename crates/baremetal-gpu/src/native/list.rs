@@ -5,7 +5,7 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use baremetal_backend::backend::{RootArgs, RootLayout, RootParam};
 use baremetal_backend::resources::{
@@ -26,25 +26,48 @@ pub struct PendingTyped {
     typed: Vec<u64>,
     explicit: Vec<u64>,
     explicit_count: usize,
-    /// The batch leaves typed candidates ordered even after their pending bits are drained.
-    batch_ordered: Option<BTreeSet<usize>>,
+    /// The batch leaves typed candidates ordered even after their pending bits are drained: one
+    /// bit a slot (a tree cost a node walk and often an allocation on every mirror).
+    batch_ordered: Option<Vec<u64>>,
 }
 
 impl PendingTyped {
     pub(super) fn new(track_batch: bool) -> Self {
-        Self { batch_ordered: track_batch.then(BTreeSet::new), ..Self::default() }
+        Self { batch_ordered: track_batch.then(Vec::new), ..Self::default() }
     }
 
     pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
-        self.batch_ordered.iter().flat_map(move |slots| slots.range(range.clone()).copied())
+        let words = self.batch_ordered.as_deref().unwrap_or(&[]);
+        let end = range.end.min(words.len() * 64);
+        let start = range.start.min(end);
+        (start >> 6..end.div_ceil(64)).flat_map(move |w| {
+            let mut bits = words[w];
+            if w == start >> 6 {
+                bits &= u64::MAX << (start & 63);
+            }
+            if w == (end - 1) >> 6 && end & 63 != 0 {
+                bits &= (1u64 << (end & 63)) - 1;
+            }
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    w * 64 + bit
+                })
+            })
+        })
     }
 
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
         if let Some(slots) = &mut self.batch_ordered {
+            let (word, bit) = (index >> 6, 1u64 << (index & 63));
             if is_typed {
-                slots.insert(index);
-            } else {
-                slots.remove(&index);
+                if word >= slots.len() {
+                    slots.resize(word + 1, 0);
+                }
+                slots[word] |= bit;
+            } else if let Some(w) = slots.get_mut(word) {
+                *w &= !bit;
             }
         }
         let word = index >> 6;
@@ -93,7 +116,9 @@ impl PendingTyped {
     pub(super) fn has_slot_metadata(&self, index: usize) -> bool {
         self.contains(index)
             || self.is_explicit(index)
-            || self.batch_ordered.as_ref().is_some_and(|slots| slots.contains(&index))
+            || self.batch_ordered.as_ref().is_some_and(|slots| {
+                slots.get(index >> 6).is_some_and(|w| (w >> (index & 63)) & 1 != 0)
+            })
     }
 
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
@@ -166,6 +191,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// entry, see `NativeHost::view_addresses`), made the first time a shader reads them and kept
     /// current by every mirrored write after that.
     pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
+    /// M3b.4: the slot table of `mirrored` (`[view + 1, generation]` a slot), shaders' `t254`.
+    pub slot_views: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
     /// Successful mirrors, including the mappings/resource identities they resolved against.
     pub mirrored: std::cell::RefCell<MirrorStamps>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
@@ -198,6 +225,11 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
     pub title_views: std::cell::RefCell<TitleViews>,
+    /// `BAREMETAL_GPU_VIEWS`: views whose image entry the backend keeps, by view index:
+    /// (generation, resource).
+    pub view_pins: std::cell::RefCell<std::collections::HashMap<u32, (u32, usize)>>,
+    /// Entries the GPU writes from those at the next submission: index -> [index, view, generation, 0].
+    pub view_jobs: std::cell::RefCell<std::collections::HashMap<u32, [u32; 4]>>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
@@ -568,11 +600,11 @@ pub(crate) struct BakeMeta {
 
 #[doc(hidden)]
 #[derive(Debug, Default)]
-pub struct BakeMetaCell(std::cell::OnceCell<BakeMeta>);
+pub struct BakeMetaCell(std::sync::OnceLock<BakeMeta>);
 
 impl Clone for BakeMetaCell {
     fn clone(&self) -> Self {
-        Self(std::cell::OnceCell::new())
+        Self(std::sync::OnceLock::new())
     }
 }
 
@@ -1849,6 +1881,11 @@ pub enum Cmd<B: GraphicsBackend> {
         len: usize,
         value: u8,
     },
+    /// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): the GPU clock written to 8 bytes at `dst` when the work
+    /// before it is done ([`crate::queue::Written::GpuTimestamp`]).
+    Timestamp {
+        dst: u64,
+    },
     CopyTexture {
         src: Rc<B::Texture>,
         src_mip: usize,
@@ -1968,6 +2005,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 len: *len,
                 value: *value,
             },
+            Cmd::Timestamp { dst } => Cmd::Timestamp { dst: *dst },
             Cmd::CopyTexture {
                 src,
                 src_mip,
@@ -2465,6 +2503,21 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// A copy of the recorded commands (a title may reset and re-record a list it submitted).
+    /// K2: `snapshot` and `merge_cmds(insertions)` in one pass: the commands are cloned straight
+    /// into the merged vector.
+    pub(super) fn snapshot_merged(&self, insertions: Vec<(usize, Cmd<B>)>) -> NativeList<B> {
+        let mut merged = Vec::with_capacity(self.cmds.len() + insertions.len());
+        let mut ins = insertions.into_iter().peekable();
+        for (idx, cmd) in self.cmds.iter().enumerate() {
+            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
+                merged.push(ins.next().expect("peeked").1);
+            }
+            merged.push(cmd.clone());
+        }
+        merged.extend(ins.map(|(_, cmd)| cmd));
+        NativeList { cmds: merged, notes: self.notes.clone(), ..NativeList::default() }
+    }
+
     pub fn snapshot(&self) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
@@ -2475,6 +2528,11 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
     /// rest of the list on the GPU (bottom-of-pipe value writes): byte fills.
+    /// A GPU timestamp written to 8 bytes at `at` ([`Cmd::Timestamp`]).
+    pub fn write_timestamp(&mut self, at: u64) {
+        self.cmds.push(Cmd::Timestamp { dst: at });
+    }
+
     pub fn write_value(&mut self, at: u64, value: u64, bytes: usize) {
         for (i, b) in value.to_le_bytes().iter().take(bytes).enumerate() {
             self.fill(at + i as u64, 1, *b);
@@ -3326,5 +3384,42 @@ mod title_view_cost {
             views.len()
         );
         assert_eq!(entries.len(), views.len());
+    }
+}
+
+#[cfg(test)]
+mod pending_typed_tests {
+    use super::PendingTyped;
+    use std::collections::BTreeSet;
+
+    /// The batch-ordered bits against a sorted set, over random sets and range queries.
+    #[test]
+    fn batch_ordered_matches_a_sorted_set() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut typed = PendingTyped::new(true);
+        let mut model = BTreeSet::new();
+        for _ in 0..5000 {
+            let index = next(700);
+            let on = next(3) != 0;
+            typed.set(index, on, false);
+            if on {
+                model.insert(index);
+            } else {
+                model.remove(&index);
+            }
+            let start = next(760);
+            let end = start + next(200);
+            let got: Vec<usize> = typed.batch_ordered(start..end).collect();
+            let want: Vec<usize> = model.range(start..end).copied().collect();
+            assert_eq!(got, want, "{start}..{end}");
+            assert_eq!(typed.has_slot_metadata(index), model.contains(&index) || typed.contains(index));
+        }
+        assert_eq!(PendingTyped::new(false).batch_ordered(0..64).count(), 0);
     }
 }

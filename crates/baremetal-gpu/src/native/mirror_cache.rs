@@ -238,7 +238,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
             true
         } else {
-            self.backend.write_descriptor(&heap.heap, index, &c.entry);
+            #[cfg(target_os = "macos")]
+            let hit = c.image.is_some() && self.view_hit_cached(heap, index, record);
+            #[cfg(not(target_os = "macos"))]
+            let hit = false;
+            if !hit {
+                self.backend.write_descriptor(&heap.heap, index, &c.entry);
+            }
             false
         };
         if let Some(pages) = &*heap.addresses.borrow() {
@@ -354,8 +360,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(c) = cache.get_mut(&record) else { return false };
         if !self.stamp_current(&c.stamp, memory, epoch) { return false; }
         let Some((entry, typed)) = &c.typed else { return false };
+        let typed = *typed;
         self.backend.write_descriptor(&heap.heap, index, entry);
-        self.typed_views.set(self.typed_views.get() + u64::from(*typed));
+        drop(cache);
+        // M3b.4: the slot now holds the typed entry: its view tag follows it.
+        #[cfg(target_os = "macos")]
+        self.m3b_pin(heap, index, record, typed);
+        self.typed_views.set(self.typed_views.get() + u64::from(typed));
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         true

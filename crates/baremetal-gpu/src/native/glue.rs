@@ -136,6 +136,11 @@ impl Drop for TitleGuard {
                 && let Some(t) = guard.as_mut()
             {
                 frame_time::count(Metric::TimerTicks, 1);
+                let _p38 = Timer::new(match self.kind {
+                    Metric::HoldSync => Metric::RefreshDropSync,
+                    Metric::HoldSubmit => Metric::RefreshDropSubmit,
+                    _ => Metric::RefreshDropOther,
+                });
                 refresh(&mut t.0);
             }
             if !std::thread::panicking()
@@ -159,6 +164,9 @@ impl Drop for TitleGuard {
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
         drop(self.guard.take());
+        if ON_SUBMIT_THREAD.with(|on| on.get()) {
+            frame_time::submit_phase(frame_time::SubmitPhase::Busy);
+        }
         if wake_timer {
             super::timer_wake::wake();
         }
@@ -168,7 +176,15 @@ impl Drop for TitleGuard {
 
 fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
-    let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    let on_submit = ON_SUBMIT_THREAD.with(|on| on.get());
+    if on_submit {
+        frame_time::submit_phase(frame_time::SubmitPhase::WaitTitle);
+    }
+    let guard = if on_submit { title_spin() } else { None };
+    let guard = guard.unwrap_or_else(|| TITLE.lock().unwrap_or_else(|e| e.into_inner()));
+    if on_submit {
+        p48_held(kind);
+    }
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
@@ -471,11 +487,56 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
+    if ON_SUBMIT_THREAD.with(|on| on.get()) {
+        p48_held(kind);
+    }
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
     guard.drain(false);
     Some(guard)
+}
+
+/// K5 (`BAREMETAL_TITLE_SPIN_US=N`): the submit thread's `TITLE`, by `try_lock` for up to N us;
+/// `None`: not taken (switch off, or still held after N us: block as before).
+fn title_spin() -> Option<std::sync::MutexGuard<'static, Option<Shared>>> {
+    static SPIN: OnceLock<u64> = OnceLock::new();
+    let spin = *SPIN.get_or_init(|| {
+        std::env::var("BAREMETAL_TITLE_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    if spin == 0 {
+        return None;
+    }
+    let mut since = None;
+    loop {
+        match TITLE.try_lock() {
+            Ok(g) => {
+                if since.is_some() {
+                    frame_time::count(Metric::TitleSpinWon, 1);
+                }
+                return Some(g);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t0 = *since.get_or_insert_with(std::time::Instant::now);
+                if t0.elapsed().as_micros() as u64 >= spin {
+                    frame_time::count(Metric::TitleSpinParked, 1);
+                    return None;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// p48: the submit thread holds `TITLE` for `kind`.
+fn p48_held(kind: Metric) {
+    use frame_time::SubmitPhase as P;
+    frame_time::submit_phase(match kind {
+        Metric::HoldSync => P::HoldSync,
+        Metric::HoldSubmit => P::HoldSubmit,
+        _ => P::HoldOther,
+    });
 }
 
 #[cfg(test)]
@@ -644,6 +705,9 @@ fn start_timer() {
                         if pending && !REFRESH_DUE.load(Ordering::Relaxed) {
                             REFRESH_DUE.store(true, Ordering::Release);
                         }
+                        if fence_express() {
+                            express_raise();
+                        }
                         continue;
                     };
                     let got = std::time::Instant::now();
@@ -673,7 +737,53 @@ fn start_timer() {
         });
 }
 
+fn fence_express() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::FENCE_EXPRESS))
+}
+
+/// `BAREMETAL_FENCE_EXPRESS`: the title's fences as of the last locked refresh. The `Rc`s are
+/// cloned and dropped only under [`TITLE`]; the timer thread only reads through them, holding this
+/// mutex, so a fence the title releases (`fence_released`) leaves the list before it is freed.
+struct ExpressFences(Vec<(usize, Rc<baremetal_metal::metal::Fence>)>);
+// SAFETY: the `Rc` counts are touched only under `TITLE` (see above).
+unsafe impl Send for ExpressFences {}
+static EXPRESS: Mutex<ExpressFences> = Mutex::new(ExpressFences(Vec::new()));
+
+/// Under `TITLE`: the express list follows the title's fences.
+fn express_publish(t: &MetalTitle) {
+    let mut e = EXPRESS.lock().unwrap_or_else(|e| e.into_inner());
+    e.0.clear();
+    e.0.extend(t.fences_by_key().map(|(k, f)| (k, f.clone())));
+}
+
+/// Without `TITLE` (it is busy): raises the title's fence values to what the GPU reached, so a
+/// title thread waiting on a fence event wakes now, not when the holder releases the lock.
+fn express_raise() {
+    if super::textures::COPY_BACK_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let e = EXPRESS.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, fence) in &e.0 {
+        fence.with_completed(|value| crate::fence::raise_host(*key as This, value));
+    }
+}
+
+fn fences_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::FENCES_BEFORE_PUMP))
+}
+
 fn refresh(t: &mut MetalTitle) {
+    // BAREMETAL_FENCES_BEFORE_PUMP=1: the title's fences are raised before the held work is
+    // pumped, not only after: a title thread waiting on a fence event wakes without waiting for
+    // the pump (milliseconds while the submit thread holds the lock), and again after it.
+    if fences_first() {
+        let _fences = Timer::new(Metric::TimerFences);
+        for (fence, value) in t.completed() {
+            crate::fence::sync_host(fence as This, value);
+        }
+    }
     // The 8 ms completion fallback is already slower than the periodic timer.
     // Keep its retry cadence even when a submit has announced a handoff.
     if !super::timer_wake::coalesce_pump()
@@ -722,6 +832,9 @@ fn refresh(t: &mut MetalTitle) {
     for (fence, value) in t.completed() {
         crate::fence::sync_host(fence as This, value);
     }
+    if fence_express() {
+        express_publish(t);
+    }
 }
 
 /// Runs `f` on the native host and a title list's recording.
@@ -743,7 +856,9 @@ fn with_list_kind<R>(
     if this.is_null() {
         return None;
     }
+    let p45 = P45Site::start();
     with_title_kind(kind, |t| {
+        let _p45 = p45.map(P45Site::locked);
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         super::list_local::materialize(t, &mut list);
@@ -765,11 +880,61 @@ fn with_list_raw_kind<R>(
     if this.is_null() {
         return None;
     }
+    let p45 = P45Site::start();
     with_title_kind(kind, |t| {
+        let _p45 = p45.map(P45Site::locked);
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+        super::list_local::apply_pending_targets(t, &mut list);
         f(t, &mut list)
     })
+}
+
+/// p45 (trace): a list op's TITLE wait and hold, by its call site in glue.rs.
+#[derive(Clone, Copy)]
+struct P45Site {
+    line: u32,
+    since: std::time::Instant,
+}
+
+struct P45Held(P45Site, std::time::Instant);
+
+impl P45Site {
+    #[track_caller]
+    fn start() -> Option<Self> {
+        let line = std::panic::Location::caller().line();
+        frame_time::enabled().then(|| P45Site { line, since: std::time::Instant::now() })
+    }
+
+    fn locked(self) -> P45Held {
+        P45Held(self, std::time::Instant::now())
+    }
+}
+
+impl Drop for P45Held {
+    fn drop(&mut self) {
+        use std::collections::BTreeMap;
+        static SITES: Mutex<BTreeMap<u32, [u64; 4]>> = Mutex::new(BTreeMap::new());
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let wait = self.1.duration_since(self.0.since).as_nanos() as u64;
+        let hold = self.1.elapsed().as_nanos() as u64;
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = sites.entry(self.0.line).or_default();
+        s[0] += 1;
+        s[1] += wait;
+        s[2] += hold;
+        s[3] += u64::from(wait > 1_000_000);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_none_or(|t| now.duration_since(t).as_secs() >= 30) {
+            *last = Some(now);
+            let report: Vec<String> = sites
+                .iter()
+                .map(|(l, s)| format!("{l}:{}/{:.1}/{:.1}/{}", s[0], s[1] as f64 / 1e6, s[2] as f64 / 1e6, s[3]))
+                .collect();
+            tracing::info!(sites = %report.join(" "), "p45 list lock sites (line:takes/wait_ms/hold_ms/over1ms)");
+        }
+    }
 }
 
 /// Only operations which cannot clone/drop an Rc or touch the host may use this helper.
@@ -782,6 +947,21 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
         return with_list(this, |_, l| f(l));
     }
     with_plain_list_inner(this, f)
+}
+
+/// `Close` of title list `this`: with `BAREMETAL_TRACE_BAKE_PREP`, its segments are bake-scanned
+/// (the title lock first, then the list's, the order submission and reset take them in).
+pub(crate) fn close_list(this: This) {
+    if this.is_null() || !super::textures::bake::prep_trace::on() {
+        return;
+    }
+    with_title(|t| {
+        let list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        let (found, fp) = t.bake_prep_scan(|s| super::list_local::visit_list(t, s, &list));
+        super::textures::bake::prep_trace::keep(super::list_local::prep_key(&list), found, fp);
+        super::textures::bake::prep_trace::CLOSE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 pub(super) fn with_plain_list_inner<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
@@ -1124,7 +1304,19 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             }
             Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
+                // The submit thread drives frames as the title's main thread does: it holds
+                // `TITLE` for most of a frame, so `BAREMETAL_TITLE_QOS=frame` promotes it too.
+                #[cfg(target_os = "macos")]
+                baremetal_platform::thread::promote_frame_thread();
                 let _busy = Timer::new(Metric::SubmitBusy);
+                frame_time::submit_phase(frame_time::SubmitPhase::Busy);
+                struct P48Idle;
+                impl Drop for P48Idle {
+                    fn drop(&mut self) {
+                        frame_time::submit_phase(frame_time::SubmitPhase::Idle);
+                    }
+                }
+                let _p48 = P48Idle;
                 let kind = job.kind();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
                 // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
@@ -1169,6 +1361,17 @@ fn run_job(job: Job) {
             let (keys, replaced) = kept.store(lists);
             replaced.into_iter().for_each(super::list_local::retire_list);
             let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
+            if env_set!("BAREMETAL_TRACE_HOLD") {
+                for r in &recordings {
+                    for c in r.done.iter().map(|(l, _)| l).chain(std::iter::once(&r.list)).flat_map(|l| l.cmds.iter()) {
+                        if let super::list::Cmd::Fill { dst, len, .. } = c
+                            && super::watched_fill(*dst, *len as u64)
+                        {
+                            tracing::info!("hold: job starts fill {dst:#x}");
+                        }
+                    }
+                }
+            }
             submit_now(queue as This, &Lists::Owned(&recordings));
         }),
         Job::ForgetList(list) => {
@@ -1268,6 +1471,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
                 let recording = std::mem::take(&mut *list);
                 list.fast.taken = true;
+                if env_set!("BAREMETAL_TRACE_HOLD") {
+                    // When the title hands over a fill: compare with `hold: late fill … sent` (title.rs).
+                    for c in recording.done.iter().map(|(l, _)| l).chain(std::iter::once(&recording.list)).flat_map(|l| l.cmds.iter()) {
+                        if let super::list::Cmd::Fill { dst, len, .. } = c
+                            && super::watched_fill(*dst, *len as u64)
+                        {
+                            tracing::info!("hold: title submits fill {dst:#x} to queue {:#x}", queue as usize);
+                        }
+                    }
+                }
                 (l as usize, Some(recording))
             })
             .collect();
@@ -1299,6 +1512,16 @@ fn apply_drew() {
 }
 
 fn submit_now(queue: This, lists: &Lists) {
+    // P0 (`BAREMETAL_SUBMIT_DELAY_US=n`): n µs of extra work per submission, to measure what the
+    // submit thread's time costs.
+    static DELAY: OnceLock<u64> = OnceLock::new();
+    let delay = *DELAY.get_or_init(|| std::env::var("BAREMETAL_SUBMIT_DELAY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if delay > 0 {
+        let until = std::time::Instant::now() + std::time::Duration::from_micros(delay);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -1491,6 +1714,11 @@ pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
+        // With `fences_first`: the value the GPU reached is raised before the pump as well.
+        if fences_first() {
+            let value = t.fence_value(fence as usize, initial);
+            crate::fence::sync_host(fence, value);
+        }
         t.pump();
         let value = t.fence_value(fence as usize, initial);
         crate::fence::sync_host(fence, value);
@@ -1504,7 +1732,12 @@ pub(crate) fn fence_released(fence: This) {
     if let Some(w) = submit_worker() {
         flush(w);
     }
-    with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
+    with_title_kind(Metric::HoldResource, |t| {
+        if fence_express() {
+            EXPRESS.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|(k, _)| *k != fence as usize);
+        }
+        t.forget_fence(fence as usize)
+    });
 }
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
@@ -2601,6 +2834,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     pipeline_trace::present(frame);
+    super::phase::present(frame, RECORDED.load(Ordering::Relaxed));
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
@@ -2725,6 +2959,18 @@ pub(crate) fn texture_created(res: This) {
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
+    let key: Option<super::list_local::TargetsKey> = (super::list_local::targets_local()
+        && !pass_on()
+        && !env_set!("BAREMETAL_DEBUG_NO_DEPTH_ATTACH"))
+    .then(|| {
+        let color = color.iter().map(|&h| crate::descriptor::rtv_record(h).map(|r| r.key())).collect();
+        (color, crate::descriptor::dsv_record(depth).map(|r| r.key()))
+    });
+    if let Some(key) = &key
+        && with_plain_list(this, |l| super::list_local::targets_fast(l, key)) == Some(true)
+    {
+        return;
+    }
     with_list_raw_kind(Metric::HoldListTargets, this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
         let depth_view = crate::descriptor::dsv_record(depth);
@@ -2747,7 +2993,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             l.targets = TargetFormats::default();
             l.target_keys.clear();
             l.list.set_render_targets(&[], None);
-            super::list_local::sync_targets(l);
+            super::list_local::sync_targets(t, l);
             warn_once("a render target the host cannot make; the passes that use it are refused");
             return;
         };
@@ -2763,7 +3009,10 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             l.targets.depth = None;
         }
         l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth).map(|(texture, _)| texture));
-        super::list_local::sync_targets(l);
+        super::list_local::sync_targets(t, l);
+        if let Some(key) = key {
+            super::list_local::publish_targets(t, key, l);
+        }
     });
 }
 
@@ -3505,6 +3754,11 @@ fn pass_tex(k: usize) -> String {
 }
 
 /// One piece of work, as it is recorded: its shaders, targets and the textures its tables name.
+fn pass_quiet() -> bool {
+    static Q: OnceLock<bool> = OnceLock::new();
+    *Q.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_PASSES_QUIET"))
+}
+
 fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compute: bool, n: u32) {
     let sh = stage_hashes(l.pipeline);
     let (reads, writes, none, keys) = if compute {
@@ -3530,6 +3784,11 @@ fn pass_note(t: &MetalTitle, l: &mut MetalList, kind: &str, outcome: &str, compu
         for k in keys.iter().chain(if compute { [].iter() } else { l.target_keys.iter() }) {
             if !ks.contains(k) { ks.push(*k); }
         }
+    }
+    // `BAREMETAL_TRACE_PASSES_QUIET=1` (M3b.4): keys only, no PASS lines, so a window of hundreds of
+    // presents follows the small textures' values (with DUMP_EACH and MAX_TEXELS) at a few MB.
+    if pass_quiet() {
+        return;
     }
     let at = l.list.cmds.len();
     l.list.notes.push((at, format!("kind={kind} n={n} out={outcome:?} sh={sh:?} tg={tg:?} rd={reads:?} wr={writes:?} none={none} topo={}", l.topology)));
@@ -3686,6 +3945,13 @@ fn pass_present(resource: This) {
         for key in keys {
             let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
+            // `BAREMETAL_TRACE_PASSES_MAX_TEXELS=<n>` (M3b.4): with DUMP_EACH, only textures of at
+            // most n texels (exposure, histograms) besides the presented one, to follow them per frame.
+            static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            let max = *MAX.get_or_init(|| std::env::var("BAREMETAL_TRACE_PASSES_MAX_TEXELS").ok().and_then(|v| v.parse().ok()));
+            if max.is_some_and(|m| w * h > m) && key != resource as usize {
+                continue;
+            }
             let hdr_bpp = hdr_target_bpp(info.format);
             let bpp = hdr_bpp.unwrap_or(match info.format {
                 11 | 16 => 8,
@@ -3748,7 +4014,9 @@ fn pass_present(resource: This) {
                     out.extend(raw.chunks_exact(bpp).flat_map(|p| [p[0], p[bpp / 2], p[bpp - 1]]));
                 }
             }
-            write_dump(dir, &name, &out);
+            if !pass_quiet() {
+                write_dump(dir, &name, &out);
+            }
             let dropped = if top > 0 { format!(" dropped={top} image={w}x{h}") } else { String::new() };
             eprintln!("PASSTEX present={num} key={key:#x} fmt={} {tw}x{th}{dropped} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
@@ -7269,6 +7537,11 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
         tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
     }
     with_plain_list(this, |l| l.list.write_value(address, value, bytes)).is_some()
+}
+
+/// A bottom-of-pipe GPU timestamp write (`BAREMETAL_GPU_TIMESTAMPS` (on unless `0`)).
+pub(crate) fn write_timestamp(this: This, address: u64) -> bool {
+    with_plain_list(this, |l| l.list.write_timestamp(address)).is_some()
 }
 
 /// A wait for a memory value, recorded at the current position of the list.

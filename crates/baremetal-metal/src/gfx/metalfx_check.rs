@@ -96,7 +96,10 @@ impl Check {
         pass: &UpscalePass<Rc<Texture>>,
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {
-        let [color, depth, motion, fsr] = [&pass.color, &pass.depth, &pass.motion, &pass.output];
+        let (Some(depth), Some(motion)) = (&pass.depth, &pass.motion) else {
+            return Err("no depth or motion bound".into());
+        };
+        let [color, depth, motion, fsr] = [&pass.color, depth, motion, &pass.output];
         let [color, depth, motion, fsr] = [&color.tex, &depth.tex, &motion.tex, &fsr.tex];
         let desc = TemporalDesc {
             input: [color.width(), color.height()],

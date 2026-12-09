@@ -9,7 +9,15 @@
 #include <setjmp.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
+#if defined(RT_X128_VEC)
+/* BAREMETAL_LIFT_X128_VEC: a vector member lets clang keep X128 locals in SIMD registers; without it they live in
+ * pairs of general registers and every NEON helper moves its operands across (fmov/mov.d each way). Bit copies only,
+ * so results are unchanged; the 16-byte alignment leaves every Cpu offset as it was. */
+typedef float rt_x128_v4f __attribute__((vector_size(16)));
+typedef union __attribute__((aligned(16))) { rt_x128_v4f v; u8 b[16]; u16 w[8]; u32 d[4]; u64 q[2]; float f[4]; double g[2]; s8 sb[16]; s16 sw[8]; s32 sd[4]; s64 sq[2]; } X128;
+#else
 typedef union { u8 b[16]; u16 w[8]; u32 d[4]; u64 q[2]; float f[4]; double g[2]; s8 sb[16]; s16 sw[8]; s32 sd[4]; s64 sq[2]; } X128;
+#endif
 
 /* Lazy EFLAGS. FK_RAW holds explicit bits in `c`: CF=1 ZF=2 SF=4 OF=8 PF=16. */
 enum { FK_RAW, FK_ADD, FK_ADC, FK_SUB, FK_SBB, FK_LOGIC, FK_INC, FK_DEC };
@@ -144,7 +152,17 @@ static inline u8 o_ld8(const u8 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE
 static inline void o_st8(u8 *p, u64 v) { __atomic_store_n(p, (u8)v, __ATOMIC_RELEASE); }
 /* 128-bit accesses have no LDAR/STLR: a barrier around the plain access. */
 static inline X128 o_ld128(const u8 *p) { X128 v = ld128(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+#if defined(RT_ST128_PAIR)
+/* BAREMETAL_LIFT_ST128_PAIR: an aligned 128-bit shared store as two 64-bit release stores (STLR, STLR) instead
+ * of a full barrier and one store. The x86 ordering is kept (each half is ordered after every earlier access, and
+ * the halves in order); the 16 bytes are no longer one single-copy-atomic store. */
+static inline void o_st128(u8 *p, X128 v) {
+  if (__builtin_expect(((uintptr_t)p & 7) == 0, 1)) {
+    __atomic_store_n((u64 *)p, v.q[0], __ATOMIC_RELEASE); __atomic_store_n((u64 *)(p + 8), v.q[1], __ATOMIC_RELEASE); return; }
+  __atomic_thread_fence(__ATOMIC_RELEASE); st128(p, v); }
+#else
 static inline void o_st128(u8 *p, X128 v) { __atomic_thread_fence(__ATOMIC_RELEASE); st128(p, v); }
+#endif
 static inline float o_ldf(const u8 *p) { u32 v = o_ld32(p); float f; memcpy(&f, &v, 4); return f; }
 static inline double o_ldg(const u8 *p) { u64 v = o_ld64(p); double f; memcpy(&f, &v, 8); return f; }
 static inline void o_stf(u8 *p, float f) { u32 v; memcpy(&v, &f, 4); o_st32(p, v); }

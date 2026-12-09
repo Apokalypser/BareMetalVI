@@ -1538,6 +1538,8 @@ mod tests {
                 wave32_host: true,
                 zero_copy_memory: false,
                 volume_uav_range: false,
+                typed_raw: false,
+                view_lookup: 0,
                 rect_list: false,
                 copy_params: [0; 32],
                 view_marks: false,

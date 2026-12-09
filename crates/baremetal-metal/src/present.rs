@@ -92,6 +92,14 @@ fn hdr_source(enabled: bool, format: MTLPixelFormat) -> bool {
     enabled && format == MTLPixelFormat::RGB10A2Unorm
 }
 
+/// `BAREMETAL_DRAWABLE_PREFETCH=1`: right after a present, the next drawable is asked for, so
+/// the next frame's present finds it waiting instead of holding its queue until the worker's
+/// `nextDrawable` returns (headless runs never present, which hid this wait).
+fn drawable_prefetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_DRAWABLE_PREFETCH").as_deref() == Ok("1"))
+}
+
 fn reporting_hdr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_REPORT_HDR").as_deref() == Ok("1"))
@@ -263,8 +271,11 @@ impl Metal {
             width: width as f64,
             height: height as f64,
         });
+        // Without display sync a present lands mid-scan: horizontal tears (intro video, 09.12.).
+        // `BAREMETAL_VSYNC=1` turns it on.
+        let sync = std::env::var("BAREMETAL_VSYNC").is_ok_and(|v| v == "1");
         // SAFETY: a plain BOOL property of CAMetalLayer.
-        let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
+        let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: sync] };
         Layer(layer)
     }
 }
@@ -478,6 +489,13 @@ impl PresentBackend for Metal {
             }
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);
+            // Not for a hidden window: macOS may never hand it one, and a pending request would
+            // make the next present wait for it.
+            if drawable_prefetch() && !HIDDEN.load(Ordering::Relaxed) && !surface.acquiring.replace(true) {
+                // A stale colour mode is dropped by the next present, as for any pending request.
+                surface.acquisition.send(hdr).map_err(|_| "drawable worker stopped")?;
+                crate::frame_time::count(crate::frame_time::Metric::DrawablePrefetched, 1);
+            }
             Ok(true)
         })
     }

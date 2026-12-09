@@ -283,7 +283,7 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
         let entry = start.checked_add(entry as usize)?;
         let record = host.entry_record(table, entry);
         if let Some(d) = deps {
-            d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&record))));
+            d.push_record(table, entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&record)));
         }
         // Read in place (#13): `view_buffer` takes no lock of the view table.
         match crate::descriptor::view_records().get(record).ok()? {
@@ -368,9 +368,239 @@ unsafe fn decode_guest_buf(handle: u64, check: u32) -> Option<(u64, u64, bool)> 
     Some((addr, size, is_cbv))
 }
 
+/// The heaps `list`'s heap-reading draws and dispatches name, with their tables' heaps (bake-scan
+/// workers get these prepared).
+pub(crate) fn native_list_heaps<'a, B: PresentBackend + DescriptorBackend>(list: &'a NativeList<B>, out: &mut Vec<&'a Rc<NativeHeap<B>>>) {
+    for cmd in &list.cmds {
+        let (heap, root) = match cmd {
+            Cmd::Draw { heaps: (Some(h), _), root, .. } | Cmd::Dispatch { heaps: (Some(h), _), root, .. } => (h, root),
+            _ => continue,
+        };
+        out.push(heap);
+        for r in root.iter().flatten() {
+            if let crate::native::list::Root::Table(th, _) = r {
+                out.push(th);
+            }
+        }
+    }
+}
+
+/// A title-owned value a bake-scan worker reads while the submit thread holds the title lock and
+/// waits for it; taken whole by `get`, so a closure captures the wrapper, not a field.
+pub(crate) struct Par<T>(pub(crate) T);
+
+/// p37: runs `f(0)` on this thread and `f(1)`..`f(n - 1)` on the fork pool, and returns when all
+/// returned (`std::thread::scope` semantics without starting threads each time).
+/// `BAREMETAL_PAR_POOL=0`: a fresh scoped thread per worker.
+pub(crate) fn par_run(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    match n {
+        0 => {}
+        1 => f(0),
+        _ if par_pool_off() => par_scoped(n, f),
+        // A second fork while one runs (another thread, or nested in a worker) gets fresh threads.
+        _ => match fork_pool().busy.try_lock() {
+            Ok(_busy) => fork_pool().run(n - 1, f),
+            Err(_) => par_scoped(n, f),
+        },
+    }
+}
+
+fn par_scoped(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    std::thread::scope(|s| {
+        for w in 1..n {
+            s.spawn(move || f(w));
+        }
+        f(0);
+    });
+}
+
+fn par_pool_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("BAREMETAL_PAR_POOL").as_deref() == Ok("0"))
+}
+
+/// How long a pool thread spins for the next fork before it sleeps (`BAREMETAL_PAR_SPIN_US`).
+fn par_spin() -> std::time::Duration {
+    static SPIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*SPIN.get_or_init(|| {
+        std::env::var("BAREMETAL_PAR_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(300)
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct PoolJob {
+    generation: u64,
+    helpers: usize,
+    f: *const (dyn Fn(usize) + Sync + 'static),
+}
+// SAFETY: `f` is called only while `ForkPool::run` waits for it (see there).
+unsafe impl Send for PoolJob {}
+
+struct ForkPool {
+    job: std::sync::Mutex<Option<PoolJob>>,
+    wake: std::sync::Condvar,
+    generation: std::sync::atomic::AtomicU64,
+    remaining: std::sync::atomic::AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+    started: std::sync::Mutex<usize>,
+    busy: std::sync::Mutex<()>,
+}
+
+fn fork_pool() -> &'static ForkPool {
+    static POOL: std::sync::OnceLock<ForkPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| ForkPool {
+        job: std::sync::Mutex::new(None),
+        wake: std::sync::Condvar::new(),
+        generation: std::sync::atomic::AtomicU64::new(0),
+        remaining: std::sync::atomic::AtomicUsize::new(0),
+        panicked: std::sync::atomic::AtomicBool::new(false),
+        started: std::sync::Mutex::new(0),
+        busy: std::sync::Mutex::new(()),
+    })
+}
+
+impl ForkPool {
+    fn run(&'static self, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
+        use std::sync::atomic::Ordering;
+        {
+            let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
+            while *started < helpers {
+                *started += 1;
+                let index = *started;
+                std::thread::Builder::new()
+                    .name(format!("baremetal fork {index}"))
+                    .spawn(move || self.worker(index))
+                    .expect("fork pool thread");
+            }
+        }
+        self.remaining.store(helpers, Ordering::Release);
+        {
+            let mut job = self.job.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = self.generation.load(Ordering::Relaxed) + 1;
+            // SAFETY: only the lifetime is widened; `run` returns after every helper is done with `f`.
+            let f = unsafe {
+                std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f)
+            };
+            *job = Some(PoolJob { generation, helpers, f });
+            self.generation.store(generation, Ordering::Release);
+        }
+        self.wake.notify_all();
+        let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0)));
+        while self.remaining.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+        if let Err(payload) = mine {
+            std::panic::resume_unwind(payload);
+        }
+        assert!(!self.panicked.swap(false, Ordering::AcqRel), "a fork pool worker panicked");
+    }
+
+    fn worker(&self, index: usize) {
+        use std::sync::atomic::Ordering;
+        let mut seen = 0u64;
+        loop {
+            let since = std::time::Instant::now();
+            while self.generation.load(Ordering::Acquire) == seen {
+                if since.elapsed() < par_spin() {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let job = self.job.lock().unwrap_or_else(|e| e.into_inner());
+                drop(self.wake.wait_while(job, |j| j.is_none_or(|j| j.generation == seen)).unwrap_or_else(|e| e.into_inner()));
+                break;
+            }
+            let Some(job) = *self.job.lock().unwrap_or_else(|e| e.into_inner()) else { continue };
+            if job.generation == seen {
+                continue;
+            }
+            seen = job.generation;
+            if index <= job.helpers {
+                // SAFETY: `run` keeps `f` alive until `remaining` is zero, which needs this decrement.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job.f)(index) }));
+                if done.is_err() {
+                    self.panicked.store(true, Ordering::Release);
+                }
+                self.remaining.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// p36 (trace): a worker's start latency, counted now, and its busy time, counted on drop.
+pub(crate) struct ParWorkerTimer(Option<std::time::Instant>);
+
+pub(crate) fn par_worker_timer(spawned_at: Option<std::time::Instant>) -> ParWorkerTimer {
+    if let Some(at) = spawned_at {
+        ft::count(Metric::ParStart, at.elapsed().as_nanos() as u64);
+    }
+    ParWorkerTimer(spawned_at.map(|_| std::time::Instant::now()))
+}
+
+impl Drop for ParWorkerTimer {
+    fn drop(&mut self) {
+        if let Some(t) = self.0 {
+            ft::count(Metric::ParWork, t.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
+/// p36: every worker of the fork begun at `scope` is spawned.
+pub(crate) fn par_spawned(scope: Option<std::time::Instant>) {
+    if let Some(t) = scope {
+        ft::count(Metric::ParSpawn, t.elapsed().as_nanos() as u64);
+    }
+}
+
+/// p36: the fork begun at `scope` joined.
+pub(crate) fn par_scope_done(scope: Option<std::time::Instant>) {
+    if let Some(t) = scope {
+        ft::count(Metric::ParScope, t.elapsed().as_nanos() as u64);
+        ft::count(Metric::ParForks, 1);
+    }
+}
+// SAFETY: workers only read what they are handed, nothing else touches it until the join, and
+// nothing they are handed is dropped on a worker (`list_local::par_scan`, `Title::held_par`).
+unsafe impl<T> Send for Par<T> {}
+unsafe impl<T> Sync for Par<T> {}
+impl<T: Copy> Par<T> {
+    pub(crate) fn get(&self) -> T {
+        self.0
+    }
+}
+
+/// A held segment's scan on a worker: found by heap address, the scan's own hash, buffers, deps.
+type HeldRaw<B> = (Vec<(u64, Vec<usize>, u64, Work)>, u64, Vec<BufRec>, HeldDeps<B>);
+
 /// A decoded guest V# by slot address; the check word stands in for the V# bytes, so a hit
 /// skips the second 16-byte load and its checksum.
-type GuestBufCache = HashMap<u64, (u32, u64, u64, bool)>;
+#[derive(Default)]
+struct GuestBufCache {
+    map: HashMap<u64, (u32, u64, u64, bool)>,
+    /// `BAREMETAL_BAKE_GUEST_DIRECT=1`: [handle, check | cbv << 32, addr, size] at
+    /// `(handle / 32) % GUEST_DIRECT`, made (zeroed, so calloc) at the first lookup.
+    direct: Option<Box<[[u64; 4]]>>,
+}
+
+const GUEST_DIRECT: usize = 1 << 17;
+
+fn guest_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_BAKE_GUEST_DIRECT").as_deref() == Ok("1"))
+}
+
+impl GuestBufCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+}
 
 /// [`decode_guest_buf`] through `cache`.
 ///
@@ -378,6 +608,18 @@ type GuestBufCache = HashMap<u64, (u32, u64, u64, bool)>;
 /// As [`decode_guest_buf`].
 #[inline]
 unsafe fn decode_guest_buf_cached(cache: &mut GuestBufCache, handle: u64, check: u32) -> Option<(u64, u64, bool)> {
+    if guest_direct() {
+        let direct = cache.direct.get_or_insert_with(|| vec![[0u64; 4]; GUEST_DIRECT].into_boxed_slice());
+        let slot = &mut direct[(handle / 32) as usize % GUEST_DIRECT];
+        if slot[0] == handle && slot[1] as u32 == check && check != 0 {
+            return Some((slot[2], slot[3], slot[1] >> 32 != 0));
+        }
+        // SAFETY: forwarded from the caller.
+        let (addr, size, cbv) = unsafe { decode_guest_buf(handle, check) }?;
+        *slot = [handle, u64::from(check) | u64::from(cbv) << 32, addr, size];
+        return Some((addr, size, cbv));
+    }
+    let cache = &mut cache.map;
     if let Some(&(c, addr, size, cbv)) = cache.get(&handle)
         && c == check
     {
@@ -424,7 +666,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                     .as_deref_mut()
                     .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
             {
-                d.records.push((table.clone(), entry, entry + 1, cached.rec_hash));
+                d.push_record(table, entry, entry + 1, cached.rec_hash);
             }
             return cached.resolved;
         }
@@ -437,7 +679,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 .as_deref_mut()
                 .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
         {
-            d.records.push((table.clone(), entry, entry + 1, rec_hash));
+            d.push_record(table, entry, entry + 1, rec_hash);
         }
         let Some(ticket) = vvie_ticket(&record) else {
             if let Some(cache) = raw_view_cache.as_deref_mut() {
@@ -472,7 +714,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 constant.then_some((*address, *size)),
             ),
             _ => {
-                let resources = host.resources_borrow();
+                let resources = host.resources_shared();
                 let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
                 match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
                     Some((addr, size)) => (
@@ -928,6 +1170,33 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
+    /// On a bake-scan worker (`par`): the records, by a pointer to the list's own `Rc`, until
+    /// [`Self::settle`] clones them on the submit thread.
+    pending: Vec<(*const Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
+    par: bool,
+}
+
+impl<B: PresentBackend + DescriptorBackend> HeldDeps<B> {
+    fn new(hash_mode: HeldHashMode, par: bool) -> Self {
+        Self { records: Vec::new(), words: Vec::new(), hash_mode, pending: Vec::new(), par }
+    }
+
+    fn push_record(&mut self, table: &Rc<NativeHeap<B>>, at: usize, end: usize, hash: HeldHash) {
+        if self.par {
+            self.pending.push((std::ptr::from_ref(table), at, end, hash));
+        } else {
+            self.records.push((table.clone(), at, end, hash));
+        }
+    }
+
+    /// The pending records as records (submit thread, after the join; the lists are still held).
+    fn settle(&mut self) {
+        for (table, at, end, hash) in self.pending.drain(..) {
+            // SAFETY: points into a held list's commands, alive and unchanged since the worker read it.
+            self.records.push((unsafe { &*table }.clone(), at, end, hash));
+        }
+        self.par = false;
+    }
 }
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
@@ -942,7 +1211,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { words: vec![(0x10, word)], ..HeldDeps::new(HeldHashMode::Legacy, false) };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -1374,6 +1643,26 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
 }
 
 impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
+    /// [`Self::clear_reuse`] keeping the `by_heap` entries (a worker's, made on the submit thread).
+    fn clear_keep_heaps(&mut self) {
+        self.seen_buffers.clear();
+        self.seen_texture_words.clear();
+        self.seen_tables.clear();
+        self.seen_fast_tables.clear();
+        self.seen_indices.clear();
+        for (heap_start, (_, indices, _, draws)) in self.by_heap.iter_mut() {
+            if let Some(bits) = self.seen_bits_by_heap.get_mut(heap_start) {
+                for &idx in indices.iter() {
+                    if let Some(w) = bits.get_mut(idx >> 6) {
+                        *w = 0;
+                    }
+                }
+            }
+            indices.clear();
+            *draws = 0;
+        }
+    }
+
     fn clear_reuse(&mut self) {
         self.seen_buffers.clear();
         self.seen_texture_words.clear();
@@ -1427,6 +1716,10 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// With `bufs`: the records and words read besides.
     deps: Option<HeldDeps<B>>,
     since: Option<std::time::Instant>,
+    /// A bake-scan worker's scan (`BAREMETAL_BAKE_PAR`): makes no `by_heap` entry (an Rc clone);
+    /// a heap not prepared sets `par_missed` and the submission is scanned serially instead.
+    par_worker: bool,
+    par_missed: bool,
 }
 
 /// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
@@ -1465,7 +1758,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             raw_view_cache: HashMap::default(),
             record_buf_cache: HashMap::default(),
             record_buf_cache_epoch: crate::resource::object_epoch(),
-            guest_buf_cache: HashMap::default(),
+            guest_buf_cache: GuestBufCache::new(),
             fast_bufs: 0,
             seen_dep_records: HashSet::default(),
             seen_dep_words: HashSet::default(),
@@ -1478,7 +1771,89 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             bufs: None,
             deps: None,
             since: None,
+            par_worker: false,
+            par_missed: false,
         }
+    }
+
+    /// Opens the scan as its first visit would (`begin_mirror_scope`), on the submit thread.
+    pub(crate) fn open_scope(&mut self, title: &Title<B>) {
+        if self.since.is_none() {
+            self.since = Some(std::time::Instant::now());
+            title.host.begin_mirror_scope();
+        }
+    }
+
+    /// Makes this a worker's scan for `heaps` (on the submit thread, before the fork).
+    pub(crate) fn par_prepare(&mut self, heaps: &[&Rc<NativeHeap<B>>]) {
+        self.since = Some(std::time::Instant::now());
+        self.par_worker = true;
+        self.par_missed = false;
+        let name: Rc<str> = Rc::from("bake-par");
+        for part in [&mut self.draws, &mut self.dispatches] {
+            for &h in heaps {
+                part.by_heap.entry(h.start).or_insert_with(|| (h.clone(), Vec::new(), name.clone(), 0));
+            }
+        }
+    }
+
+    pub(crate) fn par_missed(&self) -> bool {
+        self.par_missed
+    }
+
+    /// Ready for the next held segment on a worker: as `clear_reuse_keep_caches`, the prepared
+    /// `by_heap` entries kept.
+    fn par_clear_item(&mut self, hash_mode: HeldHashMode) {
+        self.flush_counts();
+        self.buf.clear();
+        self.records.clear();
+        self.vvie_records.clear();
+        self.seen_dep_records.clear();
+        self.seen_dep_words.clear();
+        self.found.clear();
+        self.draws.clear_keep_heaps();
+        self.dispatches.clear_keep_heaps();
+        self.fp.set(0);
+        self.probe_only = false;
+        self.bufs = Some(Vec::new());
+        self.deps = Some(HeldDeps::new(hash_mode, true));
+    }
+
+    /// What this worker scan found, by heap address (no Rc moves): `(heap, indices, draws, work)`.
+    fn take_found_raw(&mut self) -> Vec<(u64, Vec<usize>, u64, Work)> {
+        let mut out = Vec::new();
+        for (part, work) in [(&mut self.draws, Work::Draws), (&mut self.dispatches, Work::Dispatches)] {
+            for (&heap_start, (_, indices, _, draws)) in part.by_heap.iter_mut() {
+                if indices.is_empty() && *draws == 0 {
+                    continue;
+                }
+                if let Some(bits) = part.seen_bits_by_heap.get_mut(&heap_start) {
+                    for &idx in indices.iter() {
+                        if let Some(w) = bits.get_mut(idx >> 6) {
+                            *w = 0;
+                        }
+                    }
+                }
+                out.push((heap_start, std::mem::take(indices), std::mem::take(draws), work));
+            }
+        }
+        out
+    }
+
+    /// Drops what a missed worker scan found (on the submit thread).
+    pub(crate) fn take_found_par(&mut self) -> usize {
+        self.par_worker = false;
+        self.since = None;
+        self.take_found().len()
+    }
+
+    /// What worker scan `other` found, into this scan (on the submit thread, after the join).
+    pub(crate) fn absorb_par(&mut self, title: &Title<B>, other: &mut Self) {
+        let mut found = other.take_found();
+        found.retain(|e| !e.1.is_empty() || e.3 > 0);
+        self.absorb(title, &found);
+        other.par_worker = false;
+        other.since = None;
     }
 
     pub(crate) fn clear_reuse(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
@@ -1585,6 +1960,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         if !is_heap_draw(b) {
             return;
         }
+        let _visit_timer = ft::Timer::new(Metric::BakeVisit);
+        ft::count(Metric::BakeVisits, 1);
         if self.since.is_none() {
             self.since = Some(std::time::Instant::now());
             title.host.begin_mirror_scope();
@@ -1610,6 +1987,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fast,
             bufs,
             deps,
+            par_worker,
+            par_missed,
             ..
         } = self;
         let ScanPart {
@@ -1624,9 +2003,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             if work == Work::Draws { draws } else { dispatches };
         let probe_only = *probe_only;
         let fast = *fast;
-        let entry = by_heap
-            .entry(heap.start)
-            .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
+        let entry = if *par_worker {
+            let Some(entry) = by_heap.get_mut(&heap.start) else {
+                *par_missed = true;
+                return;
+            };
+            entry
+        } else {
+            by_heap.entry(heap.start).or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0))
+        };
         entry.3 += 1;
         let count = heap.count;
         let heap_start = heap.start;
@@ -1645,6 +2030,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         });
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
+            let _p29 = ft::Timer::new(Metric::BakeVisitTexIdx);
             let has_tex_idx = b.bake_meta().has_tex_idx;
             let _tex_idx_timer = (deps.is_none() && has_tex_idx)
                 .then(|| ft::Timer::new(Metric::SyncNamedScanTexIdx));
@@ -1796,6 +2182,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             if addr == 0 || max_len == 0 || !seen_buffers.insert((heap_start, addr, max_len)) {
                 return;
             }
+            let _p29 = ft::Timer::new(Metric::BakeVisitBytes);
             if fast && !probe_only {
                 *fast_bufs += 1;
                 if bufs.is_none() {
@@ -1896,6 +2283,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     scan_bytes(&mut entry.1, seen_indices, seen_bits, a, CBV_BYTES, true, "root_cbv");
                 }
                 RootRef::Table(th, at) if th.kind == HeapKind::Resource => {
+                    ft::count(Metric::BakeTablesSeen, 1);
                     let end = table_span_end(b, slot, at, th);
                     let span_len = end.saturating_sub(at);
                     let sbuf_mask = ps_sbuf_mask_for_slot(b, slot, span_len);
@@ -1907,6 +2295,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             std::collections::hash_map::Entry::Occupied(mut o) => {
                                 let new = sbuf_mask & !*o.get();
                                 if new == 0 {
+                                    ft::count(Metric::BakeTablesDeduped, 1);
                                     continue;
                                 }
                                 *o.get_mut() |= new;
@@ -1917,11 +2306,14 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             }
                         }
                     } else if !seen_tables.insert((heap_start, th.start, at, end, sbuf_mask)) {
+                        ft::count(Metric::BakeTablesDeduped, 1);
                         continue;
                     }
                     let skip = |e: usize| only.is_some_and(|m: u64| m >> (e - at) & 1 == 0);
                     {
                         let _table_timer = deps.is_none().then(|| ft::Timer::new(Metric::SyncNamedScanTables));
+                        let _p29 = ft::Timer::new(Metric::BakeVisitTables);
+                        ft::count(Metric::BakeTableRecords, span_len as u64);
                         records.clear();
                         vvie_records.clear();
                         found.clear();
@@ -2018,7 +2410,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     fp.set(fp_val);
                                 }
                                 if seen_dep_records.insert((th.start, at, end)) {
-                                    d.records.push((th.clone(), at, end, rec_hash));
+                                    d.push_record(th, at, end, rec_hash);
                                 }
                             } else if readable {
                                 for e in at..end {
@@ -2072,9 +2464,17 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     }
                                 }
                             }
+                            if span_trace::on() {
+                                let walked = (at..end).filter(|&e| !skip(e));
+                                let views = walked
+                                    .clone()
+                                    .filter(|&e| crate::native::host::record_at(th.start + e as u64 * step)[..4] == *b"vVIE")
+                                    .count();
+                                span_trace::note(walked.count(), views, deps.is_some());
+                            }
                             if !vvie_records.is_empty() {
                                 let views = crate::descriptor::view_records();
-                                let resources = host.resources_borrow();
+                                let resources = host.resources_shared();
                                 for &(k, rec) in vvie_records.iter() {
                                     let Some(ticket) = vvie_ticket(&rec) else { continue };
                                     let Ok(view) = views.get(rec) else { continue };
@@ -2130,7 +2530,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             if let Some(d) = deps.as_mut()
                                 && seen_dep_records.insert((th.start, at, end))
                             {
-                                d.records.push((th.clone(), at, end, d.hash_mode.records(records)));
+                                d.push_record(th, at, end, d.hash_mode.records(records));
                             }
                             if any_vvie {
                                 let views = crate::descriptor::view_records();
@@ -2483,6 +2883,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse_with_maps(self.host.memory(), sub_fast, sub_maps.clone());
         let mut reval_map_cache = [(0u64, 0u64, 0usize, 0usize, 0u64, 0u64); 4];
+        // `BAREMETAL_BAKE_PAR`: the segments to scan afresh, scanned together after the loop.
+        let par_workers = crate::native::list_local::bake_par().filter(|_| !verify);
+        let mut misses: Vec<usize> = Vec::new();
         for (n, list) in held.iter().enumerate() {
             if !list.has_heap_work() {
                 continue;
@@ -2526,7 +2929,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             };
             if let Some(found) = hit {
                 skipped += 1;
-                scan.absorb(self, found);
+                {
+                    let _p38 = ft::Timer::new(Metric::HeldAbsorb);
+                    scan.absorb(self, found);
+                }
                 if verify {
                     let (fresh, _, fresh_bufs, _) =
                         self.fresh_found(&mut sub, list, hash_mode);
@@ -2550,10 +2956,62 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 continue;
             }
             scanned += 1;
+            if par_workers.is_some() {
+                misses.push(n);
+                continue;
+            }
             let (found, fp, bufs, deps) =
                 self.fresh_found(&mut sub, list, hash_mode);
             scan.absorb(self, &found);
             cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+        }
+        if let Some(workers) = par_workers
+            && !misses.is_empty()
+        {
+            let lists: Vec<&Rc<NativeList<B>>> = misses.iter().map(|&n| &held[n]).collect();
+            // `BAREMETAL_BAKE_PAR=verify`: serial, parallel, serial again, as for the lists.
+            let found_set = |f: &HeapFound<B>| -> std::collections::BTreeSet<(u64, usize)> {
+                f.iter().flat_map(|(h, ix, ..)| ix.iter().map(|&i| (h.start, i))).collect()
+            };
+            let verify_par = crate::native::list_local::bake_par_verify() && lists.len() >= 2;
+            let before: Vec<_> = if verify_par {
+                lists.iter().map(|l| found_set(&self.fresh_found(&mut sub, l, hash_mode).0)).collect()
+            } else {
+                Vec::new()
+            };
+            let p38_par = ft::Timer::new(Metric::HeldParMs);
+            let results = if lists.len() >= 2 { self.held_par(scan, &lists, workers, hash_mode, &sub_maps, sub_fast) } else { None };
+            if verify_par && let Some(results) = &results {
+                for (i, l) in lists.iter().enumerate() {
+                    let after = found_set(&self.fresh_found(&mut sub, l, hash_mode).0);
+                    if before[i] != after {
+                        ft::count(Metric::BakeParTransient, 1);
+                        continue;
+                    }
+                    ft::count(Metric::BakeParChecked, 1);
+                    if found_set(&results[i].0) != after {
+                        ft::count(Metric::BakeParMismatch, 1);
+                        tracing::warn!(segment = i, par = results[i].0.len(), "BAREMETAL_BAKE_PAR=verify: a held segment's parallel scan disagreed");
+                    }
+                }
+            }
+            drop(p38_par);
+            let _p38 = ft::Timer::new(Metric::HeldAbsorb);
+            match results {
+                Some(results) => {
+                    for (list, (found, fp, bufs, deps)) in lists.iter().copied().zip(results) {
+                        scan.absorb(self, &found);
+                        cache.insert(Rc::as_ptr(list) as usize, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+                    }
+                }
+                None => {
+                    for list in lists {
+                        let (found, fp, bufs, deps) = self.fresh_found(&mut sub, list, hash_mode);
+                        scan.absorb(self, &found);
+                        cache.insert(Rc::as_ptr(list) as usize, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+                    }
+                }
+            }
         }
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
@@ -2580,6 +3038,111 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
+    /// [`Self::fresh_found`] for each of `lists` on `workers` threads (title lock held, the submit
+    /// thread waiting at the join); `None`: a worker met a heap not prepared, scan serially.
+    fn held_par(
+        &mut self,
+        scan: &mut HeapDrawScan<B>,
+        lists: &[&Rc<NativeList<B>>],
+        workers: usize,
+        hash_mode: HeldHashMode,
+        maps: &Rc<[crate::native::addr::Mapping]>,
+        fast: bool,
+    ) -> Option<Vec<(HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>)>> {
+        let mut heaps = Vec::new();
+        for l in lists {
+            native_list_heaps(l, &mut heaps);
+        }
+        heaps.sort_by_key(|h| Rc::as_ptr(h));
+        heaps.dedup_by_key(|h| Rc::as_ptr(h));
+        // What a worker would otherwise do to the title: open the scope, then cache readability.
+        scan.open_scope(self);
+        for h in &heaps {
+            self.host.records_readable_heap(h);
+        }
+        let workers = workers.min(lists.len());
+        let mut scans = std::mem::take(&mut self.held_par_scratch);
+        scans.truncate(workers);
+        for s in &mut scans {
+            s.clear_reuse_with_maps(self.host.memory(), fast, maps.clone());
+        }
+        while scans.len() < workers {
+            scans.push(HeapDrawScan::new_fast_with_maps(self.host.memory(), fast, maps.clone()));
+        }
+        for s in &mut scans {
+            s.par_prepare(&heaps);
+        }
+        let mut slots: Vec<Option<HeldRaw<B>>> = (0..lists.len()).map(|_| None).collect();
+        {
+            let resources = self.host.resources_borrow();
+            let shared = Par(std::ptr::from_ref(&*resources).cast::<()>());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let (title, work, out) = (Par(&*self), Par(lists), Par(slots.as_mut_ptr()));
+            let p36_scope = ft::start();
+            let scans_at = Par(scans.as_mut_ptr());
+            par_run(scans.len(), &|w| {
+                {
+                    let (title, work, out, next, shared) = (&title, &work, &out, &next, &shared);
+                    let p36_at = p36_scope;
+                    {
+                        let _p36 = par_worker_timer(p36_at);
+                        let (t, lists) = (title.get(), work.get());
+                        // SAFETY: worker `w` alone uses scan `w`, and writes only the slots of the
+                        // items it took from `next`.
+                        let scan = unsafe { &mut *scans_at.get().add(w) };
+                        crate::native::host::PAR_RESOURCES.with(|c| c.set(shared.get()));
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(list) = lists.get(i) else { break };
+                            scan.par_clear_item(hash_mode);
+                            scan.visit_native_list(t, list);
+                            let deps = scan.deps.take().expect("set by par_clear_item");
+                            let bufs = scan.bufs.take().unwrap_or_default();
+                            let raw = (scan.take_found_raw(), scan.fp.get(), bufs, deps);
+                            // SAFETY: slot `i` is this worker's alone (see above).
+                            unsafe { *out.get().add(i) = Some(raw) };
+                        }
+                        crate::native::host::PAR_RESOURCES.with(|c| c.set(std::ptr::null()));
+                    }
+                }
+            });
+            par_scope_done(p36_scope);
+        }
+        let missed = scans.iter().any(HeapDrawScan::par_missed);
+        for s in &mut scans {
+            s.par_worker = false;
+            s.since = None;
+            s.bufs = None;
+            s.deps = None;
+        }
+        self.held_par_scratch = scans;
+        if missed {
+            ft::count(Metric::BakeParSerial, 1);
+            return None;
+        }
+        ft::count(Metric::BakeParHeld, 1);
+        ft::count(Metric::BakeParHeldSegs, lists.len() as u64);
+        let name: Rc<str> = Rc::from("bake-par");
+        Some(
+            slots
+                .into_iter()
+                .map(|slot| {
+                    let (raw, fp, bufs, mut deps) = slot.expect("every segment was scanned");
+                    deps.settle();
+                    let fp = deps_fp(fp, &deps);
+                    let found = raw
+                        .into_iter()
+                        .map(|(start, indices, draws, work)| {
+                            let heap = heaps.iter().find(|h| h.start == start).expect("a prepared heap");
+                            ((*heap).clone(), indices, name.clone(), draws, work)
+                        })
+                        .collect();
+                    (found, fp, bufs, deps)
+                })
+                .collect(),
+        )
+    }
+
     /// What one segment's draws and dispatches name, scanned on its own using `sub` scratch.
     fn fresh_found(
         &self,
@@ -2589,7 +3152,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     ) -> (HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>) {
         sub.clear_reuse_keep_caches();
         sub.bufs = Some(Vec::new());
-        sub.deps = Some(HeldDeps { records: Vec::new(), words: Vec::new(), hash_mode });
+        sub.deps = Some(HeldDeps::new(hash_mode, false));
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
         sub.visit_native_list(self, list);
@@ -2763,7 +3326,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.probe_only = true;
         // The texture-index records and words (#797's base view among them) are not in the
         // buffers' hash: fold them in as `fresh_found` does.
-        sub.deps = Some(HeldDeps { records: Vec::new(), words: Vec::new(), hash_mode: HeldHashMode::Legacy });
+        sub.deps = Some(HeldDeps::new(HeldHashMode::Legacy, false));
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
     }
@@ -2788,7 +3351,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         draws: u64,
         work: Work,
     ) -> Sources {
-        self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, ensure_memo_mode(), ensure_fast_mode())
+        let sources = self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, ensure_memo_mode(), ensure_fast_mode());
+        // M3b.4: the slots draws read bindless, as they stand now, against their views' pins.
+        // Pins of these slots follow them first (an unpin no remirror follows, e.g. `register_depth`).
+        #[cfg(target_os = "macos")]
+        {
+            self.host.m3b_refresh_slots(heap, indices);
+            self.host.m3b_verify_slots(heap, indices, pipeline);
+        }
+        sources
     }
 
     /// [`Self::ensure_heap_draw_sources`] with the memo mode (`BAREMETAL_ENSURE_MEMO`).
@@ -2801,7 +3372,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         work: Work,
         memo: Option<bool>,
     ) -> Sources {
-        self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, memo, ensure_fast_mode())
+        let sources = self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, memo, ensure_fast_mode());
+        // M3b.4: the slots draws read bindless, as they stand now, against their views' pins.
+        // Pins of these slots follow them first (an unpin no remirror follows, e.g. `register_depth`).
+        #[cfg(target_os = "macos")]
+        {
+            self.host.m3b_refresh_slots(heap, indices);
+            self.host.m3b_verify_slots(heap, indices, pipeline);
+        }
+        sources
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2923,7 +3502,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // the view table. The make pass below takes no lock of it: nothing there records or
         // forgets a view, and the title does not rewrite these slots meanwhile.
         let shown = crate::native::host::NativeHost::<B>::records_shown(&miss_records);
-        for ((index, memoed), shown) in misses.into_iter().zip(shown) {
+        for (((index, memoed), shown), decoded_rec) in misses.into_iter().zip(shown).zip(miss_records.iter().copied()) {
             // No "no texture" memo: that answer also depends on the object behind the record, which
             // can turn into a texture with the record unchanged.
             let Some((key, placed)) = shown.and_then(crate::native::host::NativeHost::<B>::shown_texture) else {
@@ -2937,7 +3516,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         tracing::warn!(index, fkey, "BAREMETAL_ENSURE_FAST=verify: cached texture became non-texture");
                     }
                     // Classified with no lock of the view table held: the resource probe reads memory.
-                    let slot = match shown {
+                    // The class is the decoded record's: a slot rewritten since keeps no memo.
+                    let slot = if !crate::native::host::same_record(&decoded_rec, &rec) {
+                        EnsureFastSlot::Empty
+                    } else { match shown {
                         Some(Err(r)) => {
                             let r_obj = r as crate::object::This;
                             if crate::resource::is_resource(r_obj) && !crate::resource::is_texture_described(r_obj) {
@@ -2948,7 +3530,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         }
                         _ if crate::descriptor::view_record(rec).is_some() => EnsureFastSlot::NonTextureRecord { record: rec },
                         _ => EnsureFastSlot::Empty,
-                    };
+                    } };
                     if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
                         dense[index] = slot;
                     }
@@ -2967,7 +3549,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 && crate::resource::object_epoch() == object_epoch
             {
                 ft::count(Metric::EnsureFastMismatch, 1);
-                tracing::warn!(index, key, "BAREMETAL_ENSURE_FAST=verify: cached non-texture became texture");
+                // The memo still holds what pass 1 used: the texture path stores its own later.
+                let was = match self.ensure_dense.get(&heap.start).and_then(|d| d.get(index)) {
+                    Some(EnsureFastSlot::Empty) => "empty",
+                    Some(EnsureFastSlot::Texture { .. }) => "texture",
+                    Some(EnsureFastSlot::NonTextureRecord { .. }) => "non_texture_record",
+                    Some(EnsureFastSlot::NonTextureObj { .. }) => "non_texture_obj",
+                    None => "none",
+                };
+                let non_vvie = &p1_rec[..4] != b"vVIE";
+                // One read of the view table, released before the resource probes and the log.
+                let decoded = crate::descriptor::view_records().get(record).ok().cloned();
+                let object = match &decoded {
+                    Some(crate::descriptor::View::Shader(r, _)) => {
+                        let r = *r as crate::object::This;
+                        Some((crate::resource::is_resource(r), crate::resource::is_texture_described(r)))
+                    }
+                    _ => None,
+                };
+                let view = decoded.map(|v| format!("{v:?}"));
+                tracing::warn!(index, key, was, non_vvie, ?object, ?view, "BAREMETAL_ENSURE_FAST=verify: cached non-texture became texture");
             }
             let mut would_change = false;
             let shown = heap.shows_at(index) == Some(key)
@@ -3905,5 +4506,280 @@ mod tests {
         }
         assert!(is_sbuf_offset(&b, 0, 90, ps_sbuf_mask_for_slot(&b, 0, 100)));
         assert!(!is_sbuf_offset(&b, 0, 4, ps_sbuf_mask_for_slot(&b, 0, 16)), "a written table entry is not a parameter buffer");
+    }
+}
+
+/// `BAREMETAL_TRACE_BAKE_PREP` (diagnostic): could the bake scan's reading part (`visit`) run at
+/// `Close` on the recording thread? At `Close` every segment of the list is scanned on its own
+/// (under the title lock, diagnostic only) and its heap indices and fingerprint kept, keyed by its
+/// command buffer. At submission each list is scanned again on its own and compared: the same
+/// indices and bytes (hit), the same indices from other bytes, other indices (stale), or no scan
+/// at `Close` (unseen). Also the time the submission's own list scan took. Logged every 64 frames.
+pub(crate) mod prep_trace {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(crate) type Found = [Vec<(u64, Vec<usize>)>; 2];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::TRACE_BAKE_PREP))
+    }
+
+    fn kept() -> &'static Mutex<baremetal_core::fast_hash::HashMap<usize, (Found, u64)>> {
+        static KEPT: OnceLock<Mutex<baremetal_core::fast_hash::HashMap<usize, (Found, u64)>>> = OnceLock::new();
+        KEPT.get_or_init(Default::default)
+    }
+
+    pub(crate) static HIT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SAME_INDICES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static STALE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static UNSEEN: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static EMPTY: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static CLOSE_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LIST_SCAN_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn keep(key: usize, found: Found, fp: u64) {
+        let mut k = kept().lock().unwrap_or_else(|e| e.into_inner());
+        if k.len() > 8192 {
+            k.clear();
+        }
+        k.insert(key, (found, fp));
+    }
+
+    pub(crate) fn compare(key: usize, found: &Found, fp: u64) {
+        let had = kept().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let empty = found.iter().all(Vec::is_empty);
+        let counter = match had {
+            None => &UNSEEN,
+            Some((f, _)) if f != *found => &STALE,
+            Some(_) if empty => &EMPTY,
+            Some((_, p)) if p == fp => &HIT,
+            Some(_) => &SAME_INDICES,
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn report() {
+        let frame = crate::frame::current();
+        let last = LAST.load(Relaxed);
+        if frame < last + 64 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let frames = (frame - last).max(1) as f64;
+        let take = |c: &AtomicU64| c.swap(0, Relaxed);
+        let (hit, same, stale, unseen, empty) = (take(&HIT), take(&SAME_INDICES), take(&STALE), take(&UNSEEN), take(&EMPTY));
+        let all = (hit + same + stale + unseen + empty).max(1) as f64;
+        tracing::info!(
+            frame,
+            hit,
+            same_indices = same,
+            stale,
+            unseen,
+            empty,
+            stale_pct = format!("{:.2}", stale as f64 * 100.0 / all),
+            close_ms_per_frame = format!("{:.2}", take(&CLOSE_NS) as f64 / 1e6 / frames),
+            list_scan_ms_per_frame = format!("{:.2}", take(&LIST_SCAN_NS) as f64 / 1e6 / frames),
+            "BAREMETAL_TRACE_BAKE_PREP"
+        );
+    }
+}
+
+/// `BAREMETAL_TRACE_LIST_REPEAT` (diagnostic): could a memo per list skip the bake scan? Each
+/// submitted list is scanned again on its own; its result (heap indices by work and the bytes'
+/// fingerprint) is hashed and looked up among the results of the last `WINDOW` frames, and under
+/// its command-buffer key (`prep_key`) against that key's last result. Slots weigh a list by the
+/// indices it found. Logged every 64 frames. The second scan costs time: fps of such a run say
+/// nothing.
+pub(crate) mod repeat_trace {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    const WINDOW: u64 = 4;
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_LIST_REPEAT").is_some_and(|v| v != "0"))
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        /// Result hash -> last frame it was seen in.
+        results: baremetal_core::fast_hash::HashMap<u64, u64>,
+        /// Command-buffer key -> its last result hash.
+        keys: baremetal_core::fast_hash::HashMap<usize, u64>,
+    }
+
+    fn seen() -> &'static Mutex<Seen> {
+        static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+        SEEN.get_or_init(Default::default)
+    }
+
+    static LISTS: AtomicU64 = AtomicU64::new(0);
+    static EMPTY: AtomicU64 = AtomicU64::new(0);
+    static RECENT: AtomicU64 = AtomicU64::new(0);
+    static KEY_SAME: AtomicU64 = AtomicU64::new(0);
+    static KEY_CHANGED: AtomicU64 = AtomicU64::new(0);
+    static SLOTS: AtomicU64 = AtomicU64::new(0);
+    static SLOTS_RECENT: AtomicU64 = AtomicU64::new(0);
+    static SLOTS_KEY_SAME: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    /// What `note` counts for one list, apart from the shared state.
+    #[derive(Debug, PartialEq)]
+    pub(crate) struct Verdict {
+        pub empty: bool,
+        pub recent: bool,
+        pub key_same: Option<bool>,
+    }
+
+    fn judge(s: &mut Seen, frame: u64, key: usize, h: u64, empty: bool) -> Verdict {
+        let recent = s.results.get(&h).is_some_and(|&f| frame.saturating_sub(f) <= WINDOW);
+        let key_same = s.keys.insert(key, h).map(|old| old == h);
+        s.results.insert(h, frame);
+        if s.results.len() > 1 << 16 {
+            s.results.retain(|_, f| frame.saturating_sub(*f) <= WINDOW);
+        }
+        if s.keys.len() > 1 << 14 {
+            s.keys.clear();
+        }
+        Verdict { empty, recent, key_same }
+    }
+
+    pub(crate) fn note(key: usize, found: &super::prep_trace::Found, fp: u64) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        found.hash(&mut hasher);
+        fp.hash(&mut hasher);
+        let slots: u64 = found.iter().flatten().map(|(_, ix)| ix.len() as u64).sum();
+        let frame = crate::frame::current();
+        let v = judge(&mut seen().lock().unwrap_or_else(|e| e.into_inner()), frame, key, hasher.finish(), slots == 0);
+        LISTS.fetch_add(1, Relaxed);
+        SLOTS.fetch_add(slots, Relaxed);
+        if v.empty {
+            EMPTY.fetch_add(1, Relaxed);
+        }
+        if v.recent {
+            RECENT.fetch_add(1, Relaxed);
+            SLOTS_RECENT.fetch_add(slots, Relaxed);
+        }
+        match v.key_same {
+            Some(true) => {
+                KEY_SAME.fetch_add(1, Relaxed);
+                SLOTS_KEY_SAME.fetch_add(slots, Relaxed);
+            }
+            Some(false) => {
+                KEY_CHANGED.fetch_add(1, Relaxed);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn report() {
+        let frame = crate::frame::current();
+        let last = LAST.load(Relaxed);
+        if frame < last + 64 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let frames = (frame - last).max(1);
+        let take = |c: &AtomicU64| c.swap(0, Relaxed);
+        let (lists, empty, recent, key_same, key_changed) =
+            (take(&LISTS), take(&EMPTY), take(&RECENT), take(&KEY_SAME), take(&KEY_CHANGED));
+        let (slots, slots_recent, slots_key_same) = (take(&SLOTS), take(&SLOTS_RECENT), take(&SLOTS_KEY_SAME));
+        let pct = |a: u64, b: u64| format!("{:.1}", a as f64 * 100.0 / b.max(1) as f64);
+        tracing::info!(
+            frame,
+            lists_per_frame = lists / frames,
+            empty,
+            recent_pct = pct(recent, lists),
+            key_same_pct = pct(key_same, lists),
+            key_changed,
+            slots_per_frame = slots / frames,
+            slots_recent_pct = pct(slots_recent, slots),
+            slots_key_same_pct = pct(slots_key_same, slots),
+            "BAREMETAL_TRACE_LIST_REPEAT"
+        );
+    }
+
+    #[test]
+    fn a_result_counts_as_recent_within_the_window_and_a_key_against_its_last_result() {
+        let mut s = Seen::default();
+        assert_eq!(judge(&mut s, 10, 1, 7, false), Verdict { empty: false, recent: false, key_same: None });
+        assert_eq!(judge(&mut s, 11, 2, 7, false), Verdict { empty: false, recent: true, key_same: None });
+        assert_eq!(judge(&mut s, 12, 1, 7, false), Verdict { empty: false, recent: true, key_same: Some(true) });
+        assert_eq!(judge(&mut s, 13, 1, 8, false), Verdict { empty: false, recent: false, key_same: Some(false) });
+        assert_eq!(judge(&mut s, 20, 3, 8, true), Verdict { empty: true, recent: false, key_same: None });
+    }
+}
+
+/// `BAREMETAL_TRACE_BAKE_SPANS` (diagnostic): the descriptor-table spans the fast bake scan walks
+/// slot by slot (`RootRef::Table`): how many per frame by length, how many slots, and how many of
+/// those hold a buffer-view record (`vVIE`), for plain and held (`deps`) scans. Logged every 64 frames.
+pub(crate) mod span_trace {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_BAKE_SPANS").is_some_and(|v| v != "0"))
+    }
+
+    /// Spans by length: up to 16, 64, 256, 1024, 4096 slots, longer.
+    static SPANS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static SLOTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn bucket(slots: usize) -> usize {
+        [16, 64, 256, 1024, 4096].iter().position(|&n| slots <= n).unwrap_or(5)
+    }
+
+    pub(crate) fn note(slots: usize, views: usize, held: bool) {
+        SPANS[bucket(slots)].fetch_add(1, Relaxed);
+        SLOTS[usize::from(held)].fetch_add(slots as u64, Relaxed);
+        VIEWS[usize::from(held)].fetch_add(views as u64, Relaxed);
+        LONGEST.fetch_max(slots as u64, Relaxed);
+        let frame = crate::frame::current();
+        let last = LAST.load(Relaxed);
+        if last == 0 {
+            LAST.store(frame.max(1), Relaxed);
+            return;
+        }
+        if frame < last + 64 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let frames = (frame - last).max(1);
+        let take = |c: &AtomicU64| c.swap(0, Relaxed) / frames;
+        let spans: Vec<u64> = SPANS.iter().map(take).collect();
+        tracing::info!(
+            frame,
+            spans_per_frame = ?spans,
+            slots_per_frame = take(&SLOTS[0]),
+            views_per_frame = take(&VIEWS[0]),
+            held_slots_per_frame = take(&SLOTS[1]),
+            held_views_per_frame = take(&VIEWS[1]),
+            longest = LONGEST.swap(0, Relaxed),
+            "BAREMETAL_TRACE_BAKE_SPANS"
+        );
+    }
+
+    #[test]
+    fn spans_fall_into_their_length_bucket() {
+        assert_eq!([1, 16, 17, 64, 65, 4096, 4097].map(bucket), [0, 0, 1, 1, 2, 4, 5]);
+    }
+}
+
+impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// `BAREMETAL_TRACE_BAKE_PREP`: `list` scanned on its own with a fresh scan, as the
+    /// submission's list scan would: its heap indices by work and the scan's fingerprint.
+    /// `BAREMETAL_TRACE_BAKE_PREP`: a fresh scan filled by `visit`, with its heap indices and fingerprint.
+    pub(crate) fn bake_prep_scan(&self, visit: impl FnOnce(&mut HeapDrawScan<B>)) -> (prep_trace::Found, u64) {
+        let fast = scan_fast_mode() == FastMode::On;
+        let maps = if fast { self.host.mapping_list().1 } else { Rc::from([]) };
+        let mut scan = HeapDrawScan::new_fast_with_maps(self.host.memory(), fast, maps);
+        visit(&mut scan);
+        (scan.found_sorted_by_work(), scan.fp.get())
     }
 }

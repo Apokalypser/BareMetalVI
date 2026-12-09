@@ -29,5 +29,7 @@ pub mod memory_trace;
 pub mod msc;
 #[cfg(target_os = "macos")]
 mod pass_timing;
+#[cfg(all(test, target_os = "macos"))]
+mod mtl4_probe;
 #[cfg(target_os = "macos")]
 pub mod present;

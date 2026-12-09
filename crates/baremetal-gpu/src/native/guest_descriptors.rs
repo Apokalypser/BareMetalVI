@@ -80,7 +80,7 @@ pub(in crate::native) struct GuestHeap {
     last: Vec<Slot>,
     entries: Vec<GuestEntry>,
     compact_entries: Vec<GuestCompactEntry>,
-    guest_fallback: HashMap<usize, Slot>,
+    guest_fallback: baremetal_core::fast_hash::HashMap<usize, Slot>,
     fallback_bits: Bits,
     fallback_count: usize,
     active: Bits,
@@ -89,6 +89,21 @@ pub(in crate::native) struct GuestHeap {
 }
 
 impl GuestHeap {
+    /// Read only (P3 pre-pass): `Some(true)` if `claim_slot` would find this guest slot claimed
+    /// as it is and change nothing, `Some(false)` if `claim_non_guest` would change nothing for a
+    /// slot that is no guest view, `None` if the claim would do something.
+    #[inline]
+    pub(super) fn claim_unchanged(&self, index: usize, slot: Option<Slot>, mode: PrepMode) -> Option<bool> {
+        if self.fallback_count != 0 && self.fallback_bits.contains(index) {
+            return None;
+        }
+        match slot {
+            Some(slot) => (mode == PrepMode::On && self.active.contains(index) && self.last.get(index) == Some(&slot))
+                .then_some(true),
+            None => (!self.active.contains(index)).then_some(false),
+        }
+    }
+
     #[inline]
     pub(super) fn mark_dirty(&mut self, index: usize) {
         if self.guest_dirty.set(index) {
@@ -177,6 +192,8 @@ impl GuestHeap {
                 self.last.resize(index + 1, [0; 32]);
             }
             self.last[index] = slot;
+            #[cfg(target_os = "macos")]
+            m3b_guest_view(u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]));
             if self.guest_dirty.set(index) {
                 self.dirty_list.push(index as u32);
             }
@@ -309,6 +326,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             claim
         };
+        if claim == GuestClaim::Guest {
+            let mut jobs = heap.view_jobs.borrow_mut();
+            if !jobs.is_empty() {
+                jobs.remove(&(index as u32));
+            }
+        }
         if claim == GuestClaim::ClearAndCpu {
             self.clear_guest_entry(heap, index);
         }
@@ -316,6 +339,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn clear_guest_entry(&self, heap: &NativeHeap<B>, index: usize) {
+        heap.view_jobs.borrow_mut().remove(&(index as u32));
         self.backend.clear_entry(&heap.heap, index);
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &[0; 8]);
@@ -329,8 +353,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if indices.is_empty() {
             return;
         }
-        let mut released = Vec::new();
-        let mut need_cleanup = Vec::new();
+        // Sized once: grown one push at a time they reallocate several times per call.
+        let mut released = Vec::with_capacity(indices.len());
+        let mut need_cleanup = Vec::with_capacity(indices.len());
         {
             let mut mirrored = heap.mirrored.borrow_mut();
             let mut pending = heap.pending_mirror.borrow_mut();
@@ -412,6 +437,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn translate_guests(&self) {
+        #[cfg(target_os = "macos")]
+        super::hash_desc_pages();
+        #[cfg(target_os = "macos")]
+        self.dispatch_view_jobs();
         if self.guest_mode == PrepMode::Off {
             return;
         }
@@ -699,11 +728,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             frame_time::count(metric, count);
         }
         static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static LOGGED_GPU: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         for diff in &feedback.differences {
-            if LOGGED.load(std::sync::atomic::Ordering::Relaxed) >= 64
-                || LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 64
+            let budget = if matches!(diff.kind, GuestDifferenceKind::CpuPending) { &LOGGED } else { &LOGGED_GPU };
+            if budget.load(std::sync::atomic::Ordering::Relaxed) >= 64
+                || budget.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 64
             {
-                break;
+                continue;
             }
             let reason = match diff.kind {
                 GuestDifferenceKind::GpuDiffers => "gpu-differs",
@@ -711,7 +742,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 GuestDifferenceKind::CpuPending => metrics[reason(&diff.entry)].1,
             };
             tracing::warn!(
-                slot = diff.entry.index, reason, gpu = ?diff.gpu, cpu = ?diff.cpu,
+                slot = diff.entry.index, reason, gpu = ?diff.gpu, cpu = ?diff.cpu, words = ?diff.entry.slot,
                 "Metal guest descriptor mismatch (#46)"
             );
         }
@@ -784,4 +815,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
     }
+}
+
+/// M3b.3a: guest slots claimed for the GPU, and the distinct views among them, a frame.
+#[cfg(target_os = "macos")]
+fn m3b_guest_view(view: u32) {
+    use baremetal_metal::frame_time::{Metric, count, enabled};
+    thread_local! {
+        static SEEN: std::cell::RefCell<(u64, std::collections::HashSet<u32>)> = Default::default();
+    }
+    if !enabled() { return; }
+    count(Metric::M3bGuestSlots, 1);
+    let frame = crate::frame::current();
+    SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.0 != frame { s.0 = frame; s.1.clear(); }
+        if s.1.insert(view) { count(Metric::M3bGuestViews, 1); }
+    });
 }

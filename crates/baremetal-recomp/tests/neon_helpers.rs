@@ -32,7 +32,13 @@ fn build_and_run(opt: &str, extra: &[&str]) -> String {
 
 #[test]
 fn neon_fast_paths_match_scalar_bits() {
-    for (opt, extra) in [("-O2", &[][..]), ("-O1", &[][..]), ("-O2", &["-DRT_FPCR_AH"][..])] {
+    for (opt, extra) in [
+        ("-O2", &[][..]),
+        ("-O1", &[][..]),
+        ("-O2", &["-DRT_FPCR_AH"][..]),
+        ("-O2", &["-DRT_X128_VEC"][..]),
+        ("-O2", &["-DRT_X128_VEC", "-DRT_ST128_PAIR"][..]),
+    ] {
         let out = build_and_run(opt, extra);
         eprintln!("{opt} {extra:?}:\n{out}");
         assert!(out.contains("PASS: 0 mismatches"), "{opt} {extra:?}:\n{out}");

@@ -83,6 +83,21 @@ impl<'a> Order<'a> {
         }
     }
 
+    /// p50: an order continuing `fence`, which an earlier command buffer of the queue updated.
+    fn chained(dev: &'a ProtocolObject<dyn MTLDevice>, fence: MtlFence) -> Self {
+        Self {
+            dev,
+            single: Some((fence, Cell::new(true))),
+            prev_wave: RefCell::new(Vec::new()),
+            curr_wave: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// p50: the single fence, once an encoder updated it (or it came chained).
+    fn updated_fence(&self) -> Option<MtlFence> {
+        self.single.as_ref().filter(|(_, started)| started.get()).map(|(f, _)| f.clone())
+    }
+
     fn barrier(&self) -> bool {
         if self.single.is_some() {
             return false;
@@ -201,6 +216,9 @@ pub struct Heap {
     kind: HeapKind,
     count: usize,
     guest: guest::HeapState,
+    /// The view table of `BAREMETAL_GPU_VIEWS` (`view_pins` entries of 32 bytes), made at the
+    /// first pin.
+    views: RefCell<Option<Retained<ProtocolObject<dyn MTLBuffer>>>>,
     trace_mirrors: bool,
     fast_buffers: bool,
     raw_buffers: RefCell<FastMap<usize, std::rc::Weak<HeapRef>>>,
@@ -217,7 +235,7 @@ pub struct Heap {
     alloc_counts: RefCell<FastMap<usize, (usize, Res)>>,
     /// Entries naming a texture shaders cannot write (no `ShaderWrite` usage): a bounded pass
     /// names those `Read` only ([`Heap::with_slices`], [`emit_scoped_ranges`]).
-    read_only: RefCell<FastSet<usize>>,
+    read_only: RefCell<IndexBits>,
     /// Without sets, cached contiguous read-only and writable allocation lists for unbounded
     /// passes, rebuilt when `slices_dirty`.
     alloc_slices: RefCell<(Vec<RawRes>, Vec<RawRes>)>,
@@ -321,6 +339,15 @@ impl Heap {
             let mut in_set = self.in_set.borrow_mut();
             let mut retired = self.retired.borrow_mut();
             let mut dense = self.dense.as_ref().map(|d| d.borrow_mut());
+            // A submission still with the encoder thread is not committed: it must not lose an
+            // allocation from the set before then (E1b). Adds alone go on.
+            let removing = match &dense {
+                Some(dense) => dense.retired() != 0,
+                None => !retired.is_empty(),
+            };
+            if removing {
+                encode_thread::join();
+            }
             let (mut adds, mut removes) = (0, 0);
             if self.set_commits.get() == 0 {
                 set.addAllocation(ProtocolObject::from_ref(&**self.buf()));
@@ -763,6 +790,8 @@ pub struct RenderPipeline {
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// `table.gpuAddress()`, read once: `args` runs for every draw.
+    address: u64,
     offset: usize,
     /// The table holds only their resource IDs.
     _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
@@ -772,11 +801,11 @@ impl StaticSamplers {
     /// `root` with the table's address at its offset.
     fn args<'a>(t: Option<&Self>, root: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
         let Some(t) = t else { return root.into() };
-        let mut v = root.to_vec();
-        if v.len() < t.offset + 8 {
-            v.resize(t.offset + 8, 0);
-        }
-        v[t.offset..t.offset + 8].copy_from_slice(&t.table.gpuAddress().to_le_bytes());
+        let len = root.len().max(t.offset + 8);
+        let mut v = Vec::with_capacity(len);
+        v.extend_from_slice(root);
+        v.resize(len, 0);
+        v[t.offset..t.offset + 8].copy_from_slice(&t.address.to_le_bytes());
         v.into()
     }
 
@@ -792,6 +821,23 @@ pub(crate) struct MeshDispatch {
     /// The further passes of a split mesh program (`MeshPipelineDesc::more`): a draw runs the
     /// pipeline's own state and then each of these, with the same arguments.
     more: Vec<RenderState>,
+}
+
+/// `minimumTextureBufferAlignmentForPixelFormat`, asked once a pixel format: the device's answer
+/// does not change, and asking cost about as much as making the texture buffer view's descriptor
+/// (it looks the format up in Metal's tables each time).
+fn texture_buffer_alignment(dev: &ProtocolObject<dyn MTLDevice>, pf: MTLPixelFormat) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static KNOWN: [AtomicUsize; 1024] = [const { AtomicUsize::new(0) }; 1024];
+    let slot = KNOWN.get(pf.0);
+    if let Some(known) = slot.map(|s| s.load(Relaxed)).filter(|&a| a != 0) {
+        return known;
+    }
+    let align = dev.minimumTextureBufferAlignmentForPixelFormat(pf);
+    if let Some(slot) = slot {
+        slot.store(align, Relaxed);
+    }
+    align
 }
 
 fn pixel_format(f: Format) -> MTLPixelFormat {
@@ -1198,6 +1244,769 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+thread_local! {
+    /// Set on a thread while it encodes its share of a submission side by side with others
+    /// (`BAREMETAL_ENCODE_PARALLEL`, [`encode_parallel`]). The submit thread waits in the scope
+    /// meanwhile, so the state the encoders share is only read: what they would write (statistics,
+    /// [`crate::metal::Buffer`]'s address cache) is skipped there, `pass_buffers` is locked, heap
+    /// sets are committed and gate kernels made before.
+    static ENCODE_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn encode_worker() -> bool {
+    ENCODE_WORKER.with(Cell::get)
+}
+
+/// Guards `Metal::pass_buffers` against the threads of [`encode_parallel`].
+static PASS_BUFFERS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `BAREMETAL_ENCODE_PARALLEL=N` (2 to 8): threads that encode one submission's passes side by side,
+/// a command buffer a piece. Unset or anything else: off.
+fn encode_parallel_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("BAREMETAL_ENCODE_PARALLEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (2..=8).contains(n))
+            .unwrap_or(0)
+    })
+}
+
+/// The passes a submission needs per thread before it is encoded side by side: a piece costs a
+/// command buffer and an event wait.
+const PARALLEL_MIN_PASSES: usize = 6;
+
+/// Where the pieces of a submission encoded side by side start (the first at 0), split by a rough
+/// weight of encoding work; `None` where it is encoded on one thread as without the switch. Only the
+/// plain case: residency sets on the queue (no per-encoder residency, which rebuilds heap state),
+/// no diagnostics that collect per command buffer, no split of its own (`passes_per_buffer`), no
+/// guest dispatches fused into the first pass, no ambient or upscale passes (backend state).
+fn parallel_split(m: &Metal, queue: &Queue, work: &PassSubmission<'_, Metal>, guest: &[guest::Pending], per: usize) -> Option<Vec<usize>> {
+    let n = work.passes.len();
+    let k = encode_parallel_threads().min(n / PARALLEL_MIN_PASSES);
+    let fused = !guest.is_empty()
+        && matches!(
+            work.passes.first(),
+            Some(Pass::Compute(dispatches))
+                if dispatches.iter().any(|d| d.indirect.is_some() || !d.groups.contains(&0))
+        );
+    if k < 2
+        || m.trace_fails
+        || m.pass_timing.is_some()
+        || m.gate_stats.is_some()
+        || indirect_trace().is_some()
+        || (per > 0 && n > per)
+        || !queue.1.get()
+        || fused
+        || work.passes.iter().any(|p| matches!(p, Pass::Ambient(_) | Pass::Upscale(_)))
+    {
+        return None;
+    }
+    let weight = |p: &Pass<'_, Metal>| match p {
+        Pass::Render(rp) => 2 + rp.draws.len(),
+        Pass::Compute(d) => 1 + d.len(),
+        _ => 1,
+    };
+    let starts = split_by_weight(&work.passes.iter().map(weight).collect::<Vec<_>>(), k);
+    (starts.len() >= 2).then_some(starts)
+}
+
+/// Where `k` pieces of passes of these weights start (the first at 0): each where the weight before
+/// it reaches its share, none shorter than half [`PARALLEL_MIN_PASSES`].
+fn split_by_weight(weights: &[usize], k: usize) -> Vec<usize> {
+    let total: usize = weights.iter().sum();
+    let mut starts = vec![0];
+    let mut done = 0;
+    for (i, w) in weights.iter().enumerate() {
+        let last = *starts.last().expect("starts at 0");
+        if starts.len() < k && done * k >= total * starts.len() && i - last >= PARALLEL_MIN_PASSES / 2 {
+            starts.push(i);
+        }
+        done += w;
+    }
+    starts
+}
+
+#[cfg(test)]
+#[test]
+fn passes_split_by_weight_and_pieces_end_at_starts() {
+    assert_eq!(split_by_weight(&[1; 12], 2), vec![0, 6]);
+    assert_eq!(split_by_weight(&[1; 12], 3), vec![0, 4, 8]);
+    // One heavy pass first: the rest is the second piece.
+    assert_eq!(split_by_weight(&[30, 1, 1, 1, 1, 1, 1, 1, 1, 1], 2), vec![0, 3]);
+    // The weight before the heavy last pass never reaches half: one piece.
+    assert_eq!(split_by_weight(&[1, 1, 1, 1, 50], 2), vec![0]);
+    // Too few passes after the heavy first for a second piece of at least three.
+    assert_eq!(split_by_weight(&[50, 1, 1], 2), vec![0]);
+    assert_eq!(piece_end(Some(&[0, 4, 8]), 0, 3), Some(1));
+    assert_eq!(piece_end(Some(&[0, 4, 8]), 0, 7), Some(2));
+    assert_eq!(piece_end(Some(&[0, 4, 8]), 0, 4), None);
+    assert_eq!(piece_end(None, 5, 9), Some(2));
+    assert_eq!(piece_end(None, 0, 9), None);
+}
+
+/// The piece pass `n` ends, if it ends one: at a start of `starts` ([`parallel_split`]) or every
+/// `per` passes (`passes_per_buffer`).
+fn piece_end(starts: Option<&[usize]>, per: usize, n: usize) -> Option<u64> {
+    match starts {
+        Some(s) => s.iter().position(|&a| a == n + 1).map(|k| k as u64),
+        None => (per > 0 && (n + 1).is_multiple_of(per)).then(|| ((n + 1) / per) as u64),
+    }
+}
+
+/// Hands what [`encode_parallel`]'s threads read to them. Sound for the scope only: the submit
+/// thread waits in it and encodes its own piece, and nothing writes what the threads share
+/// ([`encode_worker`]); no `Rc` count changes in encoding.
+struct Shared<T>(T);
+// SAFETY: see above.
+unsafe impl<T> Send for Shared<T> {}
+// SAFETY: see above.
+unsafe impl<T> Sync for Shared<T> {}
+impl<T> Shared<T> {
+    fn get(self) -> T {
+        self.0
+    }
+}
+impl<T: Copy> Shared<T> {
+    fn peek(&self) -> T {
+        self.0
+    }
+}
+
+/// Kept threads for [`encode_parallel`] (`BAREMETAL_ENCODE_POOL=1`): `thread::scope` started and
+/// joined a thread per piece and submission, some 17 submissions a frame, each on a cold stack and
+/// cold driver state; the texture helpers (`BAREMETAL_TEXTURE_HELPERS`) saved the same pattern.
+/// The texture helpers' design (baremetal-gpu `textures/helpers.rs`): one piece of work at a
+/// time, run on every helper and the caller, which waits for all of them.
+mod encode_pool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+
+    /// The work of one [`run`], its lifetime erased: `run` does not return before every helper
+    /// is done with it.
+    #[derive(Clone, Copy)]
+    struct Task(*const (dyn Fn() + Sync + 'static));
+    // SAFETY: the pointee is `Sync`, and `run` keeps it alive until the helpers have finished it.
+    unsafe impl Send for Task {}
+
+    struct State {
+        epoch: u64,
+        task: Option<Task>,
+        running: usize,
+        panicked: bool,
+    }
+
+    struct Pool {
+        state: Mutex<State>,
+        wake: Condvar,
+        done: Condvar,
+        busy: Mutex<()>,
+        helpers: AtomicUsize,
+    }
+
+    impl Pool {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BAREMETAL_ENCODE_POOL").as_deref() == Ok("1"))
+    }
+
+    /// The helpers, started on first use: one less than the encoding threads. `None` if not one
+    /// could start.
+    fn pool() -> Option<&'static Pool> {
+        static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
+        *POOL.get_or_init(|| {
+            let want = super::encode_parallel_threads().saturating_sub(1);
+            let pool: &'static Pool = Box::leak(Box::new(Pool {
+                state: Mutex::new(State { epoch: 0, task: None, running: 0, panicked: false }),
+                wake: Condvar::new(),
+                done: Condvar::new(),
+                busy: Mutex::new(()),
+                helpers: AtomicUsize::new(0),
+            }));
+            let started = (0..want)
+                .filter(|i| {
+                    std::thread::Builder::new()
+                        .name(format!("baremetal encode helper {i}"))
+                        .spawn(move || help(pool))
+                        .is_ok()
+                })
+                .count();
+            pool.helpers.store(started, Ordering::Release);
+            tracing::info!(helpers = started, "metal: kept encoding threads (BAREMETAL_ENCODE_POOL)");
+            (started > 0).then_some(pool)
+        })
+    }
+
+    fn help(pool: &'static Pool) {
+        let mut seen = 0;
+        loop {
+            let task = {
+                let mut s = pool.state();
+                while s.epoch == seen {
+                    s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                seen = s.epoch;
+                s.task
+            };
+            let panicked = if let Some(Task(work)) = task {
+                // A panic must not end the helper: `run` would wait for it for good.
+                // SAFETY: `run` keeps the work alive until `running` reaches 0 below.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() })).is_err()
+            } else {
+                false
+            };
+            let mut s = pool.state();
+            s.panicked |= panicked;
+            s.running -= 1;
+            if s.running == 0 {
+                pool.done.notify_all();
+            }
+        }
+    }
+
+    /// Runs `work` on the calling thread and on every helper at once, and returns when all have
+    /// returned from it. False (`work` not run) when the helpers are busy or none started.
+    pub(super) fn run(work: &(dyn Fn() + Sync)) -> bool {
+        let Some(pool) = pool() else { return false };
+        let _busy = match pool.busy.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        // SAFETY: only the lifetime changes. `Finish` waits for every helper to be done with the
+        // work before this function returns or unwinds.
+        let task = unsafe {
+            std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(work)
+        };
+        {
+            let mut s = pool.state();
+            s.panicked = false;
+            s.task = Some(Task(task));
+            s.epoch += 1;
+            s.running = pool.helpers.load(Ordering::Acquire);
+        }
+        pool.wake.notify_all();
+        struct Finish(&'static Pool);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                let mut s = self.0.state();
+                while s.running > 0 {
+                    s = self.0.done.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                s.task = None;
+            }
+        }
+        let finish = Finish(pool);
+        work();
+        drop(finish);
+        assert!(!pool.state().panicked, "an encoding helper panicked");
+        true
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn work_runs_on_the_caller_and_every_helper_and_run_waits() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let Some(pool) = pool() else { return };
+        for _ in 0..50 {
+            let n = AtomicUsize::new(0);
+            assert!(run(&|| {
+                n.fetch_add(1, Relaxed);
+            }));
+            assert_eq!(n.load(Relaxed), pool.helpers.load(std::sync::atomic::Ordering::Acquire) + 1);
+        }
+    }
+}
+
+/// The passes of piece `k` (from `starts[k]`) encoded into `cbs[k]` (piece 0 into `first`), each piece
+/// on its own thread with its own order, the first on this one. The results, by pass.
+#[allow(clippy::too_many_arguments)]
+fn encode_parallel(
+    m: &Metal,
+    first: &ProtocolObject<dyn MTLCommandBuffer>,
+    cbs: &[Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>],
+    starts: &[usize],
+    passes: &[Pass<'_, Metal>],
+    set_on_queue: bool,
+    order: Ordering<'_>,
+    orders: &[Option<Order<'_>>],
+) -> Vec<Result<(), String>> {
+    let end = |k: usize| starts.get(k + 1).copied().unwrap_or(passes.len());
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(pieces = starts.len(), passes = passes.len(), "metal: a submission encoded on several threads (BAREMETAL_ENCODE_PARALLEL; first time)");
+    });
+    if encode_pool::on() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let outs: Vec<std::sync::Mutex<Option<Vec<Result<(), String>>>>> =
+            (0..starts.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let ctx = Shared((m, first, cbs, starts, passes, orders, order, set_on_queue));
+        let work = || {
+            let (m, first, cbs, starts, passes, orders, order, set_on_queue) = ctx.peek();
+            let was = ENCODE_WORKER.with(|w| w.replace(true));
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= starts.len() {
+                    break;
+                }
+                let range = &passes[starts[k]..starts.get(k + 1).copied().unwrap_or(passes.len())];
+                let out = objc2::rc::autoreleasepool(|_| {
+                    if k == 0 {
+                        encode_chunk(m, first, range, set_on_queue, order, Vec::new())
+                    } else {
+                        let cb = cbs[k].as_deref().expect("a piece's command buffer");
+                        encode_chunk(m, cb, range, set_on_queue, orders[k].as_ref(), Vec::new())
+                    }
+                });
+                *outs[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+            }
+            ENCODE_WORKER.with(|w| w.set(was));
+        };
+        if encode_pool::run(&work) {
+            return outs
+                .into_iter()
+                .flat_map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner()).expect("every piece encoded"))
+                .collect();
+        }
+    }
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (1..starts.len())
+            .map(|k| {
+                let cb: &ProtocolObject<dyn MTLCommandBuffer> = cbs[k].as_deref().expect("a piece's command buffer");
+                let job = Shared((m, cb, &passes[starts[k]..end(k)], orders[k].as_ref(), set_on_queue));
+                s.spawn(move || {
+                    let (m, cb, passes, order, set_on_queue) = job.get();
+                    ENCODE_WORKER.with(|w| w.set(true));
+                    let out = objc2::rc::autoreleasepool(|_| encode_chunk(m, cb, passes, set_on_queue, order, Vec::new()));
+                    Shared(out)
+                })
+            })
+            .collect();
+        ENCODE_WORKER.with(|w| w.set(true));
+        let mut out = encode_chunk(m, first, &passes[..end(0)], set_on_queue, order, Vec::new());
+        ENCODE_WORKER.with(|w| w.set(false));
+        for t in threads {
+            out.extend(t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)).get());
+        }
+        out
+    })
+}
+
+/// `BAREMETAL_CLEAR_FOLD=1`: a render pass of clears alone, followed by a render pass that loads
+/// the same attachments, becomes that pass's load action: one pass less, and the cleared target is
+/// neither stored nor read back in between (tile memory on Apple GPUs).
+fn clear_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"))
+}
+
+fn texture_id(t: &Texture) -> *const u8 {
+    Retained::as_ptr(&t.tex) as *const u8
+}
+
+/// Whether `clear` (clears, no draws) can become `next`'s load action: every cleared attachment
+/// is one `next` loads, and as large as `next`'s render area (the load action clears only that).
+fn folds_into(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
+    if !clear.draws.is_empty() || next.draws.is_empty() || (clear.color.is_empty() && clear.depth.is_none()) {
+        return false;
+    }
+    let mut area = (usize::MAX, usize::MAX);
+    for t in next.color.iter().map(|c| c.texture).chain(next.depth.iter().map(|d| d.texture)) {
+        area = (area.0.min(t.tex.width()), area.1.min(t.tex.height()));
+    }
+    let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
+    let colours = clear.color.iter().all(|c| {
+        c.clear.is_some()
+            && fits(c.texture)
+            && next.color.iter().any(|n| n.clear.is_none() && texture_id(n.texture) == texture_id(c.texture))
+    });
+    let depth = match (&clear.depth, &next.depth) {
+        (None, _) => true,
+        (Some(c), Some(n)) => {
+            texture_id(c.texture) == texture_id(n.texture) && n.clear.is_none() && n.clear_stencil.is_none() && fits(c.texture)
+        }
+        (Some(_), None) => false,
+    };
+    colours && depth
+}
+
+/// The pass `passes[n]` folds into the next one ([`clear_fold`]).
+fn folds_next(passes: &[Pass<'_, Metal>], n: usize) -> bool {
+    clear_fold()
+        && matches!((passes.get(n), passes.get(n + 1)), (Some(Pass::Render(c)), Some(Pass::Render(x))) if folds_into(c, x))
+}
+
+/// One piece of [`encode_parallel`]: its passes into `cb`, as `submit_passes`' loop encodes them.
+/// Fills and timestamps of `ops`, for re-encoding the ops of a refused pass (#80).
+fn take_fills<'a>(ops: &[BlitOp<'a, Metal>]) -> Vec<BlitOp<'a, Metal>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            BlitOp::Fill { dst, len, value } => Some(BlitOp::Fill { dst: *dst, len: *len, value: *value }),
+            BlitOp::Timestamp { dst, cpu } => Some(BlitOp::Timestamp { dst: *dst, cpu: *cpu }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(batch gates, concurrent compute, buffer barriers)` of compute passes.
+fn compute_flags() -> (bool, bool, bool) {
+    static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let batch_gates = *BATCH_GATES.get_or_init(|| {
+        std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
+    });
+    let concurrent = *CONCURRENT_COMPUTE.get_or_init(|| {
+        std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
+    });
+    let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
+        baremetal_core::switches::COMPUTE_BUFFER_BARRIERS.on()
+    });
+    (batch_gates, concurrent, buffer_barriers)
+}
+
+/// E1b: barrier plans of a submission's compute passes, made on the submit thread before the
+/// encoder thread takes it (`compute_hazards::plan` reads heap entries the submit thread writes
+/// for the next submission): per pass its dispatches' address, then (dispatch index, barrier).
+type PrePlans = Vec<(usize, Vec<(usize, crate::backend::BarrierBefore)>)>;
+
+thread_local! {
+    static PRE_PLANS: RefCell<PrePlans> = const { RefCell::new(Vec::new()) };
+}
+
+fn pre_plan<'d, 'r>(d: &'d [crate::backend::Dispatch<'r, Metal>]) -> Option<Vec<(&'d crate::backend::Dispatch<'r, Metal>, crate::backend::BarrierBefore)>> {
+    PRE_PLANS.with(|p| {
+        let p = p.borrow();
+        let (_, plan) = p.iter().find(|(k, _)| *k == d.as_ptr() as usize)?;
+        Some(plan.iter().map(|&(i, b)| (&d[i], b)).collect())
+    })
+}
+
+/// E1b, `BAREMETAL_ENCODE_THREAD=1`: one thread that encodes and commits a submission while the
+/// submit thread goes on with the next. At most one submission is with it: [`encode_join`] (at
+/// every submission, and before the submit thread writes what it reads) waits for it.
+mod encode_thread {
+    use crate::frame_time::{Metric, Timer};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+    use std::time::{Duration, Instant};
+
+    pub(super) type Job = Box<dyn FnOnce() + Send>;
+
+    struct Thread {
+        tx: Mutex<mpsc::Sender<Job>>,
+        sent: AtomicU64,
+        done: AtomicU64,
+        lock: Mutex<()>,
+        idle: Condvar,
+    }
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BAREMETAL_ENCODE_THREAD").as_deref() == Ok("1"))
+    }
+
+    /// `BAREMETAL_ENCODE_SPIN_US` (default 0): how long each side spins before it sleeps, the
+    /// encoder thread for its next job, the submit thread in [`join`]. With the queue the submit
+    /// thread hardly joins; spinning took power from the rest (5 ms: prep +3 ms; ABBA e1c, spin 0: +7 %).
+    fn spin() -> Duration {
+        static US: OnceLock<u64> = OnceLock::new();
+        Duration::from_micros(*US.get_or_init(|| std::env::var("BAREMETAL_ENCODE_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+    }
+
+    fn next(rx: &mpsc::Receiver<Job>) -> Option<Job> {
+        let until = Instant::now() + spin();
+        loop {
+            match rx.try_recv() {
+                Ok(job) => return Some(job),
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => std::hint::spin_loop(),
+                Err(mpsc::TryRecvError::Empty) => return rx.recv().ok(),
+            }
+        }
+    }
+
+    fn get() -> &'static Thread {
+        static T: OnceLock<Thread> = OnceLock::new();
+        T.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("baremetal encode".into())
+                .spawn(move || {
+                    while let Some(job) = next(&rx) {
+                        job();
+                        let t = get();
+                        t.done.fetch_add(1, Ordering::Release);
+                        let _g = t.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        t.idle.notify_all();
+                    }
+                })
+                .expect("encoder thread");
+            Thread { tx: Mutex::new(tx), sent: AtomicU64::new(0), done: AtomicU64::new(0), lock: Mutex::new(()), idle: Condvar::new() }
+        })
+    }
+
+    pub(super) fn send(job: Job) {
+        let t = get();
+        t.sent.fetch_add(1, Ordering::Release);
+        t.tx.lock().unwrap_or_else(|e| e.into_inner()).send(job).expect("encoder thread alive");
+    }
+
+    /// Whether this is the encoder thread itself.
+    pub(super) fn on_encoder() -> bool {
+        std::thread::current().name() == Some("baremetal encode")
+    }
+
+    pub(super) fn busy() -> bool {
+        on() && done() < ticket()
+    }
+
+    /// Jobs sent so far: the last one's number.
+    pub(super) fn ticket() -> u64 {
+        if on() { get().sent.load(Ordering::Acquire) } else { 0 }
+    }
+
+    /// Jobs done so far, in the order they were sent.
+    pub(super) fn done() -> u64 {
+        if on() { get().done.load(Ordering::Acquire) } else { 0 }
+    }
+
+    pub(super) fn join() {
+        if !on() || super::encode_worker() {
+            return;
+        }
+        let t = get();
+        let want = t.sent.load(Ordering::Acquire);
+        let busy = || t.done.load(Ordering::Acquire) < want;
+        if !busy() {
+            return;
+        }
+        let _wait = Timer::counted(Metric::EncodeJoinWait, Metric::EncodeJoins);
+        let until = Instant::now() + spin();
+        while busy() {
+            if Instant::now() >= until {
+                let mut g = t.lock.lock().unwrap_or_else(|e| e.into_inner());
+                while busy() {
+                    g = t.idle.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Waits until the encoder thread is done with its submission (E1b; nothing without it).
+pub(crate) fn encode_join() {
+    encode_thread::join();
+}
+
+/// E1b: the encoder thread's part of a submission: its passes, refused fills, the order event and
+/// fence signals [`Metal::submit_on_encoder`] made, the completion handler and the commit.
+#[allow(clippy::too_many_arguments)]
+fn encode_tail(
+    m: &Metal,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    set_on_queue: bool,
+    order: Ordering<'_>,
+    plans: PrePlans,
+    signals: &[(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)],
+    order_event: &(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64),
+    owed: std::sync::Arc<Owed>,
+    serial: u64,
+    queue_id: usize,
+    guest: Vec<guest::Pending>,
+) {
+    let _t = Timer::new(Metric::EncodeThread);
+    ENCODE_WORKER.with(|w| w.set(true));
+    PRE_PLANS.with(|p| *p.borrow_mut() = plans);
+    objc2::rc::autoreleasepool(|_| {
+        let results = encode_chunk(m, cb, passes, set_on_queue, order, guest);
+        let mut fills = Vec::new();
+        let mut first_error: Option<String> = None;
+        for (pass, r) in passes.iter().zip(&results) {
+            if let Err(e) = r {
+                if let Pass::Blit(ops) = pass {
+                    fills.extend(take_fills(ops));
+                }
+                first_error.get_or_insert_with(|| e.clone());
+            }
+        }
+        if let Some(e) = first_error {
+            // shortcut: the host cannot be told which passes were dropped (twin sides stay as if they
+            // ran); measured 0 a frame (konzept-submit-parallel §9), hand it back if this count rises.
+            frame_time::count(Metric::EncodeThreadRefused, 1);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("metal: a pass refused on the encoder thread (first time): {e}"));
+        }
+        if !fills.is_empty() && m.encode_blit(cb, &fills, order).is_err() {
+            frame_time::count(Metric::EncodeThreadHeld, 1);
+            tracing::error!("metal: refused fills not re-encoded on the encoder thread");
+        }
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*order_event.0), order_event.1);
+        for (ev, raw) in signals {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**ev), *raw);
+        }
+        let committed = frame_time::enabled().then(|| std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new()));
+        let completed_commit = committed.clone();
+        let handler = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            // SAFETY: Metal passes the command buffer that completed.
+            let done = unsafe { done.as_ref() };
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
+                frame_time::completed(submission, done.GPUStartTime(), done.GPUEndTime(), done.kernelStartTime(), done.kernelEndTime());
+            }
+            trace_done(serial, done);
+            landed(serial, queue_id, done.error().is_some());
+            if let Some(e) = done.error() {
+                gpu_brake(&e);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+                }
+                owed.recover();
+            }
+            owed.completed.store(true, std::sync::atomic::Ordering::Release);
+            owed.pay_refund();
+            notify_completion();
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+        }
+        crate::metal::residency_timed("cb_commit", None, || cb.commit());
+        drop(commit);
+    });
+    PRE_PLANS.with(|p| p.borrow_mut().clear());
+    ENCODE_WORKER.with(|w| w.set(false));
+}
+
+fn encode_solo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ENCODE_SOLO").as_deref() == Ok("1"))
+}
+
+/// What [`parallel_split`] asks of a submission before its passes leave the submit thread's encoding.
+fn solo_ok(m: &Metal, queue: &Queue, work: &PassSubmission<'_, Metal>) -> bool {
+    !(m.trace_fails
+        || m.pass_timing.is_some()
+        || m.gate_stats.is_some()
+        || indirect_trace().is_some()
+        || !queue.1.get()
+        || work.passes.iter().any(|p| matches!(p, Pass::Ambient(_) | Pass::Upscale(_))))
+}
+
+fn encode_chunk(
+    m: &Metal,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    set_on_queue: bool,
+    order: Ordering<'_>,
+    mut guest: Vec<guest::Pending>,
+) -> Vec<Result<(), String>> {
+    let mut attached_heaps = Vec::new();
+    let mut wave_has_render = false;
+    let mut folded: Option<&RenderPass<'_, Metal>> = None;
+    passes
+        .iter()
+        .enumerate()
+        .map(|(n, pass)| {
+            compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            let encoded = match pass {
+                Pass::Render(rp) if folds_next(passes, n) => {
+                    frame_time::count(Metric::ClearsFolded, 1);
+                    folded = Some(rp);
+                    Ok(())
+                }
+                Pass::Compute(dispatches) => {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
+                    m.encode_compute(cb, dispatches, set_on_queue, order, &mut attached_heaps, pass_guest)
+                }
+                Pass::Render(rp) => {
+                    let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                    m.encode_render(cb, rp, folded.take(), set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Blit(ops) => {
+                    let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                    m.encode_blit(cb, ops, order)
+                }
+                Pass::ClearColorRects { target, color, rects } => {
+                    let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
+                    m.encode_color_clear_rects(cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Ambient(_) | Pass::Upscale(_) => unreachable!("parallel_split keeps these on one thread"),
+            };
+            if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+                wave_has_render = true;
+            }
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. }) {
+                wave_has_render = false;
+            }
+            encoded
+        })
+        .collect()
+}
+
+/// A set of entry indices as one bit each: [`Heap::read_only`] changes on every entry write, where
+/// a hash set's probe (a miss for most indices) was ~2 % of the submit thread.
+#[derive(Default)]
+pub(crate) struct IndexBits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl IndexBits {
+    /// Whether `index` was not in the set.
+    pub(crate) fn insert(&mut self, index: usize) -> bool {
+        let (w, bit) = (index / 64, 1u64 << (index % 64));
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let new = self.words[w] & bit == 0;
+        self.words[w] |= bit;
+        self.len += usize::from(new);
+        new
+    }
+
+    /// Whether `index` was in the set.
+    pub(crate) fn remove(&mut self, index: &usize) -> bool {
+        let (w, bit) = (index / 64, 1u64 << (index % 64));
+        let Some(word) = self.words.get_mut(w) else { return false };
+        let had = *word & bit != 0;
+        *word &= !bit;
+        self.len -= usize::from(had);
+        had
+    }
+
+    pub(crate) fn contains(&self, index: &usize) -> bool {
+        self.words.get(index / 64).is_some_and(|w| w & (1u64 << (index % 64)) != 0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn index_bits_behave_as_a_set() {
+    let mut b = IndexBits::default();
+    assert!(b.is_empty() && !b.contains(&5) && !b.remove(&5));
+    assert!(b.insert(5) && !b.insert(5) && b.insert(1000));
+    assert!(b.contains(&5) && b.contains(&1000) && !b.contains(&6) && !b.is_empty());
+    assert!(b.remove(&5) && !b.remove(&5) && !b.contains(&5));
+    assert!(b.remove(&1000) && b.is_empty());
+}
+
 /// The texture a read-only typed view at `offset` of a buffer of `buf_len` bytes shares with
 /// the views near it (`BAREMETAL_TEXBUF_WINDOW=1`): `(start, skip, width)`, where `start` is the
 /// view's window of 256 elements (a multiple of `align`), `skip` its first element in the
@@ -1228,7 +2037,8 @@ fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, b
 /// entry (offset not a multiple of the element, or more than 255 elements in). Logged at the
 /// 1st, 2nd, 4th, ... and then every 4096th view of each, with the running count.
 fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: u32, fits: bool) -> u64 {
-    type Seen = std::collections::HashMap<(Format, usize, bool), u64>;
+    // Every unaligned typed view comes here: SipHash was ~0.7 % of the submit thread.
+    type Seen = FastMap<(Format, usize, bool), u64>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let past = offset % align;
     let count = {
@@ -1254,7 +2064,61 @@ fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: 
     count
 }
 
+/// View-table entries kept after a resource heap's own (`BAREMETAL_GPU_VIEWS=1`), one per view
+/// index; views past it stay on the CPU path.
+fn view_pins() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| if std::env::var("BAREMETAL_GPU_VIEWS").as_deref() == Ok("1") { 1 << 20 } else { 0 })
+}
+
+/// `BAREMETAL_GPU_VIEWS_CPU=1`: `view_own` also copies the words (no kernel job).
+fn view_cpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_GPU_VIEWS_CPU").as_deref() == Ok("1"))
+}
+
 impl Metal {
+    /// What `heap_entry` does after a dense change: typed count, residency-set dirt, commits.
+    fn dense_changed(
+        &self,
+        heap: &Heap,
+        dense: std::cell::RefMut<'_, crate::dense::Dense<Res, TextureObject>>,
+        change: &crate::dense::Change,
+    ) {
+        heap.typed_views.set(dense.typed());
+        let retired_views = dense.retired_views();
+        let full = dense.retired() + retired_views > RETIRED_OBJECTS;
+        drop(dense);
+        if heap.set.is_some() {
+            if change.added || change.retired {
+                heap.dirty.set(true);
+            }
+            if retired_views > 0 {
+                heap.views_dirty.set(true);
+            }
+            if (change.retired || retired_views > 0) && full {
+                if heap.dirty.get() {
+                    heap.commit_set(self);
+                } else {
+                    heap.flush_retired_views(self);
+                }
+            }
+        }
+    }
+
+    /// The heap's view table, made at the first call (every generation word u32::MAX: no view).
+    fn view_table(&self, heap: &Heap) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let mut table = heap.views.borrow_mut();
+        if table.is_none() {
+            let len = view_pins() * 32;
+            let buf = self.dev.newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)?;
+            // SAFETY: a new shared buffer of `len` bytes no GPU work names yet.
+            unsafe { buf.contents().as_ptr().cast::<u8>().write_bytes(0xff, len) };
+            *table = Some(buf);
+        }
+        table.clone()
+    }
+
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);
     }
@@ -1493,11 +2357,15 @@ impl Metal {
             None
         };
         let heap = Heap {
-            dense: dense.then(|| RefCell::new(crate::dense::Dense::new(count, set.is_some()))),
+            dense: dense.then(|| {
+                let pins = if kind == HeapKind::Resource { view_pins() } else { 0 };
+                RefCell::new(crate::dense::Dense::new(count + pins, set.is_some()))
+            }),
             buf: Some(buf),
             kind,
             count,
             guest: Default::default(),
+            views: RefCell::default(),
             trace_mirrors: frame_time::enabled(),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
             raw_buffers: RefCell::default(),
@@ -1583,6 +2451,110 @@ impl Metal {
         }
     }
 
+    /// What an encoder thread would otherwise write ([`encode_worker`]): dirty heap sets committed,
+    /// gate kernels made.
+    fn pre_encode(&self, passes: &[Pass<'_, Metal>]) {
+        let mut heaps: Vec<*const Heap> = Vec::new();
+        for pass in passes {
+            let named: Vec<&crate::backend::Heaps<'_, Metal>> = match pass {
+                Pass::Compute(d) => d.iter().map(|d| &d.heaps).collect(),
+                Pass::Render(rp) => rp.draws.iter().map(|d| &d.heaps).collect(),
+                _ => Vec::new(),
+            };
+            for h in named.into_iter().flat_map(|h| [h.resource, h.sampler]).flatten() {
+                if !heaps.contains(&std::ptr::from_ref(h)) {
+                    heaps.push(h);
+                    self.use_heap_cb(h, &mut Vec::new(), |_| {});
+                }
+            }
+        }
+        let _ = self.gate_pipeline();
+        let _ = self.gate_kernel(&self.gates, "gates");
+    }
+
+    /// E1b: the rest of [`GraphicsBackend::submit_passes`] once its command buffer was made: what
+    /// writes shared state here (heap sets, barrier plans, fence epochs, the flight, the queue
+    /// position), the encoding and the commit on the encoder thread.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_on_encoder(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Metal>,
+        cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        serial: u64,
+        queue_id: usize,
+        set_on_queue: bool,
+        order: Option<Order<'_>>,
+        guest: Vec<guest::Pending>,
+    ) -> Result<(), SubmitFailure> {
+        let _head = Timer::new(Metric::EncodeHead);
+        self.pre_encode(work.passes);
+        // A fused guest round goes with the first compute pass; its kernels are made here.
+        if !guest.is_empty() {
+            self.guest.kernels(self).map_err(|e| SubmitFailure::uncommitted(e.to_string()))?;
+        }
+        let (batch_gates, concurrent, buffer_barriers) = compute_flags();
+        let plans_timer = Timer::new(Metric::EncodePlans);
+        let plans: PrePlans = work
+            .passes
+            .iter()
+            .filter_map(|p| match p {
+                Pass::Compute(d) => Some(*d),
+                _ => None,
+            })
+            .map(|d| {
+                let mut plan = compute_hazards::plan(self, d, buffer_barriers, batch_gates || concurrent);
+                // Elision reads heap entries and pools too, which the next submission rewrites.
+                if batch_gates || concurrent {
+                    compute_dependencies::plan(self, &mut plan);
+                }
+                // SAFETY: each planned dispatch is one of `d`'s.
+                let at = |x: &crate::backend::Dispatch<'_, Metal>| unsafe { std::ptr::from_ref(x).offset_from(d.as_ptr()) } as usize;
+                (d.as_ptr() as usize, plan.into_iter().map(|(x, b)| (at(x), b)).collect())
+            })
+            .collect();
+        drop(plans_timer);
+        let mut events = vec![(queue.2.clone(), queue.3.get())];
+        let mut signals = Vec::new();
+        let mut first_error = None;
+        for (f, v) in work.signals {
+            match f.encode_signal(&self.dev, *v) {
+                Ok(pairs) => {
+                    for (ev, raw) in pairs {
+                        signals.push((ev.clone(), raw));
+                        events.push((ev, raw));
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        let owed = std::sync::Arc::new(Owed::of(events, work.passes, work.signals.len()));
+        // Before the commit: `work_done` of a later mark must wait for this command buffer.
+        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        self.committed.set(self.committed.get() + 1);
+        // Its place on the queue, ahead of any command buffer the submit thread commits meanwhile.
+        cb.enqueue();
+        let order_event = (queue.2.clone(), queue.3.get());
+        frame_time::count(Metric::EncodeAsync, 1);
+        // SAFETY: `self` outlives its submissions, and the host keeps the passes and what they name
+        // alive until `encode_join` (`NativeHost::encode_keep`); the order is the encoder thread's.
+        let order: Option<Order<'static>> = unsafe { std::mem::transmute(order) };
+        let passes = std::ptr::from_ref(work.passes) as *const [Pass<'static, Metal>];
+        let job = Shared((std::ptr::from_ref(self), cb, passes, set_on_queue, order, plans, signals, order_event, owed, serial, queue_id, guest));
+        encode_thread::send(Box::new(move || {
+            let (m, cb, passes, set_on_queue, order, plans, signals, order_event, owed, serial, queue_id, guest) = job.get();
+            // SAFETY: see above.
+            let (m, passes) = unsafe { (&*m, &*passes) };
+            encode_tail(m, &cb, passes, set_on_queue, order.as_ref(), plans, &signals, &order_event, owed, serial, queue_id, guest);
+        }));
+        match first_error {
+            Some(error) => Err(SubmitFailure { committed: true, refused: Vec::new(), error }),
+            None => Ok(()),
+        }
+    }
+
     /// A set covers all passes in the command buffer. Later uses can still commit new entries.
     fn use_heap_cb(
         &self,
@@ -1591,6 +2563,17 @@ impl Metal {
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
+        // E1b: an encoder thread only attaches the set `pre_encode` committed; the submit thread
+        // may write the heap's state for the next submission meanwhile.
+        if encode_worker() {
+            if let Some(set) = &heap.set
+                && !attached_heaps.contains(&std::ptr::from_ref(heap))
+            {
+                attached_heaps.push(heap);
+                attach(set);
+            }
+            return;
+        }
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
                 heap.commit_set(self);
@@ -1808,6 +2791,7 @@ impl Metal {
             samplers.push(s);
         }
         Ok(Some(StaticSamplers {
+            address: table.gpuAddress(),
             table,
             offset,
             _samplers: samplers,
@@ -2115,10 +3099,7 @@ impl ResourceBackend for Metal {
             return false;
         }
         let pf = pixel_format(format);
-        let align = self
-            .dev
-            .minimumTextureBufferAlignmentForPixelFormat(pf)
-            .max(elem_bytes);
+        let align = texture_buffer_alignment(&self.dev, pf).max(elem_bytes);
         let offset = title as usize - buffer.base as usize;
         // A texture buffer must start at a multiple of `align` (16 bytes here). A view that starts
         // inside a 16-byte unit gets one that starts at the multiple below, and the entry's
@@ -2224,6 +3205,134 @@ impl ResourceBackend for Metal {
 
     fn clear_entry(&self, heap: &Heap, index: usize) {
         self.heap_entry(heap, index, [0; 3], None, Metric::MirrorNull, true);
+    }
+
+    fn view_pin(&self, heap: &Heap, view: u32, generation: u32, index: usize) -> bool {
+        if heap.kind != HeapKind::Resource || view as usize >= view_pins() || index >= heap.count {
+            return false;
+        }
+        let Some(dense) = &heap.dense else { return false };
+        let Some(words) = self.entry_words(heap, index) else { return false };
+        let Some(table) = self.view_table(heap) else { return false };
+        let at = heap.count + view as usize;
+        let mut d = dense.borrow_mut();
+        let Some((id, r, v)) = d.get(index).map(|(id, r, v)| (id, r.clone(), v.cloned())) else {
+            return false;
+        };
+        let read_only = heap.read_only.borrow().contains(&index);
+        let change = d.set(at, Some(id), || r, v);
+        self.dense_changed(heap, d, &change);
+        heap.note_entry(at, read_only, change.added || change.retired);
+        // SAFETY: entry `view` is inside the table. {generation, pad, words[3]}.
+        unsafe {
+            let p = table.contents().as_ptr().cast::<u64>().add(view as usize * 4);
+            for (i, w) in words.iter().enumerate() {
+                p.add(1 + i).write_volatile(*w);
+            }
+            p.cast::<u32>().write_volatile(generation);
+        }
+        true
+    }
+
+    fn copy_entry(&self, heap: &Heap, from: usize, to: usize) -> bool {
+        if heap.kind != HeapKind::Resource || from >= heap.count || to >= heap.count {
+            return false;
+        }
+        let Some(dense) = &heap.dense else { return false };
+        let Some(words) = self.entry_words(heap, from) else { return false };
+        // SAFETY: `to` is inside the shared heap.
+        let p = unsafe { heap.buf().contents().as_ptr().cast::<u64>().add(to * ENTRY / 8) };
+        let mut d = dense.borrow_mut();
+        let source = d.get(from).map(|(id, r, v)| (id, r.clone(), v.cloned()));
+        let same = match (&source, d.get(to)) {
+            (Some((a, _, va)), Some((b, _, vb))) => *a == b && match (va, vb) {
+                (None, None) => true,
+                (Some(x), Some(y)) => std::ptr::eq(&**x, &**y),
+                _ => false,
+            },
+            (None, None) => true,
+            _ => false,
+        };
+        // SAFETY: the three words of entry `to`.
+        if same && unsafe { (0..3).all(|i| p.add(i).read_volatile() == words[i]) } {
+            if heap.trace_mirrors { frame_time::count(Metric::M3bPinSame, 1); }
+            return true;
+        }
+        if heap.trace_mirrors { frame_time::count(Metric::M3bPinWrites, 1); }
+        // Objects first, then words: the old objects stay held until the GPU is done
+        // (retired), the new ones are held before an entry names them.
+        let change = match source {
+            Some((id, r, v)) => d.set(to, Some(id), || r, v),
+            None => d.set(to, None, || unreachable!("nothing is named"), None),
+        };
+        self.dense_changed(heap, d, &change);
+        let read_only = heap.read_only.borrow().contains(&from);
+        heap.note_entry(to, read_only, change.added || change.retired);
+        // SAFETY: as above; descriptor writes are excluded while this thread holds the heap.
+        unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
+        true
+    }
+
+    fn view_own(&self, heap: &Heap, view: u32, index: usize) {
+        if view as usize >= view_pins() || index >= heap.count {
+            return;
+        }
+        if heap.guest.has_active() {
+            heap.guest.clear_active(index);
+        }
+        let Some(dense) = &heap.dense else { return };
+        let at = heap.count + view as usize;
+        let mut d = dense.borrow_mut();
+        let pinned = d.get(at).map(|(id, r, v)| (id, r.clone(), v.cloned()));
+        let change = match pinned {
+            Some((id, r, v)) => d.set(index, Some(id), || r, v),
+            None => d.set(index, None, || unreachable!("nothing is named"), None),
+        };
+        let read_only = heap.read_only.borrow().contains(&at);
+        self.dense_changed(heap, d, &change);
+        heap.note_entry(index, read_only, change.added || change.retired);
+        if view_cpu() && let Some(table) = heap.views.borrow().as_ref() {
+            // SAFETY: entry `view` is inside the table and `index` inside the heap.
+            unsafe {
+                let from = table.contents().as_ptr().cast::<u64>().add(view as usize * 4 + 1);
+                let to = heap.buf().contents().as_ptr().cast::<u64>().add(index * ENTRY / 8);
+                for i in 0..3 {
+                    to.add(i).write_volatile(from.add(i).read_volatile());
+                }
+            }
+        }
+    }
+
+    fn view_unpin(&self, heap: &Heap, view: u32) {
+        if view as usize >= view_pins() {
+            return;
+        }
+        if let Some(table) = heap.views.borrow().as_ref() {
+            // SAFETY: entry `view` is inside the table.
+            unsafe { table.contents().as_ptr().cast::<u32>().add(view as usize * 8).write_volatile(u32::MAX) };
+        }
+        let Some(dense) = &heap.dense else { return };
+        let at = heap.count + view as usize;
+        let mut d = dense.borrow_mut();
+        if d.get(at).is_none() {
+            return;
+        }
+        let change = d.set(at, None, || unreachable!("nothing is named"), None);
+        self.dense_changed(heap, d, &change);
+        heap.note_entry(at, false, change.added || change.retired);
+    }
+
+    fn view_jobs(&self, heap: &Heap, jobs: &[[u32; 4]]) -> bool {
+        self.stage_views(heap, jobs)
+    }
+
+    fn entry_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
+        if index >= heap.count {
+            return None;
+        }
+        // SAFETY: index is inside the shared heap; read only.
+        let p = unsafe { heap.buf().contents().as_ptr().cast::<u64>().add(index * ENTRY / 8) };
+        Some(std::array::from_fn(|i| unsafe { p.add(i).read_volatile() }))
     }
 
     fn flush_heap(&self, heap: &Heap) {
@@ -2686,11 +3795,30 @@ impl GraphicsBackend for Metal {
         }
     }
 
+    fn encode_pending(&self) -> bool {
+        encode_thread::busy()
+    }
+
+    fn encode_join(&self) {
+        encode_thread::join();
+    }
+
+    fn encode_ticket(&self) -> u64 {
+        encode_thread::ticket()
+    }
+
+    fn encode_done(&self) -> u64 {
+        encode_thread::done()
+    }
+
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        let pro = Timer::new(Metric::EncPrologue);
         let guest = self.guest.pending.take();
+        let lgd = Timer::new(Metric::EncLetGo);
         self.let_go_of_done();
+        drop(lgd);
         self.log_gate_stats();
         if self.trace_fails {
             report_in_flight();
@@ -2703,16 +3831,33 @@ impl GraphicsBackend for Metal {
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
         let per = self.passes_per_buffer(work.passes.len());
+        let mut split = parallel_split(self, queue, work, &guest, per);
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
             #[cfg(not(test))]
             let event = self.dev.newSharedEvent();
             Some(track_event(event.ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
+        } else if split.is_some() {
+            // Without the event the submission is encoded on one thread: nothing lost.
+            let event = self.dev.newSharedEvent().map(track_event);
+            if event.is_none() {
+                split = None;
+            }
+            event
         } else {
             None
         };
+        let st = Timer::new(Metric::EncSettle);
+        // Encoded on this thread: what the encoder thread still has goes first (E1b).
+        if pieces.is_some() || split.is_some() {
+            encode_thread::join();
+        }
+        self.settle_pass_buffers();
+        drop(st);
+        let ncb = Timer::new(Metric::EncNewCb);
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
+        drop(ncb);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
         if self.trace_fails {
@@ -2742,13 +3887,26 @@ impl GraphicsBackend for Metal {
         });
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier));
+        static QUEUE_FENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let queue_fence = *QUEUE_FENCE.get_or_init(|| std::env::var("BAREMETAL_QUEUE_FENCE").as_deref() == Ok("1"));
+        // p50: only an unsplit submission with one fence keeps the chain; any other leaves none.
+        let chain = queue_fence && ordered && !fence_on_barrier && pieces.is_none() && split.is_none();
+        let prev = queue.4.borrow_mut().take().filter(|(_, v)| chain && *v == queue.3.get() && *v > 0);
+        let chained = prev.is_some();
+        let order = ordered.then(|| match prev {
+            Some((f, _)) => Order::chained(&self.dev, f),
+            None => Order::new(&self.dev, fence_on_barrier),
+        });
+        if chained {
+            frame_time::count(Metric::QueueFenceChained, 1);
+        }
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        if queue.3.get() > 0 {
+        if queue.3.get() > 0 && !chained {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
-        let order = order.as_ref();
+        let order_own = order;
+        let mut order = order_own.as_ref();
         let fuse_guest = !guest.is_empty()
             && matches!(
                 work.passes.first(),
@@ -2758,6 +3916,8 @@ impl GraphicsBackend for Metal {
         let mut guest = if fuse_guest {
             guest
         } else {
+            drop(pro);
+            let _g = Timer::new(Metric::EncGuest);
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
             Vec::new()
         };
@@ -2779,14 +3939,6 @@ impl GraphicsBackend for Metal {
         // the completion handler (below, #478). Copies are not re-encoded (a copy may have partly
         // run, and its source may have changed since — see `Owed::of`).
         let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
-        fn take_fills<'a>(ops: &[BlitOp<'a, Metal>]) -> Vec<BlitOp<'a, Metal>> {
-            ops.iter()
-                .filter_map(|op| match op {
-                    BlitOp::Fill { dst, len, value } => Some(BlitOp::Fill { dst: *dst, len: *len, value: *value }),
-                    _ => None,
-                })
-                .collect()
-        }
         // A submission's passes can go in command buffers of at most `passes_per_buffer` passes
         // (`BAREMETAL_PASSES_PER_BUFFER` or `BAREMETAL_FRAME_OVERLAP`). macOS stops a command buffer that
         // runs too long on the GPU (`kIOGPUCommandBufferCallbackErrorTimeout`): a world
@@ -2799,18 +3951,76 @@ impl GraphicsBackend for Metal {
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
         *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
-            (Some(t), None) => t.samples(&self.dev, work.passes.len()),
+            // A split pass (`BAREMETAL_PASS_TIMING_SPLIT`) takes one sample pair per dispatch.
+            (Some(t), None) => t.samples(&self.dev, work.passes.len() + { static X: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *X.get_or_init(|| if std::env::var_os("BAREMETAL_PASS_TIMING_SPLIT").is_some() { 64 } else { 0 }) }),
             (Some(t), Some(_)) => {
                 t.unsampled();
                 None
             }
             (None, _) => None,
         };
+        // BAREMETAL_ENCODE_PARALLEL: each piece's passes encoded side by side, a command buffer a
+        // piece made now (each waits for the piece before it, as `passes_per_buffer`'s pieces do);
+        // the loop then only takes the results and commits the pieces in order, as it does those.
+        let mut orders: Vec<Option<Order<'_>>> = Vec::new();
+        let mut pre_cbs: Option<Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>> = None;
+        let mut pre_encoded: Option<Vec<Result<(), String>>> = None;
+        if let (Some(starts), Some(event)) = (&split, &pieces) {
+            let mut cbs = vec![None];
+            for k in 1..starts.len() {
+                match self.next_piece(queue, work.waits, &mut Vec::new(), Some((&**event, k as u64))) {
+                    Ok(c) => cbs.push(Some(c)),
+                    Err(_) => break,
+                }
+            }
+            if cbs.len() == starts.len() {
+                orders = (0..starts.len())
+                    .map(|k| (k > 0 && ordered).then(|| Order::new(&self.dev, fence_on_barrier)))
+                    .collect();
+                self.pre_encode(work.passes);
+                pre_encoded = Some(encode_parallel(self, &cb, &cbs, starts, work.passes, set_on_queue, order, &orders));
+                pre_cbs = Some(cbs);
+            } else {
+                split = None;
+            }
+        }
+        // E1b (konzept-submit-parallel §12), BAREMETAL_ENCODE_THREAD=1: the rest on the encoder thread.
+        if pre_encoded.is_none() && pieces.is_none() && !chain && encode_thread::on() && solo_ok(self, queue, work) {
+            return self.submit_on_encoder(queue, work, cb, serial, queue_id, set_on_queue, order_own, guest);
+        }
+        encode_thread::join();
+        // E1a (konzept-submit-parallel §10), BAREMETAL_ENCODE_SOLO=1: an unsplit submission is encoded
+        // as an encoder thread would (`ENCODE_WORKER`, state written beforehand), still on this thread.
+        if pre_encoded.is_none() && pieces.is_none() && !fuse_guest && encode_solo() {
+            if solo_ok(self, queue, work) {
+                self.pre_encode(work.passes);
+                let was = ENCODE_WORKER.with(|w| w.replace(true));
+                pre_encoded = Some(objc2::rc::autoreleasepool(|_| encode_chunk(self, &cb, work.passes, set_on_queue, order, Vec::new())));
+                ENCODE_WORKER.with(|w| w.set(was));
+                frame_time::count(Metric::EncodeSolo, 1);
+            } else {
+                frame_time::count(Metric::EncodeSoloSkipped, 1);
+            }
+        }
         let mut first = 0;
         let mut wave_has_render = false;
+        let mut folded: Option<&RenderPass<'_, Metal>> = None;
+        let gated_pass = |p: Option<&Pass<'_, Metal>>| matches!(p, Some(Pass::Render(rp)) if rp.draws.iter().any(|d| d.indirect.is_some()));
         for (n, pass) in work.passes.iter().enumerate() {
+            // GF measure: a gated render pass right after another (their gates could share one encoder).
+            if frame_time::enabled() && n > 0 && gated_pass(Some(pass)) && gated_pass(work.passes.get(n - 1)) {
+                frame_time::count(Metric::RenderGatedChained, 1);
+            }
+            let encoded = if let Some(r) = pre_encoded.as_mut() {
+                std::mem::replace(&mut r[n], Ok(()))
+            } else {
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
-            let encoded = match pass {
+            match pass {
+                Pass::Render(rp) if folds_next(work.passes, n) => {
+                    frame_time::count(Metric::ClearsFolded, 1);
+                    folded = Some(rp);
+                    Ok(())
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
@@ -2831,7 +4041,7 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    self.encode_render(&cb, rp, folded.take(), set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -2842,6 +4052,7 @@ impl GraphicsBackend for Metal {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
+            }
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
@@ -2863,10 +4074,9 @@ impl GraphicsBackend for Metal {
                 }
             }
             if let Some(event) = &pieces
-                && (n + 1) % per == 0
+                && let Some(piece) = piece_end(split.as_deref(), per, n)
                 && n + 1 < work.passes.len()
             {
-                let piece = ((n + 1) / per) as u64;
                 // This piece's refused fills first, then its piece event (#80, GPU order); fills
                 // Metal will not re-encode hold it for the piece's completion (#478).
                 let held = !refused_fills.is_empty()
@@ -2890,9 +4100,12 @@ impl GraphicsBackend for Metal {
                 });
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
-                cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
+                let made = pre_cbs.as_mut().and_then(|c| c.get_mut(piece as usize)).and_then(Option::take);
+                cb = match made.map(Ok).unwrap_or_else(|| self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece)))) {
                     Ok(cb) => {
-                        if let Some(o) = order {
+                        if let Some(o) = orders.get(piece as usize) {
+                            order = o.as_ref();
+                        } else if let Some(o) = order {
                             o.reset_piece();
                         }
                         wave_has_render = false;
@@ -2951,6 +4164,9 @@ impl GraphicsBackend for Metal {
             !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
         if ordered && !held {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            if chain {
+                *queue.4.borrow_mut() = order.and_then(|o| o.updated_fence()).map(|f| (f, queue.3.get()));
+            }
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if ordered {
@@ -3084,6 +4300,7 @@ impl GraphicsBackend for Metal {
                 }
             }
             if let Some(e) = done.error() {
+                gpu_brake(&e);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
                         trace_failure(done, &e);
@@ -3344,6 +4561,7 @@ impl Metal {
             }
             trace_done(serial, done);
             let error = done.error();
+            if let Some(e) = &error { gpu_brake(e); }
             landed(serial, queue_id, dropped || error.is_some());
             // A piece is traced as a whole command buffer is: slow ones, and what a failed one held
             // (a time-out carries no encoder states, so the label alone does not name the pass).
@@ -3753,9 +4971,7 @@ impl Owed {
                     // shortcut: copies are not replayed (one may have partly run and its source
                     // may have changed since), when a title needs a failed copy's data upgrade
                     // to a replay that checks the source is unchanged.
-                    if let BlitOp::Fill { dst, len, value } = op {
-                        fills.push((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value));
-                    }
+                    fills.extend(cpu_fills(op));
                 }
             }
         }
@@ -3779,15 +4995,7 @@ impl Owed {
         refund: Vec<BlitOp<'_, Metal>>,
         events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     ) {
-        let fills = refund
-            .iter()
-            .filter_map(|op| match op {
-                BlitOp::Fill { dst, len, value } => {
-                    Some((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let fills = refund.iter().flat_map(cpu_fills).collect::<Vec<_>>();
         if fills.is_empty() && events.is_empty() {
             return;
         }
@@ -4155,6 +5363,8 @@ const STOP_VALUE: u64 = 1 << 62;
 /// 20 GB "in use" by the GPU driver, owned by no process, until a reboot (#357). Woken first, they
 /// finish and the process exits with nothing pending.
 pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
+    // shortcut: no time limit; the encoder thread finishes a submission on its own.
+    encode_thread::join();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4409,6 +5619,7 @@ impl Metal {
     ) -> Result<(), String> {
         let nonzero = |op: &BlitOp<'_, Metal>| match op {
             BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
+            BlitOp::Timestamp { .. } => true,
             BlitOp::CopyTexture { size, .. } => !size.contains(&0),
             BlitOp::CopyBufferToTexture { len, size, .. }
             | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
@@ -4416,6 +5627,9 @@ impl Metal {
         };
         if !ops.iter().any(nonzero) {
             return Ok(());
+        }
+        if let [BlitOp::Timestamp { dst, cpu }] = ops {
+            return self.encode_timestamp(cb, *dst, *cpu, order);
         }
         #[cfg(test)]
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
@@ -4430,10 +5644,11 @@ impl Metal {
             self.dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
                 .ok_or("no scratch buffer for a depth twin copy")
         }).transpose()?;
-        let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+        // No pass timing on the threads of `encode_parallel`.
+        let timed = if encode_worker() { None } else { self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
-        });
+        }) };
         let e = Encoding(
             match &timed {
                 Some(d) => cb.blitCommandEncoderWithDescriptor(d),
@@ -4505,6 +5720,12 @@ impl Metal {
                             *len,
                         )
                     };
+                }
+                BlitOp::Timestamp { dst, cpu } => {
+                    // Among other ops (a refused pass's re-encoded fills): the CPU word.
+                    for (i, b) in cpu.to_le_bytes().into_iter().enumerate() {
+                        e.fillBuffer_range_value(&dst.0.buf, NSRange::new(off(dst.0, dst.1) + i, 1), b);
+                    }
                 }
                 BlitOp::Fill { dst, len, value } => {
                     let o = off(dst.0, dst.1);
@@ -4747,6 +5968,84 @@ impl Metal {
     }
 }
 
+impl Metal {
+    /// A title's timestamp write alone in its pass: the CPU word `cpu`, then, once the command
+    /// buffer is done, the GPU clock (ns) at the end of the pass, which is ordered after the work
+    /// before it. A reader between the GPU's fence signal and the completion handler sees the CPU
+    /// word, as without the clock.
+    /// shortcut: the GPU word lands after the fence signal, use Metal 4 counter heaps resolved on the GPU when a title reads its timestamps at once.
+    fn encode_timestamp(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dst: (&Buffer, *const u8),
+        cpu: u64,
+        order: Ordering<'_>,
+    ) -> Result<(), String> {
+        let at = dst.1 as usize - dst.0.base as usize;
+        let clock = self.clock.get_or_init(|| crate::pass_timing::Clock::new(&self.dev));
+        let fills: Vec<_> = cpu
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| BlitOp::Fill { dst: (dst.0, dst.1.wrapping_add(i)), len: 1, value })
+            .collect();
+        let Some(clock) = clock else {
+            return self.encode_blit(cb, &fills, order);
+        };
+        let (i, d) = clock.blit();
+        let e = Encoding(cb.blitCommandEncoderWithDescriptor(&d).ok_or("no timestamp encoder")?);
+        if let Some(o) = order {
+            o.barrier();
+            o.wait_blit(&e);
+        }
+        for (n, b) in cpu.to_le_bytes().into_iter().enumerate() {
+            e.fillBuffer_range_value(&dst.0.buf, NSRange::new(at + n, 1), b);
+        }
+        if let Some(o) = order {
+            o.update_blit(&e);
+            o.barrier();
+        }
+        e.end();
+        let (samples, buf) = (clock.buf.clone(), dst.0.buf.clone());
+        let land = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the live command buffer.
+            if unsafe { done.as_ref() }.error().is_some() {
+                return;
+            }
+            // SAFETY: sample `i` is inside the buffer, taken by the completed command buffer.
+            let Some(data) = (unsafe { samples.resolveCounterRange(NSRange::new(i, 1)) }) else { return };
+            let mut word = [0u8; 8];
+            if data.len() < 8 {
+                return;
+            }
+            // SAFETY: `word` takes the 8 bytes, checked present.
+            unsafe { data.getBytes_length(NonNull::from(&mut word).cast(), 8) };
+            let gpu = u64::from_le_bytes(word);
+            if gpu != 0 && gpu != MTLCounterErrorValue {
+                // SAFETY: `at..at + 8` lies inside the buffer (the host resolved 8 bytes there);
+                // unified memory, which the title reads after the GPU wrote it.
+                unsafe { buf.contents().as_ptr().cast::<u8>().add(at).cast::<u64>().write_unaligned(gpu) };
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { cb.addCompletedHandler(&*land as *const _ as *mut _) };
+        Ok(())
+    }
+}
+
+/// The byte fills that pay `op` on the CPU (buffer, offset, length, byte): a fill's own, or a
+/// timestamp's CPU word byte by byte.
+fn cpu_fills(op: &BlitOp<'_, Metal>) -> Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)> {
+    let at = |dst: &(&Buffer, *const u8)| (dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize);
+    match op {
+        BlitOp::Fill { dst, len, value } => vec![(at(dst).0, at(dst).1, *len, *value)],
+        BlitOp::Timestamp { dst, cpu } => {
+            cpu.to_le_bytes().iter().enumerate().map(|(i, b)| (at(dst).0, at(dst).1 + i, 1, *b)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Words of the `BAREMETAL_TRACE_GATE` buffer: groups, pipeline and the three record words of the
 /// largest dispatch record a gate let run, then the same of the largest it stopped.
 pub(crate) const GATE_STATS_WORDS: usize = 10;
@@ -4962,6 +6261,23 @@ struct GateRecord<'a> {
 /// record runs at most, then as many for what it asked for.
 const GATE_STRIDE: usize = 40;
 
+/// Buffers of finished passes kept for [`Metal::pass_buffer`] at most.
+const PASS_BUFFERS_KEPT: usize = 64;
+
+/// Gate buffers and tables: given out since the current submission started, and free once
+/// [`work_done`] of their mark.
+#[derive(Default)]
+pub(crate) struct PassBuffers {
+    pending: Vec<(bool, Retained<ProtocolObject<dyn MTLBuffer>>)>,
+    free: Vec<(u64, bool, Retained<ProtocolObject<dyn MTLBuffer>>)>,
+}
+
+/// `BAREMETAL_PASS_BUFFER_RECYCLE`: see [`Metal::pass_buffer`].
+fn pass_buffer_recycle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switch_on!(baremetal_core::switches::PASS_BUFFER_RECYCLE))
+}
+
 impl Metal {
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
         self.gate_kernel(&self.gate, "gate")
@@ -4997,13 +6313,50 @@ impl Metal {
     /// by Metal (unlike the title's pools), so whatever reads it later in the command buffer
     /// waits for the write. One a pass: a buffer a record was most of a gate's encoding time.
     fn gate_buffer(&self, records: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
-        self.dev
-            .newBufferWithLength_options(
-                records * GATE_STRIDE,
-                // Tracing reads the records the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
-            )
+        // Tracing reads the records the GPU used back (`GATED`).
+        self.pass_buffer(records * GATE_STRIDE, self.trace_fails)
             .ok_or_else(|| "no buffer for gated indirect records".into())
+    }
+
+    /// A buffer of at least `len` bytes for one pass of the submission being encoded, shared or
+    /// private. With `BAREMETAL_PASS_BUFFER_RECYCLE=1` it is one an earlier submission was given,
+    /// once every command buffer made before that submission ended has finished ([`work_done`]),
+    /// rounded up to a power of two of at least 4 KiB; otherwise a new one of `len` bytes. Making
+    /// one is a kernel call (`IOGPUResourceCreate`) and letting it go another.
+    fn pass_buffer(&self, len: usize, shared: bool) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let options = if shared { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate };
+        if !pass_buffer_recycle() {
+            return self.dev.newBufferWithLength_options(len, options);
+        }
+        let class = len.max(4096).next_power_of_two();
+        let _lock = PASS_BUFFERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffers = self.pass_buffers.borrow_mut();
+        let found = buffers
+            .free
+            .iter()
+            .position(|(mark, s, buf)| *s == shared && buf.length() == class && work_done(*mark));
+        let buf = match found {
+            Some(i) => buffers.free.swap_remove(i).2,
+            None => self.dev.newBufferWithLength_options(class, options)?,
+        };
+        buffers.pending.push((shared, buf.clone()));
+        Some(buf)
+    }
+
+    /// At the start of a submission: the buffers earlier submissions were given went into command
+    /// buffers that are committed (or were dropped) by now, made before the next work mark.
+    fn settle_pass_buffers(&self) {
+        let _lock = PASS_BUFFERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffers = self.pass_buffers.borrow_mut();
+        if buffers.pending.is_empty() {
+            return;
+        }
+        let mark = work_mark();
+        let pending = std::mem::take(&mut buffers.pending);
+        buffers.free.extend(pending.into_iter().map(|(shared, buf)| (mark, shared, buf)));
+        // The oldest go first; a command buffer still running holds its own reference.
+        let extra = buffers.free.len().saturating_sub(PASS_BUFFERS_KEPT);
+        buffers.free.drain(..extra);
     }
 
     /// Encodes the gate of one counted (`count`: buffer, address, index), rectangle-list (`kind` 1)
@@ -5065,7 +6418,7 @@ impl Metal {
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
-        self.gate_dispatches.set(self.gate_dispatches.get() + 1);
+        self.gate_dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         Ok(())
     }
@@ -5115,7 +6468,12 @@ impl Metal {
                 table.extend(word.to_le_bytes());
             }
         }
-        let table_buf = if table.len() > 4096 {
+        let table_buf = if table.len() > 4096 && pass_buffer_recycle() {
+            let buf = self.pass_buffer(table.len(), true).ok_or("no buffer for a pass's gate table")?;
+            // SAFETY: a shared buffer of at least `table.len()` bytes, given to this pass alone.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr(), buf.contents().as_ptr().cast::<u8>(), table.len()) };
+            Some(buf)
+        } else if table.len() > 4096 {
             // SAFETY: `table` is that long and is copied before the call returns.
             Some(
                 unsafe {
@@ -5157,7 +6515,7 @@ impl Metal {
         let width = records.len().min(64);
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
-        self.gate_dispatches.set(self.gate_dispatches.get() + 1);
+        self.gate_dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         Ok(())
     }
@@ -5165,6 +6523,9 @@ impl Metal {
     /// Whether encoder `use` calls are needed for `b`: not when the queue has the pool residency set
     /// and the buffer is in it.
     fn names(&self, b: &Buffer, set_on_queue: bool) -> bool {
+        if set_on_queue && encode_worker() {
+            frame_time::count(Metric::WorkerResident, 1);
+        }
         let needed = !(set_on_queue && b.is_resident());
         if needed {
             self.count(|c| c.use_resource += 1);
@@ -5181,18 +6542,21 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
         guest: Vec<guest::Pending>,
     ) -> Result<(), String> {
-        static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let batch_gates = *BATCH_GATES.get_or_init(|| {
-            std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
-        });
-        let concurrent = *CONCURRENT_COMPUTE.get_or_init(|| {
-            std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
-        });
-        let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
-            baremetal_core::switches::COMPUTE_BUFFER_BARRIERS.on()
-        });
+        // `BAREMETAL_PASS_TIMING_SPLIT=<pipe name>` (diagnostic, with pass timing): a pass that uses
+        // that program is encoded one dispatch per encoder, so each dispatch gets its own GPU time.
+        static SPLIT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if dispatches.len() > 1 && !encode_worker() && self.samples.borrow().is_some()
+            && let Some(want) = SPLIT.get_or_init(|| std::env::var("BAREMETAL_PASS_TIMING_SPLIT").ok())
+            && dispatches.iter().any(|d| self.pipe_name(Retained::as_ptr(&d.pipeline.0) as *const u8 as usize).contains(want.as_str()))
+        {
+            let mut guest = Some(guest);
+            // Each encoder waits for and updates the order's fence, so they stay in sequence.
+            for d in dispatches {
+                self.encode_compute(cb, std::slice::from_ref(d), set_on_queue, order, attached_heaps, guest.take().unwrap_or_default())?;
+            }
+            return Ok(());
+        }
+        let (batch_gates, concurrent, buffer_barriers) = compute_flags();
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
         } else {
@@ -5201,7 +6565,18 @@ impl Metal {
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        let mut active = compute_hazards::plan(self, dispatches, buffer_barriers, batch_gates || concurrent);
+        let pre = pre_plan(dispatches);
+        let planned = pre.is_some();
+        if !planned && encode_worker() && encode_thread::on_encoder() {
+            // Planning here reads what the next submission writes (the flicker of 09.12.).
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::error!("metal: compute pass without a plan on the encoder thread"));
+            debug_assert!(false, "compute pass without a plan on the encoder thread");
+        }
+        let mut active = match pre {
+            Some(plan) => plan,
+            None => compute_hazards::plan(self, dispatches, buffer_barriers, batch_gates || concurrent),
+        };
         if active.is_empty() {
             return Ok(());
         }
@@ -5214,15 +6589,29 @@ impl Metal {
                 _ => Mode::Off,
             }
         });
-        if batch_gates || concurrent {
+        if (batch_gates || concurrent) && !planned {
             compute_dependencies::plan(self, &mut active);
         }
         let barriers = ComputeBarriers::new(mode, &active, batch_gates || concurrent);
-        let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+        // `BAREMETAL_DUMP_PASS=<pipe name>`: once, each dispatch of the first pass that uses it.
+        {
+            static DUMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if !encode_worker() && let Some(want) = DUMP.get_or_init(|| std::env::var("BAREMETAL_DUMP_PASS").ok()) {
+                let names: Vec<String> = active.iter().map(|(d, _)| self.pipe_name(Retained::as_ptr(&d.pipeline.0) as *const u8 as usize)).collect();
+                if names.iter().any(|n| n.contains(want.as_str())) && DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    for (i, ((d, before), name)) in active.iter().zip(&names).enumerate() {
+                        tracing::info!(i, name = %name, groups = ?d.groups, tpg = ?d.threads_per_group, indirect = d.indirect.is_some(), barrier = before.is_set(), "dump pass: dispatch");
+                    }
+                }
+            }
+        }
+        // No pass timing on the threads of `encode_parallel`.
+        let timed = if encode_worker() { None } else { self.samples.borrow_mut().as_mut().and_then(|s| {
             let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
-        });
+        }) };
         let e = Encoding(
             match &timed {
                 Some(d) => cb.computeCommandEncoderWithDescriptor(d),
@@ -5432,6 +6821,7 @@ impl Metal {
                 draws: vec![],
                 barrier_before: true,
             },
+            None,
             set_on_queue,
             order,
             attached_heaps,
@@ -5460,6 +6850,7 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         rp: &RenderPass<'_, Metal>,
+        fold: Option<&RenderPass<'_, Metal>>,
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
@@ -5538,7 +6929,9 @@ impl Metal {
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match c.clear {
+            // A folded clear pass's colour for this attachment ([`folds_into`]).
+            let folded = || fold?.color.iter().find(|f| texture_id(f.texture) == texture_id(c.texture))?.clear;
+            match c.clear.or_else(folded) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
@@ -5579,6 +6972,8 @@ impl Metal {
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
+            frame_time::count(Metric::RenderGated, 1);
+            frame_time::count(Metric::RenderGatedRecords, records.len() as u64);
             let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
             if let Some(o) = order {
                 o.wait_compute(&c);
@@ -5613,7 +7008,8 @@ impl Metal {
             let a = desc.depthAttachment();
             a.setTexture(Some(&dp.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear {
+            let fold_depth = fold.and_then(|f| f.depth.as_ref()).filter(|f| texture_id(f.texture) == texture_id(dp.texture));
+            match dp.clear.or(fold_depth.and_then(|f| f.clear)) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearDepth(v as f64);
@@ -5625,7 +7021,7 @@ impl Metal {
                 let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
                 a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear_stencil {
+                match dp.clear_stencil.or(fold_depth.and_then(|f| f.clear_stencil)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
                         a.setClearStencil(u32::from(v));
@@ -5634,7 +7030,7 @@ impl Metal {
                 }
             }
         }
-        if let Some(s) = self.samples.borrow_mut().as_mut() {
+        if !encode_worker() && let Some(s) = self.samples.borrow_mut().as_mut() {
             let ids = crate::pass_timing::tally(rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.render(&desc, crate::pass_timing::key("render", "draws", rp.draws.len(), &pipes));
@@ -5698,6 +7094,8 @@ impl Metal {
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender { held: Held::new(encode_dedup()), ..Default::default() };
+        let mut run_key = None;
+        let mut run_args = None;
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -5833,6 +7231,28 @@ impl Metal {
             }
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
+            }
+            // Draw-merging measure: the draw's kind and whether all state but the root arguments
+            // is the previous draw's (a run a merged draw could take whole).
+            if frame_time::enabled() {
+                let kind = match (d.call, d.indirect.is_some()) {
+                    (DrawCall::Mesh { .. }, true) => Metric::DrawsMeshIndirect,
+                    (DrawCall::Mesh { .. }, false) => Metric::DrawsMeshDirect,
+                    (_, true) => Metric::DrawsVertexIndirect,
+                    (_, false) => Metric::DrawsVertexDirect,
+                };
+                frame_time::count(kind, 1);
+                let key = ((kind as usize, sent.heaps, sent.pso, sent.cull, sent.winding, sent.fill), (sent.clip, sent.bias, sent.depth, sent.stencil_ref, sent.blend, sent.viewport, sent.scissor));
+                let args = (d.root.0.clone(), d.fragment_root.as_ref().map(|r| r.0.clone()), d.object_root.as_ref().map(|r| r.0.clone()));
+                if run_key.as_ref() == Some(&key) {
+                    frame_time::count(Metric::DrawsSameState, 1);
+                    if d.indirect.is_some() { frame_time::count(Metric::DrawsSameStateIndirect, 1); }
+                    if run_args.as_ref() == Some(&args) { frame_time::count(Metric::DrawsSameStateArgs, 1); }
+                } else {
+                    frame_time::count(Metric::DrawRuns, 1);
+                }
+                run_key = Some(key);
+                run_args = Some(args);
             }
             self.bind_root_render(&e, d, &mut sent);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
@@ -6736,6 +8156,71 @@ mod render_target_tests {
                    "the second draw must reach (12, 8) outside the first viewport");
     }
 
+    /// A clear pass followed by a draw pass on the same target gives the same pixels folded
+    /// (`BAREMETAL_CLEAR_FOLD=1`: the clear becomes the draw pass's load action) or not; it folds
+    /// only when the render area covers the cleared texture.
+    #[test]
+    fn a_clear_pass_before_a_draw_pass_keeps_its_pixels_and_folds_only_whole() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        let target = metal.create_texture(&desc).unwrap();
+        let mut small = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        small.render_target = true;
+        let small = metal.create_texture(&small).unwrap();
+        let pipeline = green_pipeline(&metal, false, None);
+        let half = Viewport { x: 0.0, y: 0.0, width: 8.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 };
+        let draw = |state| Draw {
+            pipeline: &pipeline,
+            topology: Topology::Triangles,
+            state,
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: Default::default(),
+            resources: vec![],
+            vertex_buffers: vec![],
+            index_buffer: None,
+            call: DrawCall::Arrays { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 },
+            indirect: None,
+            count: None,
+        };
+        let clear = RenderPass {
+            color: vec![ColorTarget { texture: &target, clear: Some([1.0, 0.0, 0.0, 1.0]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: true,
+        };
+        let next = RenderPass {
+            color: vec![ColorTarget { texture: &target, clear: None }],
+            depth: None,
+            draws: vec![draw(DrawState { viewport: Some(half), ..Default::default() })],
+            barrier_before: false,
+        };
+        let narrowed = RenderPass {
+            color: vec![ColorTarget { texture: &target, clear: None }, ColorTarget { texture: &small, clear: None }],
+            depth: None,
+            draws: vec![draw(DrawState::default())],
+            barrier_before: false,
+        };
+        assert!(folds_into(&clear, &next));
+        assert!(!folds_into(&clear, &narrowed), "an 8x8 render area clears only part of the 16x16 target");
+        assert!(!folds_into(&next, &next), "a pass with draws is not a clear pass");
+
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let passes = [Pass::Render(clear), Pass::Render(next)];
+        metal.submit_passes(&queue, &PassSubmission { passes: &passes, waits: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert!(metal.wait(&fence, 1, 2000), "passes did not complete");
+        let mut pixels = [0; 16 * 16 * 4];
+        metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
+        let px = pixels.as_chunks::<4>().0;
+        assert_eq!(px[8 * 16 + 2], [0, 255, 0, 255], "drawn half");
+        assert_eq!(px[8 * 16 + 12], [255, 0, 0, 255], "cleared half");
+    }
+
     /// Metal returning no depth-stencil state is an error of the pipeline that needs one, not a
     /// host panic (#501).
     #[test]
@@ -6928,6 +8413,44 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 2)] }).unwrap();
         assert_eq!(m.command_buffers() - before, 1);
         assert!(m.wait(&fence, 2, 5000));
+    }
+
+    #[test]
+    fn a_timestamp_is_the_gpu_clock_after_the_work_before_it() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let _ = m.clock.set(crate::pass_timing::Clock::make(&m.dev));
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let uptime = || {
+            unsafe extern "C" {
+                fn clock_gettime_nsec_np(clock: u32) -> u64;
+            }
+            // SAFETY: CLOCK_UPTIME_RAW (8) is a valid clock id.
+            unsafe { clock_gettime_nsec_np(8) }
+        };
+        let passes = [
+            Pass::Blit(vec![BlitOp::Timestamp { dst: (&buf, at(0)), cpu: 1 }]),
+            Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(64)), len: 4096, value: 3 }]),
+            Pass::Blit(vec![BlitOp::Timestamp { dst: (&buf, at(8)), cpu: 2 }]),
+        ];
+        let before = uptime();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] }).unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        // SAFETY: inside the region; the GPU is done with it.
+        let word = |o: usize| unsafe { region.ptr.add(o).cast::<u64>().read_volatile() };
+        // The GPU words land in the completion handlers, after the fence.
+        let start = std::time::Instant::now();
+        while (word(0) == 1 || word(8) == 2) && start.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        let after = uptime();
+        let (a, b) = (word(0), word(8));
+        assert!(before <= a && a <= b && b <= after, "{before} <= {a} <= {b} <= {after}");
     }
 
     /// A piece of a split submission that cannot start (the queue gives no command buffer) loses
@@ -9186,6 +10709,57 @@ mod typed_view_tests {
         assert_eq!(heap.typed_views.get(), 6);
     }
 
+    /// A texture-buffer view as its own object (`newTextureWithDescriptor`) against one written
+    /// into a Metal 4 view pool (`setTextureViewFromBuffer`), same buffer, offsets and format.
+    /// `cargo test -p baremetal-metal --release --lib typed_view_pool_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn typed_view_pool_cost() {
+        let m = Metal::new().unwrap();
+        let n = 10_000;
+        let pf = pixel_format(Format::R32Uint);
+        let align = m.dev.minimumTextureBufferAlignmentForPixelFormat(pf).max(4);
+        let region = Region::new((n * align + 4096).next_multiple_of(page_size()), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::TypeTextureBuffer);
+        td.setPixelFormat(pf);
+        // SAFETY: 1024 elements of 4 bytes fit after every offset below.
+        unsafe { td.setWidth(1024) };
+        td.setStorageMode(MTLStorageMode::Shared);
+        td.setUsage(MTLTextureUsage::ShaderRead);
+        let t = std::time::Instant::now();
+        let objects: Vec<_> = (0..n)
+            .map(|i| buf.buf.newTextureWithDescriptor_offset_bytesPerRow(&td, i * align, 4096).unwrap())
+            .collect();
+        let made = t.elapsed();
+        let t = std::time::Instant::now();
+        drop(objects);
+        let dropped = t.elapsed();
+        let pd = MTLResourceViewPoolDescriptor::new();
+        // SAFETY: a plain count.
+        unsafe { pd.setResourceViewCount(n) };
+        let pool = m.dev.newTextureViewPoolWithDescriptor_error(&pd).expect("a texture view pool (Metal 4)");
+        let t = std::time::Instant::now();
+        let mut ids = 0u64;
+        for i in 0..n {
+            // SAFETY: `i` is inside the pool; the view lies inside `buf`, which outlives the loop.
+            let id = unsafe {
+                pool.setTextureViewFromBuffer_descriptor_offset_bytesPerRow_atIndex(&buf.buf, &td, i * align, 4096, i)
+            };
+            ids ^= resource_id(id);
+        }
+        let pooled = t.elapsed();
+        assert_ne!(ids, 0, "the pool hands out resource ids");
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6 / n as f64;
+        eprintln!(
+            "{n} texture-buffer views: object {:.2} us made + {:.2} us dropped, pool {:.2} us each",
+            us(made),
+            us(dropped),
+            us(pooled)
+        );
+    }
+
     /// What a typed view costs made fresh and taken from the cache, after the raw views a
     /// remirror writes in between. `cargo test -p baremetal-metal --release --lib typed_view_cost
     /// -- --ignored --nocapture`.
@@ -9430,5 +11004,23 @@ mod unaligned_typed_view_tests {
         assert!(!m.write_typed_buffer(&heap, 3, &buf, at(0x1002), 64, Format::R32Uint, false));
         assert_eq!(words(3)[1], 0);
         assert_eq!(words(3)[2], 64);
+    }
+}
+
+/// GPU emergency brake (on unless `BAREMETAL_GPU_BRAKE=0`): the third failed command buffer ends
+/// the process. Healthy runs fail none; a run whose GPU work faults or times out kept submitting
+/// until WindowServer's watchdog panicked the Mac (07.12.2026), so stop well before that.
+pub(crate) fn gpu_brake(e: &objc2_foundation::NSError) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("BAREMETAL_GPU_BRAKE").is_ok_and(|v| v == "0")) {
+        return;
+    }
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::error!(n, code = e.code(), "gpu brake: command buffer failed ({})", e.localizedDescription());
+    if n >= 3 {
+        eprintln!("gpu brake: {n} command buffers failed, stopping the run to protect the system");
+        std::process::exit(70);
     }
 }

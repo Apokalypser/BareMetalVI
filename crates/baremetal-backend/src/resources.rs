@@ -379,6 +379,37 @@ pub trait ResourceBackend: ComputeBackend {
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// The words of entry `index` as written (diagnostics; `None` where the backend keeps none).
+    fn entry_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
+        let _ = (heap, index);
+        None
+    }
+    /// Stufe 2' (`BAREMETAL_GPU_VIEWS`): keeps what entry `index` holds (words and objects) as the
+    /// table entry of view `view`, generation `generation`. False where the backend keeps none.
+    fn view_pin(&self, heap: &Self::Heap, view: u32, generation: u32, index: usize) -> bool {
+        let _ = (heap, view, generation, index);
+        false
+    }
+    /// M3b: entry `to` becomes what entry `from` holds (words and objects, kept alive and
+    /// resident as `from`'s are). False where the backend cannot (then no view table).
+    fn copy_entry(&self, heap: &Self::Heap, from: usize, to: usize) -> bool {
+        let _ = (heap, from, to);
+        false
+    }
+    /// Entry `index` holds view `view`'s pinned objects (its words come from `view_jobs`).
+    fn view_own(&self, heap: &Self::Heap, view: u32, index: usize) {
+        let _ = (heap, view, index);
+    }
+    /// View `view`'s table entry goes; its objects are let go once the GPU is done with them.
+    fn view_unpin(&self, heap: &Self::Heap, view: u32) {
+        let _ = (heap, view);
+    }
+    /// Before the next passes the GPU writes each job's entry `[0]` from view `[1]`'s table entry,
+    /// if that still has generation `[2]`. False: nothing was staged.
+    fn view_jobs(&self, heap: &Self::Heap, jobs: &[[u32; 4]]) -> bool {
+        let _ = (heap, jobs);
+        false
+    }
     /// Reconciles any pending retired allocations on `heap` now (without waiting for the heap to
     /// be bound in another submission), so cleared entries can be released once in-flight work
     /// completes.
@@ -859,6 +890,12 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         len: usize,
         value: u8,
     },
+    /// The GPU clock in nanoseconds when the work before it is done, 8 bytes at `dst`; `cpu`
+    /// is the CPU clock's word for a backend that cannot sample it there.
+    Timestamp {
+        dst: (&'a B::Buffer, *const u8),
+        cpu: u64,
+    },
     CopyTexture {
         src: &'a B::Texture,
         src_mip: usize,
@@ -954,8 +991,12 @@ pub enum AmbientConstants {
 /// output replaces FidelityFX's (`BAREMETAL_UPSCALER=9`) or is compared with it (`9-check`).
 pub struct UpscalePass<T> {
     pub color: T,
-    pub depth: T,
-    pub motion: T,
+    /// None (only with no motion): the title bound no depth texture (a buffer view), as in some
+    /// world stretches; MetalFX then gets depth at the far plane.
+    pub depth: Option<T>,
+    /// None: the title bound a null descriptor (no motion, read as zero), as in some world
+    /// stretches; MetalFX then gets zero motion.
+    pub motion: Option<T>,
     pub output: T,
     pub jitter: [f32; 2],
     pub reset: bool,
@@ -1044,6 +1085,21 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// Whether a submission's encoding still runs on another thread: what its passes name must
+    /// stay alive until [`Self::encode_join`]. The default encodes in `submit_passes`.
+    fn encode_pending(&self) -> bool {
+        false
+    }
+    /// Waits until that encoding is done.
+    fn encode_join(&self) {}
+    /// Submissions handed to that thread so far (the last one's number).
+    fn encode_ticket(&self) -> u64 {
+        0
+    }
+    /// Submissions it has encoded and committed so far, in order.
+    fn encode_done(&self) -> u64 {
+        0
+    }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws

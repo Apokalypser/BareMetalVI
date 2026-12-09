@@ -442,11 +442,13 @@ impl PoolTable {
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
         let g = self.lock();
-        let maps = g
-            .maps
-            .iter()
-            .filter_map(|(&at, m)| Some((at, m.len, g.pools.get(&m.pool)?.clone(), m.offset)))
-            .collect();
+        // Sized once: `filter_map` gives no size hint, and the table has thousands of mappings.
+        let mut maps = Vec::with_capacity(g.maps.len());
+        maps.extend(
+            g.maps
+                .iter()
+                .filter_map(|(&at, m)| Some((at, m.len, g.pools.get(&m.pool)?.clone(), m.offset))),
+        );
         (g.generation, maps)
     }
 
@@ -621,6 +623,7 @@ thread_local! {
 
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
+        #[cfg(target_os = "macos")] baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::GenPoolCreated, 1);
         let mut g = self.lock();
         g.generation += 1;
         g.pools.insert(pool.id, pool.clone());
@@ -628,6 +631,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
+        #[cfg(target_os = "macos")] baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::GenPoolReleased, 1);
         let mut g = self.lock();
         g.generation += 1;
         g.pools.remove(&pool.id);
@@ -641,6 +645,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
+        #[cfg(target_os = "macos")] baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::GenMapped, 1);
         #[cfg(target_os = "macos")]
         if super::textures::write_watch::mode() != super::textures::write_watch::Mode::Off {
             use std::sync::atomic::Ordering::Relaxed;
@@ -666,6 +671,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn unmapped(&self, at: usize, len: usize) {
+        #[cfg(target_os = "macos")] baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::GenUnmapped, 1);
         let mut g = self.lock();
         g.cut(at, len);
         g.note_change(at, at + len);

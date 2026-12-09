@@ -106,10 +106,17 @@ enum Prepared {
 
 /// A present of title textures `keys` on title queue `queue` was handed to the title
 /// (`glue::present_now`). Dumps it if its frame is listed.
+/// Frames a scene phase asked for (`phase::present`), besides the listed ones.
+static EXTRA: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn also_dump(frame: u64) {
+    EXTRA.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+}
+
 pub(crate) fn presented(queue: usize, keys: &[usize]) {
     let Some(asked) = asked() else { return };
     let frame = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-    if !asked.frames.contains(&frame) {
+    if !asked.frames.contains(&frame) && !EXTRA.lock().unwrap_or_else(|e| e.into_inner()).contains(&frame) {
         return;
     }
     let Some(&key) = keys.first() else { return };
