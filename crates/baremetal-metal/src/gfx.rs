@@ -642,6 +642,47 @@ fn transfer_fits_raw(
     false
 }
 
+/// GF diagnostic (`BAREMETAL_GF_STAT=1`): which textures could be `Private` (lossless compression
+/// needs that, and no `ShaderWrite`/`PixelFormatView`): textures made by class, and the CPU uploads,
+/// readbacks and other-format views that keep a render target `Shared`. Reported at `stop_gpu`.
+pub(crate) mod gf_stat {
+    use objc2_metal::{MTLTexture, MTLTextureUsage};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BAREMETAL_GF_STAT").as_deref() == Ok("1"))
+    }
+    /// 0 render target only, 1 render target + shader write, 2 shader write only, 3 neither.
+    fn class(u: MTLTextureUsage) -> usize {
+        match (u.contains(MTLTextureUsage::RenderTarget), u.contains(MTLTextureUsage::ShaderWrite)) {
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    }
+    /// `what`: 0 made (+ bytes), 1 CPU upload, 2 CPU readback, 3 view, 4 view of another format.
+    pub(crate) fn note(tex: &objc2::runtime::ProtocolObject<dyn MTLTexture>, what: usize, bytes: u64) {
+        if !on() {
+            return;
+        }
+        let c = class(tex.usage());
+        N[what * 4 + c].fetch_add(1, Relaxed);
+        N[20 + c].fetch_add(bytes, Relaxed);
+    }
+    pub(crate) fn report() {
+        if !on() {
+            return;
+        }
+        let v: Vec<u64> = N.iter().map(|n| n.load(Relaxed)).collect();
+        tracing::warn!(
+            "gf stat [rt, rt+write, write, plain]: made {:?} MiB {:?}; cpu uploads {:?}; cpu readbacks {:?}; views {:?}, of another format {:?}",
+            &v[0..4], v[20..24].iter().map(|b| b >> 20).collect::<Vec<_>>(), &v[4..8], &v[8..12], &v[12..16], &v[16..20]
+        );
+    }
+}
+
 fn upload_texture_raw(
     tex: &ProtocolObject<dyn MTLTexture>,
     format: Format,
@@ -667,6 +708,7 @@ fn upload_texture_raw(
         tex.textureType(),
         MTLTextureType::Type1D | MTLTextureType::Type1DArray
     );
+    gf_stat::note(tex, 1, 0);
     // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
     unsafe {
         tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
@@ -703,6 +745,7 @@ fn upload_texture_rows_raw(
         origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
         size: size([width, rows.len(), 1]),
     };
+    gf_stat::note(tex, 1, 0);
     // SAFETY: the validated pitches cover the region, including a final partial BC block.
     unsafe {
         tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
@@ -3427,6 +3470,7 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
+        gf_stat::note(&tex, 0, MTLResource::allocatedSize(&*tex) as u64);
         Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
@@ -3567,6 +3611,10 @@ impl ResourceBackend for Metal {
             frame_time::count(Metric::ViewCached, 1);
             tex.clone()
         } else {
+            gf_stat::note(&t.tex, 3, 0);
+            if format != t.tex.pixelFormat() {
+                gf_stat::note(&t.tex, 4, 0);
+            }
             // SAFETY: the ranges and reinterpreted texture type are validated against `t.tex`.
             let tex = unsafe {
                 if swizzle == ViewDesc::IDENTITY {
@@ -3633,6 +3681,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
+        gf_stat::note(&tex, 0, MTLResource::allocatedSize(&*tex) as u64);
         Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
@@ -3687,6 +3736,7 @@ impl ResourceBackend for Metal {
             t.tex.textureType(),
             MTLTextureType::Type1D | MTLTextureType::Type1DArray
         );
+        gf_stat::note(&t.tex, 2, 0);
         // SAFETY: `out` covers the region at the given pitches.
         unsafe {
             t.tex
@@ -5365,6 +5415,7 @@ const STOP_VALUE: u64 = 1 << 62;
 pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
     // shortcut: no time limit; the encoder thread finishes a submission on its own.
     encode_thread::join();
+    gf_stat::report();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

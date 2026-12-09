@@ -1545,6 +1545,11 @@ const PROBE_BANDS: usize = 64;
 const PROBE_BAND_SAMPLE: usize = 64;
 /// Smallest texture [`Title::probe_movie_planes`] probes at every submission (a 1080p R8 plane is 2 MiB).
 const MOVIE_PLANE_MIN: usize = 1 << 20;
+/// Whole rewrites within `MOVIE_WINDOW` that make a texture a movie plane: a movie's planes get ten
+/// a second; a world's streamed textures as many over minutes (92 a frame were probed with only
+/// a count of 8, 4.5 ms a frame; 124 with 2, 6 ms).
+const MOVIE_UPLOADS: u64 = 8;
+const MOVIE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Hot textures up to this size whose last write its samples missed are read whole at every probe
 /// (a glyph cache gets a few glyphs at a time). Those written so that the samples showed it (a
 /// streamed texture, written whole after its blank upload) are read whole now and then
@@ -3738,8 +3743,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
     /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
-    /// Probes, at a submission without a probe round, the hot textures the title rewrites whole
-    /// and large (a movie's planes, a ring of three): the title may decode a plane and show it in
+    /// Probes, at a submission without a probe round, the textures the title rewrites whole,
+    /// large and often (`movie_keys`) (a movie's planes, a ring of three): the title may decode a plane and show it in
     /// the same frame, and with probes once a frame its copy showed the plane's frame of three
     /// before (the intro judders; every slot's upload came 50-130 ms apart instead of 100 ms).
     /// `BAREMETAL_MOVIE_PROBE=0` turns it off.
@@ -3749,17 +3754,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !*ON.get_or_init(|| std::env::var("BAREMETAL_MOVIE_PROBE").as_deref() != Ok("0")) {
             return;
         }
-        let pools = self.host.memory();
-        for &key in &self.hot_keys {
-            let Some(t) = self.textures.get(&key) else { continue };
-            if !t.sampled_sees_writes || t.uploads < 2 || t.info.size < MOVIE_PLANE_MIN || t.info.render_target() || t.kept_from_memory() {
-                continue;
-            }
-            let Some(before) = t.probe else { continue };
-            if probe_hash(Some(&pools), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf) != before {
-                self.unloaded.insert(key);
-            }
+        use baremetal_metal::frame_time::{count, Metric, Timer};
+        if self.movie_keys.is_empty() {
+            return;
         }
+        let _t = Timer::new(Metric::MovieProbe);
+        count(Metric::MovieProbeKeys, self.movie_keys.len() as u64);
+        let pools = self.host.memory();
+        let (textures, unloaded, probe_buf) = (&self.textures, &mut self.unloaded, &mut self.probe_buf);
+        // Leaves once cold (no longer rewritten) or released.
+        self.movie_keys.retain(|&key| {
+            let Some(t) = textures.get(&key).filter(|t| t.hot_until != 0 && t.sampled_sees_writes && !t.kept_from_memory()) else { return false };
+            count(Metric::MovieProbed, 1);
+            if t.probe.is_some_and(|before| probe_hash(Some(&pools), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, probe_buf) != before) {
+                unloaded.insert(key);
+            }
+            true
+        });
     }
 
     #[cfg(target_os = "macos")]
@@ -4313,6 +4324,8 @@ impl Title<baremetal_metal::metal::Metal> {
             upload_in_flight,
             unloaded,
             settling,
+            movie_keys,
+            movie_rate,
             ..
         } = self;
         let started = std::time::Instant::now();
@@ -4367,6 +4380,20 @@ impl Title<baremetal_metal::metal::Metal> {
             if (reread || trace) && t.sampled_sees_writes && !t.info.render_target() && t.info.size > PROBE_PAGES * PROBE_SAMPLE {
                 let now = probe_hash(Some(&host.memory()), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, &mut Vec::new());
                 let moved = now != r.probe;
+                // A movie plane: `MOVIE_UPLOADS` whole rewrites within `MOVIE_WINDOW` (a world's streamed
+                // textures get as many, but over minutes).
+                if t.info.size >= MOVIE_PLANE_MIN && !movie_keys.contains(&key) {
+                    let now = std::time::Instant::now();
+                    let (since, at) = movie_rate.entry(key).or_insert((now, t.uploads));
+                    if t.uploads.saturating_sub(*at) >= MOVIE_UPLOADS {
+                        if now.duration_since(*since) <= MOVIE_WINDOW {
+                            movie_keys.push(key);
+                            movie_rate.remove(&key);
+                        } else {
+                            (*since, *at) = (now, t.uploads);
+                        }
+                    }
+                }
                 // Torn, or a re-read of a torn one that still differed: again until a read matches.
                 if reread && (moved || settling.contains(&key)) {
                     settling.insert(key);

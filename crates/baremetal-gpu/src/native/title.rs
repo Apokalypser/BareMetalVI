@@ -378,6 +378,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// read finds them unchanged (`Title::begin_sync_apply`). shortcut: a key released meanwhile
     /// stays until reused; a few words per movie.
     pub(super) settling: HashSet<usize>,
+    /// Textures rewritten whole again and again (a movie's planes): probed at every submission
+    /// (`Title::probe_movie_planes`).
+    pub(super) movie_keys: Vec<usize>,
+    /// Candidates for `movie_keys`: when counting started and the upload count then.
+    /// shortcut: entries of released textures stay; a few hundred words in a world.
+    pub(super) movie_rate: HashMap<usize, (std::time::Instant, u64)>,
     /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
     pub(super) barrier_owned: HashSet<usize>,
     /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
@@ -591,6 +597,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             back,
             unloaded: Default::default(),
             settling: Default::default(),
+            movie_keys: Vec::new(),
+            movie_rate: Default::default(),
             barrier_owned: Default::default(),
             barrier_mapped: Default::default(),
             sync_serial: 0,
