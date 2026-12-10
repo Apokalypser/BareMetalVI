@@ -1389,13 +1389,120 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             "void {n}(Cpu *c) {{ RtFrame fr; rt_frame_enter(&fr, c); if (_setjmp(fr.jb)) {{ if (rt_resume_call) rt_resume_enter(c); fb_{rva:x}(c, 1); }} else fb_{rva:x}(c, 0); rt_frame_leave(&fr); }}"
         );
     }
+    if spill_written() {
+        l.o = spill_only_written(&l.o);
+    }
     l.o.push_str(&pad_defs(ctx, f));
     (l.o, errs)
+}
+
+/// `BAREMETAL_LIFT_SPILL_WRITTEN=1`: a function's spills store only the registers its own code assigns.
+fn spill_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_LIFT_SPILL_WRITTEN").as_deref() == Ok("1"))
+}
+
+/// The registers (`r0`..`r15`, `x0`..`x15`, `xh0`..`xh15`) the C of a function assigns or takes the address of;
+/// indexed 0..16 r, 16..32 x, 32..48 xh. A register no statement of the function assigns still holds what its
+/// prologue (or the reload after a call) read from `c`, so storing it back changes nothing. Clang cannot see that
+/// across the guest memory stores in between (they may alias `c`): a call that spilled all 48 cost about 3.7x one
+/// that spilled a few (scratch benchmark).
+fn written_registers(code: &str) -> [bool; 48] {
+    let b = code.as_bytes();
+    let mut w = [false; 48];
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        if !ident(b[i]) || (i > 0 && (ident(b[i - 1]) || b[i - 1] == b'.' || b[i - 1] == b'>')) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && ident(b[i]) {
+            i += 1;
+        }
+        let tok = &code[start..i];
+        let (bank, digits) = if let Some(d) = tok.strip_prefix("xh") {
+            (32, d)
+        } else if let Some(d) = tok.strip_prefix('x') {
+            (16, d)
+        } else if let Some(d) = tok.strip_prefix('r') {
+            (0, d)
+        } else {
+            continue;
+        };
+        if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|d| d.is_ascii_digit()) || (digits.len() == 2 && digits.starts_with('0')) {
+            continue;
+        }
+        let n: usize = digits.parse().unwrap_or(99);
+        if n >= 16 {
+            continue;
+        }
+        // Before: `&` (address taken; a bitwise and counts too, which only spills more), `++`, `--`.
+        let before = code[..start].trim_end();
+        let taken = before.ends_with('&') || before.ends_with("++") || before.ends_with("--");
+        // After: an optional member and indices (`x0.d[0]`), then an assignment operator.
+        let mut j = i;
+        if b.get(j) == Some(&b'.') {
+            j += 1;
+            while j < b.len() && ident(b[j]) {
+                j += 1;
+            }
+        }
+        while b.get(j) == Some(&b'[') {
+            let mut depth = 0;
+            while j < b.len() {
+                match b[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        let rest = code[j..].trim_start();
+        let assigned = ["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--"].iter().any(|op| rest.starts_with(op))
+            || (rest.starts_with('=') && !rest.starts_with("=="));
+        if taken || assigned {
+            w[bank + n] = true;
+        }
+    }
+    w
+}
+
+/// `code` with each `SPILL()`/`SPILLY()` replaced by stores of the registers it assigns ([`written_registers`]).
+fn spill_only_written(code: &str) -> String {
+    let w = written_registers(code);
+    let mut stores = String::from("do { ");
+    for (k, bank) in ["r", "x", "xh"].iter().enumerate() {
+        for n in 0..16 {
+            if w[k * 16 + n] {
+                let _ = write!(stores, "c->{bank}[{n}]={bank}{n}; ");
+            }
+        }
+    }
+    stores.push_str("} while (0)");
+    code.replace("SPILLY()", &stores).replace("SPILL()", &stores)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_registers_are_the_assigned_ones() {
+        let code = "u64 a = r12, b = r12; r3 = (u32)r2; x0.d[0] = 1; xh5 = xz(); r4 -= 8; if (r7 == r8) {} h(&r1); \
+                    r9 <= r10; c->r[11] = 0; F.r = r13; x14.q[ix[1]] ^= 3; ++r15; r6 >= 2; r0 >>= 1;";
+        let w = written_registers(code);
+        let set: Vec<usize> = (0..48).filter(|&k| w[k]).collect();
+        // r0 r1 r3 r4 r15, x0 x14, xh5
+        assert_eq!(set, vec![0, 1, 3, 4, 15, 16, 30, 37]);
+        let out = spill_only_written("{ r2 = 1; SPILLY(); f(c); RELOADY(); }");
+        assert_eq!(out, "{ r2 = 1; do { c->r[2]=r2; } while (0); f(c); RELOADY(); }");
+    }
     use iced_x86::code_asm::*;
     use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
 
