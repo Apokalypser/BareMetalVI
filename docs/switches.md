@@ -180,7 +180,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 restores list recording under the title lock instead of the list-local path |
 | `BAREMETAL_LIST_TARGETS_LOCAL` | bool | off | only 1 | experimental | 1: sync and submit holds skip the deferred timer refresh (#167); targets and clears are recorded off TITLE always (#148) |
 | `BAREMETAL_LOAD_BEFORE_WRITE` | bool | on | number | kill switch | A GPU-writable texture made after a submission's sync takes its first upload before that submission's work |
-| `BAREMETAL_FRAME_PACE_TARGET` | int | 8 | value | experimental | In-flight command buffers each present waits down to before the next frame, 0..=42; above 8 the CPU overlaps the GPU more (#1023, expires 2026-12-24) |
+| `BAREMETAL_FRAME_PACE_TARGET` | int | 8 | value | experimental | In-flight command buffers a present waits down to before the next frame, 0..=42 (#1023, expires 2026-12-24) |
 | `BAREMETAL_MAGENTA` | bool | off | set | diagnostic | Fills new render targets with magenta, so a target never drawn into stays magenta |
 | `BAREMETAL_MAX_FPS` | int | unset | value | experimental | Overrides frame-pacing interval to at most 1/N seconds (0 = uncapped, unset = title interval) |
 | `BAREMETAL_MEMORY_TABLE_FAST` | enum | 1 | value | experimental | 1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17) |
