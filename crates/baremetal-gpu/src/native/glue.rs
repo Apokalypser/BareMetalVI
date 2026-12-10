@@ -1240,7 +1240,8 @@ thread_local! {
     static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(Default::default()));
 }
 
-struct Queued(Job);
+/// A job and when it was pushed (for [`job_trace`]).
+struct Queued(Job, std::time::Instant);
 // SAFETY: the `Rc`s and Objective-C objects inside a queued recording are moved by value, never
 // cloned or dropped off `TITLE`: the thread that runs the job builds its segments under `TITLE`
 // and retires the recording (`retire_list`) like a `Reset` list.
@@ -1302,7 +1303,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             if !cfg!(test) && !baremetal_core::switches::SUBMIT_THREAD.on() {
                 return None;
             }
-            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
+            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job, pushed)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 // The submit thread drives frames as the title's main thread does: it holds
                 // `TITLE` for most of a frame, so `BAREMETAL_TITLE_QOS=frame` promotes it too.
@@ -1318,12 +1319,14 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
                 }
                 let _p48 = P48Idle;
                 let kind = job.kind();
+                let started = std::time::Instant::now();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
                 // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
+                job_trace::note(kind, pushed, started);
             })
         })
         .as_ref()
@@ -1331,15 +1334,78 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
 
 fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
-    let pushed = w.push(Queued(job));
+    let pushed = w.push(Queued(job, std::time::Instant::now()));
     drop(timer);
     // The thread is gone: run it here.
-    if let Err(Queued(job)) = pushed {
+    if let Err(Queued(job, _)) = pushed {
         run_job(job);
     }
 }
 
 /// Runs `job` after everything queued before it, or now without the submit thread.
+/// `BAREMETAL_TRACE_SUBMIT_JOBS=<file>`: one line per job the submit thread ran, to simulate a
+/// second thread taking the sync part of submissions ahead (see [`job_trace::line`]).
+mod job_trace {
+    use std::cell::Cell;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    type Out = Mutex<(std::io::BufWriter<std::fs::File>, u32)>;
+
+    fn out() -> Option<&'static Out> {
+        static OUT: OnceLock<Option<Out>> = OnceLock::new();
+        OUT.get_or_init(|| {
+            let path = std::env::var_os("BAREMETAL_TRACE_SUBMIT_JOBS")?;
+            std::fs::File::create(path).ok().map(|f| Mutex::new((std::io::BufWriter::new(f), 0)))
+        })
+        .as_ref()
+    }
+
+    thread_local! {
+        /// When the running submission's sync part (names, probes, texture reads and uploads) ended.
+        static SYNCED: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// The running submission's sync part ends now.
+    pub(super) fn synced() {
+        if out().is_some() {
+            SYNCED.with(|s| s.set(Some(Instant::now())));
+        }
+    }
+
+    /// Writes the line of a job pushed at `pushed`, started at `started` and done now.
+    pub(super) fn note(kind: &str, pushed: Instant, started: Instant) {
+        let Some(out) = out() else { return };
+        let ended = Instant::now();
+        let synced = SYNCED.with(Cell::take);
+        static T0: OnceLock<Instant> = OnceLock::new();
+        let t0 = *T0.get_or_init(|| pushed);
+        let at = |t: Instant| t.saturating_duration_since(t0).as_micros();
+        let l = line(kind, crate::frame::current(), at(pushed), at(started), synced.map(at), at(ended));
+        let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = out.0.write_all(l.as_bytes());
+        out.1 += 1;
+        // shortcut: flushed every 1000 jobs; the last few before exit may be lost, enough for a simulation.
+        if out.1 % 1000 == 0 {
+            let _ = out.0.flush();
+        }
+    }
+
+    /// Kind, frame, then µs since the first job: pushed, started, sync part done (`-` without
+    /// one), ended.
+    pub(super) fn line(kind: &str, frame: u64, pushed: u128, started: u128, synced: Option<u128>, ended: u128) -> String {
+        let synced = synced.map_or("-".to_string(), |s| s.to_string());
+        format!("{kind} {frame} {pushed} {started} {synced} {ended}\n")
+    }
+
+    #[test]
+    fn a_job_is_one_line() {
+        assert_eq!(line("submit", 7, 10, 25, Some(40), 90), "submit 7 10 25 40 90\n");
+        assert_eq!(line("signal", 7, 91, 92, None, 93), "signal 7 91 92 - 93\n");
+    }
+}
+
 fn send(job: Job) {
     match submit_worker() {
         Some(w) => enqueue(w, job),
@@ -1350,7 +1416,7 @@ fn send(job: Job) {
 /// Returns once every job queued so far has run.
 fn flush(w: &Fifo<Queued>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    if w.push(Queued(Job::Flush(tx))).is_ok() {
+    if w.push(Queued(Job::Flush(tx), std::time::Instant::now())).is_ok() {
         let _ = rx.recv();
     }
 }
@@ -1649,6 +1715,7 @@ fn submit_now(queue: This, lists: &Lists) {
             }
         }
     }
+    job_trace::synced();
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
