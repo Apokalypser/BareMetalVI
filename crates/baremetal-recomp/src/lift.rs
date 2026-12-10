@@ -1396,10 +1396,10 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     (l.o, errs)
 }
 
-/// `BAREMETAL_LIFT_SPILL_WRITTEN=1`: a function's spills store only the registers its own code assigns.
+/// A function's spills store only the registers its own code assigns; `BAREMETAL_LIFT_SPILL_WRITTEN=0` stores all.
 fn spill_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_LIFT_SPILL_WRITTEN").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("BAREMETAL_LIFT_SPILL_WRITTEN").as_deref() != Ok("0"))
 }
 
 /// The registers (`r0`..`r15`, `x0`..`x15`, `xh0`..`xh15`) the C of a function assigns or takes the address of;

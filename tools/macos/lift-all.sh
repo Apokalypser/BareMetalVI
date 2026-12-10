@@ -49,6 +49,8 @@ if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS
 if [[ ${BAREMETAL_LIFT_ST128_PAIR:-0} != 0 ]]; then CFLAGS+=(-DRT_ST128_PAIR); fi
 # BAREMETAL_LIFT_X128_VEC: X128 locals in SIMD registers instead of general-register pairs (rt.h); off by default.
 if [[ ${BAREMETAL_LIFT_X128_VEC:-0} != 0 ]]; then CFLAGS+=(-DRT_X128_VEC); fi
+# BAREMETAL_LIFT_SPILL_WRITTEN: calls store only the registers a function writes (lift.rs); on by default, 0 stores
+# all 48. Read by the lifter, so it keys the stamp below.
 log() { echo "$(date +%H:%M:%S) $*"; }
 mkdir -p "$LIFT/rt" "$LIFT/input"
 shopt -s nullglob
@@ -75,6 +77,7 @@ stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
   printf '%s\n' "$compiler_key"
+  printf 'spill_written=%s\n' "${BAREMETAL_LIFT_SPILL_WRITTEN:-1}"
   shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
   if [[ -f "$LIFT/runtime-seeds.txt" ]]; then
     awk 'NF >= 2 { print $1, $2 }' "$LIFT/runtime-seeds.txt" | sort -u
