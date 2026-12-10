@@ -654,6 +654,7 @@ fn work(scheduler: &'static Scheduler) {
             execute(&job.request, file_input.as_mut())
         }))
         .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
+        trace_read(&job, started, result);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -662,6 +663,46 @@ fn work(scheduler: &'static Scheduler) {
         }
         scheduler.finished.notify_all();
     }
+}
+
+/// `BAREMETAL_TRACE_DSTORAGE_READS=<file>`: one line per finished read, to compare runs (see `read_line`).
+fn trace_read(job: &Job, started: std::time::Instant, result: Result<(), HRESULT>) {
+    use std::io::Write;
+    static OUT: OnceLock<Option<Mutex<(std::io::BufWriter<std::fs::File>, u32)>>> = OnceLock::new();
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var_os("BAREMETAL_TRACE_DSTORAGE_READS")?;
+        std::fs::File::create(path).ok().map(|f| Mutex::new((std::io::BufWriter::new(f), 0)))
+    }) else {
+        return;
+    };
+    let t0 = *T0.get_or_init(|| started);
+    let since = started.saturating_duration_since(t0).as_secs_f64() * 1e3;
+    let line = read_line(since, started.elapsed().as_micros(), job, result);
+    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = out.0.write_all(line.as_bytes());
+    out.1 += 1;
+    // shortcut: flushed every 1000 reads; the last few before exit may be lost, enough to compare runs.
+    if out.1 % 1000 == 0 {
+        let _ = out.0.flush();
+    }
+}
+
+/// Start (ms since the first read), run time (µs), lane, sequence, source, offset, source and
+/// destination size, options, result.
+fn read_line(since_ms: f64, took_us: u128, job: &Job, result: Result<(), HRESULT>) -> String {
+    let r = &job.request;
+    format!(
+        "{since_ms:.3} {took_us} {} {} {} {:#x} {} {} {:#x} {:#x}\n",
+        job.lane,
+        job.seq,
+        source_name(r).replace(' ', "_"),
+        r.offset,
+        r.source_size,
+        r.destination_size,
+        r.options,
+        result.err().unwrap_or(S_OK) as u32,
+    )
 }
 
 impl Lanes {
@@ -1715,6 +1756,14 @@ mod tests {
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
         void(queue, 0x40);
+    }
+
+    #[test]
+    fn a_traced_read_is_one_line() {
+        let request = request(ZLIB, std::ptr::null_mut(), 64, std::ptr::null(), 0x1000, 32);
+        let job = Job { lane: 3, seq: 7, request, staging: 0 };
+        assert_eq!(read_line(1.5, 42, &job, Ok(())), "1.500 42 3 7 <null> 0x1000 32 64 0x1 0x0\n");
+        assert!(read_line(0.0, 0, &job, Err(E_INVALIDARG)).ends_with(" 0x80070057\n"));
     }
 
     #[test]
