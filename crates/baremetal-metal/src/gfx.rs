@@ -1922,6 +1922,62 @@ mod encode_thread {
     }
 }
 
+/// Texture upload rounds the texture helpers run while the submit thread goes on
+/// (`BAREMETAL_UPLOADS_ASYNC`): a command buffer waits, before its commit, for the rounds started
+/// before its submission was handed over. Rounds end in the order they start.
+pub mod upload_rounds {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static LOCK: Mutex<()> = Mutex::new(());
+    static ENDED: Condvar = Condvar::new();
+
+    /// A new round's number.
+    pub fn start() -> u64 {
+        STARTED.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The last round started.
+    pub fn started() -> u64 {
+        STARTED.load(Ordering::Acquire)
+    }
+
+    /// Round `round` (and every one before it) has ended.
+    pub fn done(round: u64) {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DONE.fetch_max(round, Ordering::AcqRel);
+        ENDED.notify_all();
+    }
+
+    /// Waits until round `round` has ended (at once for 0).
+    pub fn wait(round: u64) {
+        if DONE.load(Ordering::Acquire) >= round {
+            return;
+        }
+        let _t = crate::frame_time::Timer::new(crate::frame_time::Metric::UploadRoundWait);
+        let mut g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while DONE.load(Ordering::Acquire) < round {
+            g = ENDED.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_wait_ends_with_its_round_not_a_later_one() {
+        let (a, b) = (start(), start());
+        assert_eq!(b, a + 1);
+        let waiter = std::thread::spawn(move || wait(a));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "round {a} has not ended");
+        done(a);
+        waiter.join().unwrap();
+        done(b);
+        wait(b);
+    }
+}
+
 /// Waits until the encoder thread is done with its submission (E1b; nothing without it).
 pub(crate) fn encode_join() {
     encode_thread::join();
@@ -1943,6 +1999,7 @@ fn encode_tail(
     serial: u64,
     queue_id: usize,
     guest: Vec<guest::Pending>,
+    uploads: u64,
 ) {
     let _t = Timer::new(Metric::EncodeThread);
     ENCODE_WORKER.with(|w| w.set(true));
@@ -2002,6 +2059,8 @@ fn encode_tail(
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        // The textures this submission reads may still be uploading on the helpers.
+        upload_rounds::wait(uploads);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
     });
@@ -2662,12 +2721,13 @@ impl Metal {
         // alive until `encode_join` (`NativeHost::encode_keep`); the order is the encoder thread's.
         let order: Option<Order<'static>> = unsafe { std::mem::transmute(order) };
         let passes = std::ptr::from_ref(work.passes) as *const [Pass<'static, Metal>];
-        let job = Shared((std::ptr::from_ref(self), cb, passes, set_on_queue, order, plans, signals, order_event, owed, serial, queue_id, guest));
+        let uploads = upload_rounds::started();
+        let job = Shared((std::ptr::from_ref(self), cb, passes, set_on_queue, order, plans, signals, order_event, owed, serial, queue_id, guest, uploads));
         encode_thread::send(Box::new(move || {
-            let (m, cb, passes, set_on_queue, order, plans, signals, order_event, owed, serial, queue_id, guest) = job.get();
+            let (m, cb, passes, set_on_queue, order, plans, signals, order_event, owed, serial, queue_id, guest, uploads) = job.get();
             // SAFETY: see above.
             let (m, passes) = unsafe { (&*m, &*passes) };
-            encode_tail(m, &cb, passes, set_on_queue, order.as_ref(), plans, &signals, &order_event, owed, serial, queue_id, guest);
+            encode_tail(m, &cb, passes, set_on_queue, order.as_ref(), plans, &signals, &order_event, owed, serial, queue_id, guest, uploads);
         }));
         match first_error {
             Some(error) => Err(SubmitFailure { committed: true, refused: Vec::new(), error }),
@@ -4462,6 +4522,8 @@ impl GraphicsBackend for Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        // The textures this submission reads may still be uploading on the helpers.
+        upload_rounds::wait(upload_rounds::started());
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -4747,6 +4809,8 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        // The textures this submission reads may still be uploading on the helpers.
+        upload_rounds::wait(upload_rounds::started());
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);

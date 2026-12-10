@@ -431,6 +431,7 @@ metrics! {
     EncodeBackendRest => ("encode_backend_rest", Ms),
     EncodePlans => ("encode_plans", Ms),
     EncodeJoinWait => ("encode_join_wait", Ms),
+    UploadRoundWait => ("upload_round_wait", Ms),
     EncodeJoins => ("encode_joins", Count),
     EncodeThreadRefused => ("encode_thread_refused", Count),
     S0Noted => ("s0_noted", Count),
