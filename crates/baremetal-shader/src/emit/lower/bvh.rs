@@ -37,8 +37,10 @@
 //!   numerator and denominator, then the barycentric numerators that bits
 //!   `8t..8t+1` (I) and `8t+2..8t+3` (J) of the triangle id pick (0 the first
 //!   vertex's weight, 1 the second's, 2 the third's; 3, undefined, reads 0);
-//!   RADV's nodes hold 9 there, the plain order. A positive denominator is a
-//!   front face: the ray meets `(V1 - V0) x (V2 - V0)` head on. The test is
+//!   RADV's nodes hold 9 there, the plain order. A negative denominator is a
+//!   front face: the ray meets `(V1 - V0) x (V2 - V0)` head on (#54: with the
+//!   opposite sign the title's shadow rays, which cull one facing, hit the
+//!   surface they start on and a lit figure came out black). The test is
 //!   watertight (Woop, Benthin and Wald, JCGT 2013, as RADV's): edges and
 //!   vertices count as inside, a zero-area triangle and anything NaN miss,
 //!   and a miss is `(+inf, 1, 0, 0)`. No extent test: programs compare t.
@@ -518,9 +520,11 @@ impl Lower<'_> {
             ]
         };
         let [a, b, cc] = p.map(|v| sheared(self, v));
+        // `p.y q.x - p.x q.y`: the hardware's sign (#54), so the denominator, t's numerator and
+        // the barycentric numerators all have it and their ratios stay.
         let edge = |l: &mut Self, p: [V; 3], q: [V; 3]| {
-            let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
-            let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+            let m = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+            let n = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
             l.s.m.bin(c, Bin::Sub, m, n)
         };
         let u = edge(self, cc, b);
