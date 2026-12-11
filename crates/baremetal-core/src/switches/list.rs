@@ -261,6 +261,8 @@ super::switches! {
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
+    FRAME_PACE_TARGET: Int = "8", Gpu, Experimental, Value,
+        "In-flight command buffers a present waits down to before the next frame, 0..=42 (#1023, expires 2026-12-24)";
     GD_DIRECT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: read-only buffer views go through record_with_guest instead of the lock-free direct guest path (#148)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -287,8 +289,6 @@ super::switches! {
         "1: sync and submit holds skip the deferred timer refresh (#167); targets and clears are recorded off TITLE always (#148)";
     LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
-    FRAME_PACE_TARGET: Int = "8", Gpu, Experimental, Value,
-        "In-flight command buffers a present waits down to before the next frame, 0..=42 (#1023, expires 2026-12-24)";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MAX_FPS: Int = "unset", Gpu, Experimental, Value,
