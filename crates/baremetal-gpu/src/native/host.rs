@@ -273,6 +273,8 @@ enum Quick {
     Cached(u32),
     /// No view, or one that decodes to nothing now: the entry keeps what it shows.
     Nothing { kind: Nothing, words: Option<([u32; 8], u32)> },
+    /// Verify a foreign slot that could reuse an earlier clear, then run the legacy mirror.
+    VerifyForeign,
     /// A plain buffer view (constant buffer or raw / structured view that needs no typed view):
     /// its title range, the resource its stamp follows, and its address and stride words.
     Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
@@ -370,6 +372,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     quick_mirrored: Cell<u64>,
     quick_buffer_cleanup: mirror_cache::PrepMode,
     quick_run: quick_run::Switch,
+    remirror_fast: quick_run::Switch,
     pool_map_signature: mirror_cache::PrepMode,
     descriptor_batch: descriptor_batch::Mode,
     guest_mode: PrepMode,
@@ -1072,6 +1075,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_mirrored: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
             quick_run: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_RUN)),
+            remirror_fast: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::REMIRROR_FAST)),
             pool_map_signature: mirror_cache::PrepMode::read(&baremetal_core::switches::POOL_MAP_SIGNATURE),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
@@ -4029,17 +4033,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
         saved: Option<&mut quick_run::Views>,
+        fast: mirror_cache::PrepMode,
     ) {
         let end = end.min(heap.count);
-        if end.saturating_sub(at) <= 64 {
-            self.classify_changes_tiled_guest_with::<64, 1>(heap, at, end, dependencies, quick, cached_hits, saved);
-        } else {
-            self.classify_changes_tiled_guest_with::<512, 8>(heap, at, end, dependencies, quick, cached_hits, saved);
+        match (end.saturating_sub(at) <= 64, fast) {
+            (true, mirror_cache::PrepMode::Off) => {
+                self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, at, end, dependencies, quick, cached_hits, saved);
+            }
+            (true, mirror_cache::PrepMode::On) => {
+                self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, at, end, dependencies, quick, cached_hits, saved);
+            }
+            (true, mirror_cache::PrepMode::Verify) => {
+                self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, at, end, dependencies, quick, cached_hits, saved);
+            }
+            (false, mirror_cache::PrepMode::Off) => {
+                self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, at, end, dependencies, quick, cached_hits, saved);
+            }
+            (false, mirror_cache::PrepMode::On) => {
+                self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, at, end, dependencies, quick, cached_hits, saved);
+            }
+            (false, mirror_cache::PrepMode::Verify) => {
+                self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, at, end, dependencies, quick, cached_hits, saved);
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn classify_changes_tiled_guest_with<const TILE_SLOTS: usize, const BIT_WORDS: usize>(
+    fn classify_changes_tiled_guest_with<const TILE_SLOTS: usize, const BIT_WORDS: usize, const FAST: u8>(
         &self,
         heap: &NativeHeap<B>,
         at: usize,
@@ -4060,7 +4080,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let mut guest_state = heap.guest.borrow_mut();
         guest_state.sync_promoted_memory(dependencies.memory);
-        let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+        let mut batch_ready = FAST != 1;
+        let mut direct_batch = (FAST != 1)
+            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
+            .flatten();
         let mut views = None;
         let mut stamps = mirrored.cursor();
         let (mut stale, mut to_clear): (Option<Vec<usize>>, Option<Vec<usize>>) = (None, None);
@@ -4115,6 +4138,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
                 let claim = if is_guest {
                     let tail_ptr = (tile_base + i as u64 * 32 + 16) as *const u8;
+                    if FAST == 1 && !batch_ready {
+                        batch_ready = true;
+                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                    }
                     if let Some(b) = direct_batch.as_mut() {
                         let Some((c, tail)) = b.claim_tile_slot(
                             self, heap, index, head, tail_ptr, stamps.get(index),
@@ -4180,18 +4207,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 }
                 let non_view = record[..4] != view_tag;
+                let mut verify_foreign = false;
                 let already_pending = if !has_pending || direct_guest || cleared_guest {
                     false
                 } else if non_view && has_stamp.is_none() {
-                    pending
-                        .get(&index)
-                        .is_some_and(|(prev, _, _)| same_record(prev, &record))
+                    if FAST == 0 {
+                        pending
+                            .get(&index)
+                            .is_some_and(|(prev, _, _)| same_record(prev, &record))
+                    } else {
+                        pending.get(&index).is_some_and(|(prev, _, _)| {
+                            if same_record(prev, &record) {
+                                return true;
+                            }
+                            let reuse = quick_run::reusable_foreign(heap, index, prev);
+                            verify_foreign = reuse && FAST == 2;
+                            reuse && FAST == 1
+                        })
+                    }
                 } else {
                     pending.get(&index)
                         == Some(&(record, dependencies.memory, dependencies.resources))
                 };
                 if !already_pending {
-                    let kind = if record == [0; 12] {
+                    let kind = if FAST == 2 && verify_foreign {
+                        Quick::VerifyForeign
+                    } else if record == [0; 12] {
                         Quick::Nothing {
                             kind: Nothing::Empty,
                             words: Some(([0; 8], 0)),
@@ -4305,7 +4346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0); }
         };
         match quick {
-            Quick::General | Quick::Cached(_) => None,
+            Quick::General | Quick::Cached(_) | Quick::VerifyForeign => None,
             Quick::Nothing { kind, words } => {
                 // A snapshot of the record replays in the general path (a view whose resource
                 // the title is still releasing).
@@ -5197,6 +5238,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cached_hits.clear();
                 let classified = self.resources_epoch.get();
                 let mode = self.quick_run.mode(trace);
+                let fast = if self.remirror_fast.is_off() || mode != mirror_cache::PrepMode::On {
+                    mirror_cache::PrepMode::Off
+                } else {
+                    self.remirror_fast.mode(trace)
+                };
                 views.clear();
                 let saved = (mode != mirror_cache::PrepMode::Off
                     && (h.addresses.borrow().is_some() || h.strides.borrow().is_some())).then_some(&mut views);
@@ -5206,14 +5252,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let indices = batch.ordered_slots(table.1, ordered);
                     self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 } else if loads && guest_heap && end <= h.count {
-                    self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved);
+                    self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved, fast);
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 }
                 exact_from = if quick.is_empty() {
                     end
                 } else {
-                    self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), mode, slot_promote, |(index, record, kind)| {
+                    self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), (mode, fast), slot_promote, |(index, record, kind)| {
                         mirror_entry(index, record, true, kind, classified);
                     }).unwrap_or(end)
                 };
