@@ -102,7 +102,7 @@ impl Lower<'_> {
             l.i32_of(v)
         };
         if let Some(m) = crate::emit::rt_patch::marker(&self.x.native.code, inst.machine.offset) {
-            return self.bvh_query(inst, b, i, &regs[usize::from(wide)..], m);
+            return self.bvh_query(inst, b, i, &regs[usize::from(wide)..], wide, m);
         }
         let node = word(self, 0)?;
         if self.x.bvh_no_hit {
@@ -226,8 +226,8 @@ impl Lower<'_> {
     /// extent, origin and direction) is traced through the Metal structure built for the console
     /// structure the descriptor names (its address over 256; the table holds the structures the
     /// host binds); the result is written as hit status (1 or 0), distance (the extent on a miss),
-    /// 0, 0.
-    fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize, regs: &[u8], m: crate::emit::rt_patch::Marker) -> Result<(), Why> {
+    /// hit group (contribution plus geometry index) and the title's instance node pointer.
+    fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize, regs: &[u8], wide: bool, m: crate::emit::rt_patch::Marker) -> Result<(), Why> {
         let Fields::Image { data, rsrc, .. } = &inst.fields else { unreachable!() };
         let (Operand::Vector { reg: out, .. }, Operand::Scalar { code, .. }) = (*data, *rsrc) else {
             return Err("a ray query's registers");
@@ -240,9 +240,17 @@ impl Lower<'_> {
         }
         let (extent, origin, dir) = (f[0], [f[1], f[2], f[3]], [f[4], f[5], f[6]]);
         let mut d = Vec::new();
-        for k in 0..2 {
-            let v = inst.read(Reg::S(code + k)).ok_or("a ray query's structure")?;
+        if wide {
+            // `rt_patch` put the structure's address over 256 in the inverse direction's second slot
+            // (the 64-bit test's descriptor has none): as dword 0 of a descriptor.
+            let v = regs.get(9).and_then(|&r| inst.read(Reg::V(r))).ok_or("a ray query's structure")?;
             d.push(self.i32_of(v)?);
+            d.push(self.s.m.i32(0));
+        } else {
+            for k in 0..2 {
+                let v = inst.read(Reg::S(code + k)).ok_or("a ray query's structure")?;
+                d.push(self.i32_of(v)?);
+            }
         }
         let guard = self.guard(b, i)?;
         let c = self.cur;
@@ -268,7 +276,8 @@ impl Lower<'_> {
         let first = if m.closest { 0 } else { super::super::ray_query::RAY_FIRST_HIT };
         let (table, structures) = self.s.rt_handles();
         let zero = self.s.m.i32(0);
-        let (mut status, mut t, mut group) = (zero, extent, zero);
+        let (mut status, mut t, mut group, mut node) = (zero, extent, zero, zero);
+        let structures_len = structures.len() as u32;
         for (k, h) in structures.into_iter().enumerate() {
             let c = self.cur;
             let at = self.s.m.i32(8 * k as u32);
@@ -286,15 +295,26 @@ impl Lower<'_> {
             // The structures' instances carry the hit group contribution as their ID (`rt_build`).
             let c = self.cur;
             let g = self.s.m.bin(c, Bin::Add, q.instance_id, q.geometry);
-            let r = self.end_guarded(at, &[(q.status, zero), (q.t, extent), (g, zero)]);
+            // The title's instance node: the slot header's +48 (`rt_build::publish`) plus 16 units
+            // (128 bytes) per instance, type 6.
+            let at_nodes = self.s.m.i32(8 * structures_len + 64 * k as u32 + 48);
+            let nodes = self.raw_dword(table, at_nodes);
+            let c = self.cur;
+            let k16 = self.s.m.i32(16);
+            let n = self.s.m.bin(c, Bin::Mul, q.instance_index, k16);
+            let n = self.s.m.bin(c, Bin::Add, n, nodes);
+            let six = self.s.m.i32(6);
+            let n = self.s.m.bin(c, Bin::Or, n, six);
+            let r = self.end_guarded(at, &[(q.status, zero), (q.t, extent), (g, zero), (n, zero)]);
             let c = self.cur;
             let hit = self.s.m.cmp(c, pred::NE, r[0], zero);
             status = self.s.m.select(c, hit, r[0], status);
             t = self.s.m.select(c, hit, r[1], t);
             group = self.s.m.select(c, hit, r[2], group);
+            node = self.s.m.select(c, hit, r[3], node);
         }
         let t = self.as_int(t);
-        for (k, x) in [status, t, group, zero].into_iter().enumerate() {
+        for (k, x) in [status, t, group, node].into_iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
         Ok(())

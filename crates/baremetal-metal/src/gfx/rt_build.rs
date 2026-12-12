@@ -98,8 +98,10 @@ fn attach(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), String> {
 }
 
 /// Puts the top-level structure `s` for the console structure `at` into its slot (the first free
-/// one when it has none): its address in the table, its header.
-fn publish(at: u64, s: &Structure) -> Result<(), String> {
+/// one when it has none): its address in the table, its header. The header's unused `u32` at +48
+/// holds `nodes`: where the title's instance nodes start, in its node pointer's 8-byte units (the
+/// records the build read are those nodes, in instance order).
+fn publish(at: u64, s: &Structure, nodes: u32) -> Result<(), String> {
     shared(|sh| {
         let k = match sh.slots.iter().position(|&x| x == at) {
             Some(k) => k,
@@ -116,6 +118,7 @@ fn publish(at: u64, s: &Structure) -> Result<(), String> {
             let header = base.add(SLOTS + 8 * k);
             header.write(super::resource_id(s.gpuResourceID()));
             header.add(1).write(sh.contributions.gpuAddress());
+            header.add(6).cast::<u32>().write(nodes);
             base.add(k).write(at);
         }
         sh.slots[k] = at;
@@ -156,8 +159,8 @@ kernel void convert(device const uint *rec [[buffer(0)]], device uint *out [[buf
     o[12] = 4 | ((r[13] >> 24) & 3);         // opaque; the record's culling off, front counter-clockwise
     o[13] = found ? (r[12] >> 24) : 0;       // mask
     o[14] = 0;                               // intersection function table offset
-    // shortcut: the user ID is the hit group contribution (the walks read that, not the
-    // instance ID); a walk that reads the ID needs the record's +48 another way.
+    // The user ID is the hit group contribution (what the walks add a geometry index to); the
+    // rest of the record they read through the instance node pointer the query derives.
     o[15] = r[13] & 0xffffff;                // user ID
     o[16] = uint(id); o[17] = uint(id >> 32);
 }
@@ -351,9 +354,8 @@ impl Metal {
         let sizes = self.dev.accelerationStructureSizesWithDescriptor(&desc);
         attach(cb)?;
         let (s, new) = structure_for(&self.dev, &TOP, structure, sizes.accelerationStructureSize)?;
-        if new {
-            publish(structure, &s)?;
-        }
+        let _ = new;
+        publish(structure, &s, ((at as u64).wrapping_sub(structure) / 8) as u32)?;
         let scratch = self
             .dev
             .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)

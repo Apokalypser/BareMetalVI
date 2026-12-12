@@ -107,6 +107,21 @@ pub(super) fn dump_tree(a: u64, records: u64) {
     for &(p, at) in &inst {
         tracing::info!("RT_TREE instance ptr={p:x} at={at:x} [{}]", show(&words(at, 32)));
     }
+    // Low bytes of the triangle nodes' +48 word and the instance flags, over many instances.
+    let mut low = std::collections::BTreeMap::<u32, u32>::new();
+    let mut flags = std::collections::BTreeMap::<u32, u32>::new();
+    for &(_, at) in &leaves(a, &[6], 300) {
+        let w = words(at, 16);
+        let (Some(&f), Some(&b)) = (w.get(13), w.get(15)) else { continue };
+        *flags.entry(f >> 24).or_default() += 1;
+        let blas = u64::from(b) << 8;
+        for (_, t) in leaves(blas, &[0], 200) {
+            if let Some(&x) = words(t, 13).get(12) {
+                *low.entry(x & 0xff).or_default() += 1;
+            }
+        }
+    }
+    tracing::info!("RT_TREE low48={low:x?} instflags={flags:x?}");
     if let Some(&(_, at)) = inst.first() {
         let w = words(at, 32);
         for (name, blas) in [("+56", w.get(14).map(|&x| u64::from(x) | u64::from(w[15] & 0xff) << 32)), ("+60<<8", w.get(15).map(|&x| u64::from(x) << 8))] {
