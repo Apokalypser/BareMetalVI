@@ -1049,9 +1049,12 @@ pub struct RtGeometry<Buf> {
 
 /// Native ray tracing: a bottom-level structure built where the title builds the console structure
 /// at `structure`, and kept under that address for the top-level builds that name it.
+/// With `instances` (the title's 128-byte instance records: their buffer, the first one's address,
+/// their count) it is a top-level build, and `geometries` is empty.
 pub struct RtBuild<Buf> {
     pub structure: u64,
     pub geometries: Vec<RtGeometry<Buf>>,
+    pub instances: Option<(Buf, *const u8, u32)>,
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {

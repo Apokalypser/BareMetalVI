@@ -185,6 +185,9 @@ mod tests {
     }
 }
 
+/// The builder program that bounds a top-level build's instances (`c85822de`).
+pub(crate) const INSTANCE_BOUNDS: &str = "c85822de2e41cfaa";
+
 /// The geometry reader's hash prefix.
 pub(crate) const GEOMETRY_READER: &str = "5062bc7a48e842f8";
 
@@ -247,7 +250,19 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
         return;
     }
     let Some((stages, _)) = crate::pipeline::native_stages(l.pipeline as crate::object::This) else { return };
-    if !stages.first().is_some_and(|(_, s)| s.hash.starts_with(GEOMETRY_READER)) {
+    let Some(hash) = stages.first().map(|(_, s)| s.hash.clone()) else { return };
+    if hash.starts_with(INSTANCE_BOUNDS) {
+        // Root constants 0: the top-level structure, its instance records (128 bytes each, written
+        // on the GPU before this dispatch), their count.
+        let args = l.list.compute_args();
+        let Some(Some(super::list::Root::Constants(c))) = args.first() else { return };
+        if c.len() >= 5 && c[4] > 0 {
+            let (structure, records) = (u64::from(c[0]) | u64::from(c[1]) << 32, u64::from(c[2]) | u64::from(c[3]) << 32);
+            l.list.cmds.push(super::list::Cmd::RtBuild { structure, geometries: Rc::new(Vec::new()), instances: Some((records, c[4])) });
+        }
+        return;
+    }
+    if !hash.starts_with(GEOMETRY_READER) {
         return;
     }
     let Some(b) = build_of(l) else {
@@ -263,11 +278,11 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
         .filter(|(g, ix)| g.vertex_format == 6 && !ix.is_empty())
         .map(|(g, ix)| (g.vertices, g.stride, ix.iter().max().map_or(0, |m| m + 1), Rc::new(ix)))
         .collect::<Vec<_>>();
-    l.list.cmds.push(super::list::Cmd::RtBuild { structure: b.structure, geometries: Rc::new(geometries) });
+    l.list.cmds.push(super::list::Cmd::RtBuild { structure: b.structure, geometries: Rc::new(geometries), instances: None });
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2000 == 0 {
-        let (kept, built, triangles) = baremetal_metal::gfx::rt_build::counts();
-        tracing::info!(kept, built, triangles, "rt: bottom-level structures");
+        let (kept, built, triangles, top, top_built) = baremetal_metal::gfx::rt_build::counts();
+        tracing::info!(kept, built, triangles, top, top_built, "rt: structures");
     }
 }
 

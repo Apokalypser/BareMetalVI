@@ -7938,7 +7938,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .enumerate()
             .filter_map(|(n, group)| {
                 let Group::RtBuild(k) = group else { return None };
-                let Cmd::RtBuild { structure, geometries } = cmds[*k] else { unreachable!() };
+                let Cmd::RtBuild { structure, geometries, instances } = cmds[*k] else { unreachable!() };
+                let instances = match instances {
+                    Some((at, count)) => {
+                        let (buf, ptr) = self.resolve(*at, 128 * u64::from(*count)).ok()?;
+                        Some((buf, ptr, *count))
+                    }
+                    None => None,
+                };
                 let geometries = geometries
                     .iter()
                     .map(|(at, stride, count, indices)| {
@@ -7946,7 +7953,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         Some(baremetal_backend::resources::RtGeometry { vertices, vertex_at, stride: *stride, vertex_count: *count, indices: indices.clone() })
                     })
                     .collect::<Option<Vec<_>>>()?;
-                Some((n, baremetal_backend::resources::RtBuild { structure: *structure, geometries }))
+                Some((n, baremetal_backend::resources::RtBuild { structure: *structure, geometries, instances }))
             })
             .collect();
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();

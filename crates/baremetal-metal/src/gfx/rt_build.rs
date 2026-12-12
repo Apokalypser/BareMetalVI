@@ -21,6 +21,48 @@ struct Kept(HashMap<u64, (Structure, Retained<ProtocolObject<dyn MTLBuffer>>)>);
 unsafe impl Send for Kept {}
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+/// Top-level structures by console address, with the instance descriptors they were built from.
+static TOP: Mutex<Option<Kept>> = Mutex::new(None);
+static TOP_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// The top-level structure built for the console structure at `at`, if any.
+pub fn top_at(at: u64) -> Option<Structure> {
+    TOP.lock().ok()?.as_ref()?.0.get(&at).map(|k| k.0.clone())
+}
+
+/// Turns the title's instance records into Metal's indirect instance descriptors (72 bytes):
+/// the record's 3x4 row-major matrix becomes four columns, its BLAS (address >> 8 at +60) the
+/// resource ID found in `table` (sorted address, ID pairs), its top byte at +48 the mask. An
+/// instance whose BLAS has no Metal structure keeps the first one with mask 0.
+const CONVERT: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void convert(device const uint *rec [[buffer(0)]], device uint *out [[buffer(1)]],
+                    device const ulong *table [[buffer(2)]], constant uint &n [[buffer(3)]],
+                    constant uint &count [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= count) return;
+    device const uint *r = rec + 32 * i;
+    device uint *o = out + 18 * i;
+    for (uint c = 0; c < 4; c++)
+        for (uint row = 0; row < 3; row++)
+            o[3 * c + row] = r[4 * row + c];
+    ulong blas = ulong(r[15]) << 8;
+    uint lo = 0, hi = n;
+    while (lo < hi) { uint mid = (lo + hi) / 2; if (table[2 * mid] < blas) lo = mid + 1; else hi = mid; }
+    bool found = blas != 0 && lo < n && table[2 * lo] == blas;
+    ulong id = found ? table[2 * lo + 1] : table[1];
+    o[12] = 4;                               // opaque
+    o[13] = found ? (r[12] >> 24) : 0;       // mask
+    o[14] = 0;                               // intersection function table offset
+    o[15] = r[12] & 0xffffff;                // user ID
+    o[16] = uint(id); o[17] = uint(id >> 32);
+}
+"#;
+
+struct Convert(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
+// SAFETY: a pipeline state may be used from any thread.
+unsafe impl Send for Convert {}
+static CONVERTER: Mutex<Option<Result<Convert, String>>> = Mutex::new(None);
 static BUILT: AtomicU64 = AtomicU64::new(0);
 static TRIANGLES: AtomicU64 = AtomicU64::new(0);
 
@@ -29,10 +71,11 @@ pub fn structure_at(at: u64) -> Option<Structure> {
     KEPT.lock().ok()?.as_ref()?.0.get(&at).map(|k| k.0.clone())
 }
 
-/// Structures kept, builds made, triangles built.
-pub fn counts() -> (usize, u64, u64) {
+/// Structures kept, builds made, triangles built; top-level structures kept and built.
+pub fn counts() -> (usize, u64, u64, usize, u64) {
     let kept = KEPT.lock().ok().and_then(|k| k.as_ref().map(|k| k.0.len())).unwrap_or(0);
-    (kept, BUILT.load(Relaxed), TRIANGLES.load(Relaxed))
+    let top = TOP.lock().ok().and_then(|k| k.as_ref().map(|k| k.0.len())).unwrap_or(0);
+    (kept, BUILT.load(Relaxed), TRIANGLES.load(Relaxed), top, TOP_BUILT.load(Relaxed))
 }
 
 impl Metal {
@@ -46,7 +89,7 @@ impl Metal {
         if let Err(e) = self.try_rt_build(cb, b, order) {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 8 {
-                tracing::warn!(structure = format_args!("{:#x}", b.structure), error = %e, "rt: a bottom-level build was left out");
+                tracing::warn!(structure = format_args!("{:#x}", b.structure), error = %e, "rt: a structure build was left out");
             }
         }
     }
@@ -57,6 +100,9 @@ impl Metal {
         b: &RtBuild<Rc<Buffer>>,
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {
+        if let Some((records, at, count)) = &b.instances {
+            return self.try_tlas_build(cb, b.structure, records, *at, *count, order);
+        }
         let total: usize = b.geometries.iter().map(|g| g.indices.len()).sum();
         if total == 0 {
             return Err("no triangles".into());
@@ -116,6 +162,107 @@ impl Metal {
         TRIANGLES.fetch_add(total as u64 / 3, Relaxed);
         let mut kept = KEPT.lock().map_err(|_| "poisoned")?;
         kept.get_or_insert_with(|| Kept(HashMap::new())).0.insert(b.structure, (s, index));
+        Ok(())
+    }
+}
+
+impl Metal {
+    fn converter(&self) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+        let mut c = CONVERTER.lock().map_err(|_| "poisoned")?;
+        let c = c.get_or_insert_with(|| {
+            let lib = self
+                .dev
+                .newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(CONVERT), None)
+                .map_err(|e| e.localizedDescription().to_string())?;
+            let f = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("convert")).ok_or("no convert")?;
+            self.dev.newComputePipelineStateWithFunction_error(&f).map(Convert).map_err(|e| e.localizedDescription().to_string())
+        });
+        c.as_ref().map(|c| c.0.clone()).map_err(Clone::clone)
+    }
+
+    /// Converts `count` instance records at `at` in `records` on the GPU and builds a top-level
+    /// structure from them, kept under the console structure's address `structure`.
+    fn try_tlas_build(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        structure: u64,
+        records: &Buffer,
+        at: *const u8,
+        count: u32,
+        order: Option<&Order<'_>>,
+    ) -> Result<(), String> {
+        let pso = self.converter()?;
+        // The bottom-level structures known now (earlier builds in this command buffer included).
+        let (mut table, mut used): (Vec<u64>, Vec<Structure>) = (Vec::new(), Vec::new());
+        {
+            let kept = KEPT.lock().map_err(|_| "poisoned")?;
+            let mut all: Vec<_> = kept.as_ref().map(|k| k.0.iter().map(|(a, (s, _))| (*a, s.clone())).collect()).unwrap_or_default();
+            all.sort_by_key(|(a, _)| *a);
+            for (a, s) in all {
+                table.extend([a, super::resource_id(s.gpuResourceID())]);
+                used.push(s);
+            }
+        }
+        if used.is_empty() {
+            return Err("no bottom-level structures yet".into());
+        }
+        let n = (table.len() / 2) as u32;
+        let shared = MTLResourceOptions::StorageModeShared;
+        // SAFETY: `table` outlives the call, which copies it.
+        let table_buf = unsafe {
+            self.dev.newBufferWithBytes_length_options(std::ptr::NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no table")?, 8 * table.len(), shared)
+        }
+        .ok_or("no table buffer")?;
+        let descs = self.dev.newBufferWithLength_options(72 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or("no descriptors")?;
+        let offset = (at as usize).checked_sub(records.base as usize).ok_or("records before their buffer")?;
+        let local = self.dev.newFence().ok_or("no fence")?;
+
+        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        if let Some(o) = order {
+            o.wait_compute(&enc);
+        }
+        enc.setComputePipelineState(&pso);
+        // SAFETY: the buffers hold what the kernel reads and writes at these indices.
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&records.buf), offset, 0);
+            enc.setBuffer_offset_atIndex(Some(&descs), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&table_buf), 0, 2);
+            enc.setBytes_length_atIndex(std::ptr::NonNull::from(&n).cast(), 4, 3);
+            enc.setBytes_length_atIndex(std::ptr::NonNull::from(&count).cast(), 4, 4);
+        }
+        enc.dispatchThreads_threadsPerThreadgroup(
+            MTLSize { width: count as usize, height: 1, depth: 1 },
+            MTLSize { width: 64, height: 1, depth: 1 },
+        );
+        enc.updateFence(&local);
+        enc.endEncoding();
+
+        let desc = MTLInstanceAccelerationStructureDescriptor::descriptor();
+        desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::Indirect);
+        desc.setInstanceDescriptorBuffer(Some(&descs));
+        // SAFETY: each descriptor the kernel writes is 72 bytes.
+        unsafe { desc.setInstanceDescriptorStride(72) };
+        desc.setInstanceCount(count as usize);
+        let sizes = self.dev.accelerationStructureSizesWithDescriptor(&desc);
+        let s = self.dev.newAccelerationStructureWithSize(sizes.accelerationStructureSize).ok_or("no structure")?;
+        let scratch = self
+            .dev
+            .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
+            .ok_or("no scratch")?;
+        let enc = cb.accelerationStructureCommandEncoder().ok_or("no encoder")?;
+        enc.waitForFence(&local);
+        if let Some(o) = order {
+            o.wait_accel(&enc);
+        }
+        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&s, &desc, &scratch, 0);
+        if let Some(o) = order {
+            o.update_accel(&enc);
+        }
+        enc.endEncoding();
+        TOP_BUILT.fetch_add(1, Relaxed);
+        let mut top = TOP.lock().map_err(|_| "poisoned")?;
+        top.get_or_insert_with(|| Kept(HashMap::new())).0.insert(structure, (s, descs));
+        drop(used);
         Ok(())
     }
 }

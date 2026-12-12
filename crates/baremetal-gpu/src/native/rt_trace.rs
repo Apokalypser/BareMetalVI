@@ -41,7 +41,9 @@ pub(super) fn after(l: &MetalList) {
         }
         c
     };
-    if n > MAX_LINES {
+    // Dispatch 300 again: the builds reuse their addresses each frame, so by then memory holds
+    // what the GPU wrote for earlier frames (at record time the chain's inputs are not written yet).
+    if n > MAX_LINES && !(300..300 + MAX_LINES).contains(&n) {
         return;
     }
     let mut out = String::new();
@@ -53,14 +55,14 @@ pub(super) fn after(l: &MetalList) {
                 for (i, p) in c.windows(2).enumerate() {
                     let at = u64::from(p[0]) | u64::from(p[1] & 0xff) << 32;
                     if p[1] != 0 && p[1] >> 16 == 0 && at % 4 == 0 {
-                        out += &format!(" r{slot}.{i}@{at:x}=[{}]", hex(at, 128));
+                        out += &format!(" r{slot}.{i}@{at:x}=[{}]", hex(at, 256));
                     }
                 }
             }
-            Some(Root::View(at)) => out += &format!(" r{slot}=v{at:x}[{}]", hex(*at, 128)),
+            Some(Root::View(at)) => out += &format!(" r{slot}=v{at:x}[{}]", hex(*at, 256)),
             Some(Root::Table(_, i)) => out += &format!(" r{slot}=t{i}"),
             None => {}
         }
     }
-    tracing::info!("RT_INPUT prog={} {out}", &hash[..8]);
+    tracing::info!("RT_INPUT prog={} n={n} {out}", &hash[..8]);
 }

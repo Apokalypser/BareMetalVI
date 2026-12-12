@@ -2549,6 +2549,8 @@ pub enum Cmd<B: GraphicsBackend> {
     RtBuild {
         structure: u64,
         geometries: Rc<Vec<(u64, u32, u32, Rc<Vec<u32>>)>>,
+        /// A top-level build: the instance records' title address and count.
+        instances: Option<(u64, u32)>,
     },
 }
 
@@ -2710,7 +2712,9 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 root: root.clone(),
             },
             #[cfg(target_os = "macos")]
-            Cmd::RtBuild { structure, geometries } => Cmd::RtBuild { structure: *structure, geometries: geometries.clone() },
+            Cmd::RtBuild { structure, geometries, instances } => {
+                Cmd::RtBuild { structure: *structure, geometries: geometries.clone(), instances: *instances }
+            }
         }
     }
 }
