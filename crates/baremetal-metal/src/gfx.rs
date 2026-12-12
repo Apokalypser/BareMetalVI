@@ -1619,7 +1619,7 @@ fn vertex_format(f: VertexFormat) -> MTLVertexFormat {
 }
 
 /// `MTLResourceID` is a `#[repr(transparent)]` u64 whose field is crate-private in `objc2-metal`.
-fn resource_id(id: MTLResourceID) -> u64 {
+pub(crate) fn resource_id(id: MTLResourceID) -> u64 {
     // SAFETY: MTLResourceID is one u64 (`Encode`d as such).
     unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
 }

@@ -12,6 +12,8 @@ pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, save_pipe
 mod residency;
 #[cfg(any(target_os = "macos", test))]
 mod dense;
+#[cfg(all(test, target_os = "macos"))]
+mod ray_query_tests;
 #[cfg(target_os = "macos")]
 pub(crate) mod detile;
 #[cfg(target_os = "macos")]

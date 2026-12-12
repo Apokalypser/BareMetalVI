@@ -249,6 +249,7 @@ mod lockstep;
 mod lockstep_tests;
 mod heap_access;
 mod lower;
+mod ray_query;
 mod rect;
 mod unroll;
 #[cfg(test)]
@@ -298,6 +299,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use heap_access::{StageHeapAccess, classify_heap_access};
+pub use ray_query::ray_query_probe;
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
