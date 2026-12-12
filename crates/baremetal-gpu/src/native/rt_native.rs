@@ -237,3 +237,41 @@ pub(crate) fn trace(l: &super::glue::MetalList, hash: &str) {
         .collect();
     tracing::info!("RT_BUILD at={:#x} items={} geos=[{}]", b.structure, b.items, geos.join(" "));
 }
+
+/// `BAREMETAL_RT_NATIVE=1`: right after a dispatch on `l`, a dispatch of the geometry reader also
+/// records a bottom-level Metal build of the same geometry.
+#[cfg(target_os = "macos")]
+pub(crate) fn record(l: &mut super::glue::MetalList) {
+    use std::rc::Rc;
+    if !on() || !crate::pipeline::is_builder(l.pipeline as crate::object::This) {
+        return;
+    }
+    let Some((stages, _)) = crate::pipeline::native_stages(l.pipeline as crate::object::This) else { return };
+    if !stages.first().is_some_and(|(_, s)| s.hash.starts_with(GEOMETRY_READER)) {
+        return;
+    }
+    let Some(b) = build_of(l) else {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            tracing::warn!("rt: a bottom-level build's geometry could not be read");
+        }
+        return;
+    };
+    let geometries = b
+        .geometries
+        .into_iter()
+        .filter(|(g, ix)| g.vertex_format == 6 && !ix.is_empty())
+        .map(|(g, ix)| (g.vertices, g.stride, ix.iter().max().map_or(0, |m| m + 1), Rc::new(ix)))
+        .collect::<Vec<_>>();
+    l.list.cmds.push(super::list::Cmd::RtBuild { structure: b.structure, geometries: Rc::new(geometries) });
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2000 == 0 {
+        let (kept, built, triangles) = baremetal_metal::gfx::rt_build::counts();
+        tracing::info!(kept, built, triangles, "rt: bottom-level structures");
+    }
+}
+
+/// Whether native ray tracing is on.
+pub(crate) fn on() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::RT_NATIVE)
+}

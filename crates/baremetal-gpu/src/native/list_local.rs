@@ -2133,6 +2133,10 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
+        // Native ray tracing records its builds beside the builder's, on the locked path.
+        if super::rt_native::on() && crate::pipeline::is_builder(l.pipeline as This) {
+            return false;
+        }
         if super::ambient::alpha_on()
             && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
         {
@@ -2191,6 +2195,10 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
+        }
+        // Native ray tracing records its builds beside the builder's, on the locked path.
+        if super::rt_native::on() && crate::pipeline::is_builder(l.pipeline as This) {
+            return false;
         }
         if super::ambient::alpha_on()
             && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))
@@ -2566,6 +2574,10 @@ pub(super) fn try_indirect_dispatch(
     glue::with_plain_list_inner(this, |l| {
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
+        }
+        // Native ray tracing records its builds beside the builder's, on the locked path.
+        if super::rt_native::on() && crate::pipeline::is_builder(l.pipeline as This) {
+            return false;
         }
         if super::ambient::alpha_on()
             && matches!(crate::pipeline::ambient_role(l.pipeline as This), Some(super::ambient::Role::Alpha(_)))

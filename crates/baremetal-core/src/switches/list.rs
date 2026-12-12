@@ -441,8 +441,10 @@ super::switches! {
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
+    RT_NATIVE: Bool = "off", Gpu, Diagnostic, Number,
+        "Metal ray-tracing structures built beside the title's own from its BVH builder's inputs", requires BVH_BUILDER;
     TRACE_RT_INPUTS: Bool = "off", Gpu, Diagnostic, Number,
-        "Logs the root arguments of the BVH builder's geometry and instance programs and what their addresses point at (native ray tracing)";
+        "Logs what each BVH builder program is given and the bottom-level builds it reads (native ray tracing)";
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
     TRACE_DESCRIPTORS: Enum = "unset", Gpu, Diagnostic, Value,

@@ -1037,10 +1037,28 @@ pub struct UpscalePass<T> {
     pub left_out: bool,
 }
 
+/// Native ray tracing: one geometry of a bottom-level build, its positions (three floats) in title
+/// memory (the buffer and the address of the first vertex) and its triangles' vertex indices.
+pub struct RtGeometry<Buf> {
+    pub vertices: Buf,
+    pub vertex_at: *const u8,
+    pub stride: u32,
+    pub vertex_count: u32,
+    pub indices: std::rc::Rc<Vec<u32>>,
+}
+
+/// Native ray tracing: a bottom-level structure built where the title builds the console structure
+/// at `structure`, and kept under that address for the top-level builds that name it.
+pub struct RtBuild<Buf> {
+    pub structure: u64,
+    pub geometries: Vec<RtGeometry<Buf>>,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
+    RtBuild(&'a RtBuild<std::rc::Rc<B::Buffer>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {

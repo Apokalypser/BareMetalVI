@@ -2542,6 +2542,14 @@ pub enum Cmd<B: GraphicsBackend> {
         inputs: Vec<Option<Root<B>>>,
         root: Vec<Option<Root<B>>>,
     },
+    /// Native ray tracing: a bottom-level Metal structure built beside the console structure at
+    /// `structure` (`rt_native`): per geometry its vertices' title address, stride, vertex count
+    /// and triangles.
+    #[cfg(target_os = "macos")]
+    RtBuild {
+        structure: u64,
+        geometries: Rc<Vec<(u64, u32, u32, Rc<Vec<u32>>)>>,
+    },
 }
 
 impl<B: GraphicsBackend> Cmd<B> {
@@ -2701,6 +2709,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 inputs: inputs.clone(),
                 root: root.clone(),
             },
+            #[cfg(target_os = "macos")]
+            Cmd::RtBuild { structure, geometries } => Cmd::RtBuild { structure: *structure, geometries: geometries.clone() },
         }
     }
 }

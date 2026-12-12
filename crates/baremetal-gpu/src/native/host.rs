@@ -839,6 +839,8 @@ enum Group {
     Ambient(usize),
     #[cfg(target_os = "macos")]
     Upscale(usize),
+    #[cfg(target_os = "macos")]
+    RtBuild(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -6830,7 +6832,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::RtBuild { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -6953,7 +6955,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::RtBuild { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
@@ -7380,7 +7382,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 blit_slab.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
             #[cfg(target_os = "macos")]
-            Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
+            Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::RtBuild { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::BufferBarrier => {}
         }
         Ok(())
@@ -7657,6 +7659,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Ambient { .. } => "ambient",
                             #[cfg(target_os = "macos")]
                             Cmd::Upscale { .. } => "upscale",
+                            #[cfg(target_os = "macos")]
+                            Cmd::RtBuild { .. } => "ray-tracing build",
                             Cmd::Barrier | Cmd::BufferBarrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
@@ -7743,6 +7747,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Ambient { .. } => Group::Ambient(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Upscale { .. } => Group::Upscale(i),
+                    #[cfg(target_os = "macos")]
+                    Cmd::RtBuild { .. } => Group::RtBuild(i),
                     Cmd::Barrier | Cmd::BufferBarrier => unreachable!(),
                 });
                 i = j;
@@ -7924,11 +7930,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
+        // Native ray tracing: each build's vertex buffers, resolved now; a build whose vertices
+        // cannot be resolved is left out (its structure keeps what it held).
+        #[cfg(target_os = "macos")]
+        let rt_builds: Vec<(usize, baremetal_backend::resources::RtBuild<Rc<B::Buffer>>)> = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(n, group)| {
+                let Group::RtBuild(k) = group else { return None };
+                let Cmd::RtBuild { structure, geometries } = cmds[*k] else { unreachable!() };
+                let geometries = geometries
+                    .iter()
+                    .map(|(at, stride, count, indices)| {
+                        let (vertices, vertex_at) = self.resolve(*at, u64::from(*stride) * u64::from(*count)).ok()?;
+                        Some(baremetal_backend::resources::RtGeometry { vertices, vertex_at, stride: *stride, vertex_count: *count, indices: indices.clone() })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((n, baremetal_backend::resources::RtBuild { structure: *structure, geometries }))
+            })
+            .collect();
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
                 #[cfg(target_os = "macos")]
-                Group::Ambient(a) | Group::Upscale(a) => *a,
+                Group::Ambient(a) | Group::Upscale(a) | Group::RtBuild(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
@@ -7947,6 +7972,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Upscale(_) => {
                     let Some((_, pass)) = upscale.iter().find(|(idx, _)| *idx == n) else { continue };
                     Pass::Upscale(pass)
+                }
+                #[cfg(target_os = "macos")]
+                Group::RtBuild(_) => {
+                    let Some((_, build)) = rt_builds.iter().find(|(idx, _)| *idx == n) else { continue };
+                    Pass::RtBuild(build)
                 }
                 Group::Compute(..) => {
                     let (s, e) = compute_spans[n];

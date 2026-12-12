@@ -13,6 +13,7 @@ use crate::resources::*;
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
+pub mod rt_build;
 mod buffer_batch;
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
@@ -314,6 +315,30 @@ impl<'a> Order<'a> {
     }
 
     fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence(f);
+            started.set(true);
+            return;
+        }
+        if let Some(f) = self.next_fence() {
+            e.updateFence(&f);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+
+    fn wait_accel(&self, e: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence(f);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence(f);
+        }
+    }
+
+    fn update_accel(&self, e: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>) {
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
@@ -3428,6 +3453,10 @@ impl GraphicsBackend for Metal {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
+                Pass::RtBuild(build) => {
+                    self.encode_rt_build(&cb, build, order);
+                    Ok(())
+                }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
@@ -3454,7 +3483,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::RtBuild(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
