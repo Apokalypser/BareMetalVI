@@ -1777,7 +1777,9 @@ impl<'a> Tracer<'a> {
             _ => None,
         };
         let (Some((lo, hi)), true) = (pair, high == shift.writes.get(1).map(|w| w.1)) else {
-            return Err(WHY);
+            // Dword 1 a constant over a shifted dword 0 (native ray tracing's prelude,
+            // `rt_patch`): the nodes at a raw address, as above.
+            return if high.is_none() { Ok(None) } else { Err(WHY) };
         };
         let at = Sum {
             base: None,

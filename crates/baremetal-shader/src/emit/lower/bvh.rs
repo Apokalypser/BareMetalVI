@@ -101,8 +101,8 @@ impl Lower<'_> {
                 .ok_or("a BVH intersection operand")?;
             l.i32_of(v)
         };
-        if crate::emit::rt_patch::is_marker(&self.x.native.code, inst.machine.offset) {
-            return self.bvh_query(inst, b, i, &regs);
+        if let Some(mask) = crate::emit::rt_patch::marker_mask(&self.x.native.code, inst.machine.offset) {
+            return self.bvh_query(inst, b, i, &regs, mask);
         }
         let node = word(self, 0)?;
         if self.x.bvh_no_hit {
@@ -227,7 +227,7 @@ impl Lower<'_> {
     /// structure the descriptor names (its address over 256; the table holds the structures the
     /// host binds); the result is written as hit status (1 or 0), distance (the extent on a miss),
     /// 0, 0.
-    fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize, regs: &[u8]) -> Result<(), Why> {
+    fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize, regs: &[u8], mask: u8) -> Result<(), Why> {
         let Fields::Image { data, rsrc, .. } = &inst.fields else { unreachable!() };
         let (Operand::Vector { reg: out, .. }, Operand::Scalar { code, .. }) = (*data, *rsrc) else {
             return Err("a ray query's registers");
@@ -255,6 +255,7 @@ impl Lower<'_> {
         let hi = self.s.m.bin(c, Bin::LShr, d[0], k24);
         let hi = self.s.m.bin(c, Bin::Or, hi, top);
         let d = [lo, hi];
+        let ray_mask = self.s.m.i32(u32::from(mask));
         let (table, structures) = self.s.rt_handles();
         let zero = self.s.m.i32(0);
         let (mut status, mut t) = (zero, extent);
@@ -272,7 +273,7 @@ impl Lower<'_> {
             }
             let at = self.begin_guarded(Some(take));
             let t_min = self.s.m.f32(0);
-            let q = self.s.ray_query_opaque(self.cur, h, super::super::ray_query::RAY_FIRST_HIT | super::super::ray_query::RAY_CULL_BACK, ff, origin, t_min, dir, extent);
+            let q = self.s.ray_query_opaque(self.cur, h, super::super::ray_query::RAY_FIRST_HIT | super::super::ray_query::RAY_CULL_BACK, ray_mask, origin, t_min, dir, extent);
             let r = self.end_guarded(at, &[(q.status, zero), (q.t, extent)]);
             let c = self.cur;
             let hit = self.s.m.cmp(c, pred::NE, r[0], zero);

@@ -133,7 +133,8 @@ pub fn top_at(at: u64) -> Option<Structure> {
 
 /// Turns the title's instance records into Metal's indirect instance descriptors (72 bytes):
 /// the record's 3x4 row-major matrix becomes four columns, its BLAS (address >> 8 at +60) the
-/// resource ID found in `table` (sorted address, ID pairs), its top byte at +48 the mask. An
+/// resource ID found in `table` (sorted address, ID pairs), its top byte at +48 the mask, the
+/// culling bits of its flags (top byte at +52, D3D12's and Metal's values alike). An
 /// instance whose BLAS has no Metal structure keeps the first one with mask 0.
 const CONVERT: &str = r#"
 #include <metal_stdlib>
@@ -152,7 +153,7 @@ kernel void convert(device const uint *rec [[buffer(0)]], device uint *out [[buf
     while (lo < hi) { uint mid = (lo + hi) / 2; if (table[2 * mid] < blas) lo = mid + 1; else hi = mid; }
     bool found = blas != 0 && lo < n && table[2 * lo] == blas;
     ulong id = found ? table[2 * lo + 1] : table[1];
-    o[12] = 4;                               // opaque
+    o[12] = 4 | ((r[13] >> 24) & 3);         // opaque; the record's culling off, front counter-clockwise
     o[13] = found ? (r[12] >> 24) : 0;       // mask
     o[14] = 0;                               // intersection function table offset
     o[15] = r[12] & 0xffffff;                // user ID
