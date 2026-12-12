@@ -102,7 +102,7 @@ impl Lower<'_> {
             l.i32_of(v)
         };
         if let Some(mask) = crate::emit::rt_patch::marker_mask(&self.x.native.code, inst.machine.offset) {
-            return self.bvh_query(inst, b, i, &regs, mask);
+            return self.bvh_query(inst, b, i, &regs[usize::from(wide)..], mask);
         }
         let node = word(self, 0)?;
         if self.x.bvh_no_hit {

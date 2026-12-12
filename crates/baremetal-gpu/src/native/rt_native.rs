@@ -259,6 +259,12 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
         if c.len() >= 5 && c[4] > 0 {
             let (structure, records) = (u64::from(c[0]) | u64::from(c[1]) << 32, u64::from(c[2]) | u64::from(c[3]) << 32);
             l.list.cmds.push(super::list::Cmd::RtBuild { structure, geometries: Rc::new(Vec::new()), instances: Some((records, c[4])) });
+            // Diagnostics: the title's own tree of an earlier frame's build at the same address.
+            static TOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = TOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if (n == 3000 || n == 3001) && baremetal_core::switch_on!(baremetal_core::switches::TRACE_RT_INPUTS) {
+                super::rt_trace::dump_tree(structure, records);
+            }
         }
         return;
     }

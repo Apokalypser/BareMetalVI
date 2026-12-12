@@ -66,3 +66,55 @@ pub(super) fn after(l: &MetalList) {
     }
     tracing::info!("RT_INPUT prog={} n={n} {out}", &hash[..8]);
 }
+
+/// Dumps the title's top-level structure at `a` (its header, the first instance nodes) and, for the
+/// first instance, its bottom-level structure (header, the first triangle nodes): node pointers
+/// and words, walking box nodes from the roots (`lower::bvh`'s layouts).
+pub(super) fn dump_tree(a: u64, records: u64) {
+    let words = |at: u64, n: usize| -> Vec<u32> {
+        let mut b = vec![0u8; 4 * n];
+        if !super::safe_read(at as *const u8, &mut b) {
+            return Vec::new();
+        }
+        b.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap_or_default())).collect()
+    };
+    let show = |v: &[u32]| v.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(",");
+    // Leaves of type `want` (pointer, address) under the root of the structure at `base`.
+    let leaves = |base: u64, want: &[u32], max: usize| -> Vec<(u32, u64)> {
+        let head = words(base, 16);
+        let Some(&root) = head.get(12) else { return Vec::new() };
+        let mut stack = vec![root];
+        let mut out = Vec::new();
+        let mut steps = 0;
+        while let Some(p) = stack.pop() {
+            steps += 1;
+            if steps > 10000 || out.len() >= max || p == u32::MAX {
+                continue;
+            }
+            let at = base + u64::from(p & !7) * 8;
+            let ty = p & 7;
+            if ty == 4 || ty == 5 {
+                stack.extend(words(at, 4).into_iter().rev());
+            } else if want.contains(&ty) || (want.contains(&0) && ty < 4) {
+                out.push((p, at));
+            }
+        }
+        out
+    };
+    let head = words(a, 16);
+    tracing::info!("RT_TREE tlas {a:x} records-a={:x} leaves-at={:x} count={:x}", records.wrapping_sub(a), head.get(13).copied().unwrap_or(0), head.get(3).copied().unwrap_or(0));
+    let inst = leaves(a, &[6], 4);
+    for &(p, at) in &inst {
+        tracing::info!("RT_TREE instance ptr={p:x} at={at:x} [{}]", show(&words(at, 32)));
+    }
+    if let Some(&(_, at)) = inst.first() {
+        let w = words(at, 32);
+        for (name, blas) in [("+56", w.get(14).map(|&x| u64::from(x) | u64::from(w[15] & 0xff) << 32)), ("+60<<8", w.get(15).map(|&x| u64::from(x) << 8))] {
+            let Some(blas) = blas else { continue };
+            tracing::info!("RT_TREE blas{name} {blas:x} header=[{}]", show(&words(blas, 32)));
+            for (p, at) in leaves(blas, &[0], 4) {
+                tracing::info!("RT_TREE triangle ptr={p:x} at={at:x} [{}]", show(&words(at, 16)));
+            }
+        }
+    }
+}
