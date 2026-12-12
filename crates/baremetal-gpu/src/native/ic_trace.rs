@@ -119,6 +119,7 @@ pub(super) fn table_slot(pso: &ComputePso<Metal>, sgpr: u32) -> Option<usize> {
 /// Right after a compute dispatch on `l` (its pipeline `pso`).
 pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Metal>) {
     super::bvh_copy_trace::after(t, l);
+    super::rt_trace::after(l);
     let Some(every) = every() else { return };
     let Some((stages, _)) = crate::pipeline::native_stages(l.pipeline as This) else { return };
     let Some(hash) = stages.first().map(|(_, s)| s.hash.clone()) else { return };
