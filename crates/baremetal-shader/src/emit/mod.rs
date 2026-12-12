@@ -249,7 +249,7 @@ mod lockstep;
 mod lockstep_tests;
 mod heap_access;
 mod lower;
-mod ray_query;
+pub(crate) mod ray_query;
 mod rect;
 mod unroll;
 #[cfg(test)]
@@ -283,6 +283,7 @@ mod valu_tests;
 mod waterfall_tests;
 mod wave;
 mod water_tile_lighting;
+pub(crate) mod rt_patch;
 #[cfg(test)]
 mod wave32_tests;
 #[cfg(test)]
@@ -303,7 +304,7 @@ pub use ray_query::ray_query_probe;
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE,
+    ROOT_CBV_SPACE, RT_SLOTS, RT_STRUCTURE_REG, RT_TABLE_REG, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE,
     VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
     VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -425,6 +426,10 @@ pub struct HostShader {
     /// binds the sampler-words table `t`[`SAMPLER_WORDS_REG`] in
     /// [`MEMORY_SPACE`] (four dwords per sampler-heap index, #11).
     pub sampler_words: bool,
+    /// Native ray tracing: whether it traces rays through Metal structures; the host binds the
+    /// table `t`[`RT_TABLE_REG`] and the structures from `t`[`RT_STRUCTURE_REG`] in
+    /// [`MEMORY_SPACE`].
+    pub rt_structures: bool,
     /// Whether it takes descriptors from the resource heap at indices it
     /// computes (root type 5, not through a table): the host cannot tell
     /// which views it reads, so every view in the heap must be current.
@@ -577,6 +582,8 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
+    /// Native ray tracing: walks `rt_patch` knows become Metal ray queries.
+    pub native_rt: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
@@ -689,6 +696,7 @@ impl Default for Options {
             no_sync_loops: false,
             no_comm_waves: false,
             bvh_no_hit: false,
+            native_rt: false,
             shadow_occlusion: false,
             builder_fenced: false,
             view_marks: false,
@@ -874,6 +882,9 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
         })?;
     if options.wave32_host && options.water_tile_lighting {
         water_tile_lighting::rewrite(&c.digest, &mut native);
+    }
+    if options.native_rt {
+        rt_patch::rewrite(&mut native);
     }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -1764,6 +1775,7 @@ fn emit_fast(
         memory_writes: l.memory_writes,
         view_addresses: l.view_addresses,
         sampler_words: l.sampler_words,
+        rt_structures: l.rt_structures,
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,

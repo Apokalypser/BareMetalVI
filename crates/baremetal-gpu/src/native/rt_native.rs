@@ -290,3 +290,24 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
 pub(crate) fn on() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::RT_NATIVE)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod convert_tests {
+    /// `RT_CONTAINER=<compute container with a walk rt_patch knows>`: the walk becomes a ray query
+    /// and the converter takes it with the table and slots in the layout.
+    #[test]
+    #[ignore]
+    fn a_walk_converts_with_the_structure_slots() {
+        let Ok(path) = std::env::var("RT_CONTAINER") else { return };
+        let container = std::fs::read(path).expect("readable");
+        let options = baremetal_shader::emit::Options { native_rt: true, ..super::super::shaders::options() };
+        let shader = baremetal_shader::emit::translate_with(&container, options).expect("translated");
+        assert!(shader.rt_structures);
+        let layout = super::super::list::Binding::of(&shader).layout().expect("layout");
+        let msc = baremetal_metal::msc::Msc::open_default();
+        let (_, lib) = msc.convert_with(&shader.dxil, None, Some(&layout), false).expect("converted");
+        assert!(!lib.is_empty());
+        let locations = msc.locations(&layout).expect("locations");
+        eprintln!("{} bytes; locations {locations:?}", lib.len());
+    }
+}

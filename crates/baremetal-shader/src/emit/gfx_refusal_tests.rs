@@ -348,6 +348,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         root_cbvs: l.root_cbvs, root_srvs: l.root_srvs, root_uavs: l.root_uavs,
         memory: l.memory, memory_writes: l.memory_writes, view_addresses: l.view_addresses,
         sampler_words: l.sampler_words, heap: l.heap, heap_writes: l.heap_writes,
+        rt_structures: false,
         view_marks: l.view_marks,
     }
 }

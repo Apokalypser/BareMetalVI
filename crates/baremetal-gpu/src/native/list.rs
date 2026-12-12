@@ -804,6 +804,9 @@ pub struct Binding {
     /// The shader's 64-bit image atomics take lock words (`emit`, "Atomic locks"): a zeroed
     /// buffer of `VIEW_WRITES_BYTES` (`u1` of the memory space) follows the sampler words.
     pub atomic_locks: bool,
+    /// Native ray tracing: the structure table and slots (`rt_build::binding_addresses`) follow
+    /// the lock words.
+    pub rt_structures: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
     pub ps: Option<Rc<Binding>>,
@@ -873,6 +876,7 @@ impl Default for Binding {
             view_addresses: false,
             sampler_words: false,
             atomic_locks: false,
+            rt_structures: false,
             ps: None,
             root_views: false,
             static_samplers: Vec::new(),
@@ -1184,6 +1188,7 @@ impl Binding {
             sampler_words: shader.sampler_words,
             // The host translates without write marks: `view_marks` is the lock words.
             atomic_locks: shader.view_marks,
+            rt_structures: shader.rt_structures,
             ps: None,
             root_views: shader.user_data.iter().any(|u| {
                 u.root == baremetal_shader::RootType::Descriptor
@@ -1268,6 +1273,13 @@ impl Binding {
                 register: baremetal_shader::emit::VIEW_WRITES,
                 space: MEMORY_SPACE,
             });
+        }
+        if self.rt_structures {
+            use baremetal_shader::emit::{RT_SLOTS, RT_STRUCTURE_REG, RT_TABLE_REG};
+            params.push(RootParam::Srv { register: RT_TABLE_REG, space: MEMORY_SPACE });
+            for k in 0..RT_SLOTS {
+                params.push(RootParam::Srv { register: RT_STRUCTURE_REG + k, space: MEMORY_SPACE });
+            }
         }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,

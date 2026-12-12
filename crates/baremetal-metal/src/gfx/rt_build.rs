@@ -21,6 +21,107 @@ struct Kept(HashMap<u64, (Structure, Retained<ProtocolObject<dyn MTLBuffer>>)>);
 unsafe impl Send for Kept {}
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// Top-level structure slots the ray programs bind ([`binding_addresses`]).
+pub const SLOTS: usize = 8;
+
+/// What every structure and the ray programs share: the residency set all structures join, the
+/// table the programs read (the slots' console addresses, `SLOTS` `u64`s, then a 64-byte header
+/// per slot, `IRRaytracingAccelerationStructureGPUHeader`), the zeroed instance contributions the
+/// headers name, and the queues the set is attached to.
+struct Shared {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    contributions: Retained<ProtocolObject<dyn MTLBuffer>>,
+    slots: [u64; SLOTS],
+    queues: Vec<usize>,
+}
+// SAFETY: Metal objects may be used from any thread; reached only under its lock.
+unsafe impl Send for Shared {}
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+
+fn shared<R>(f: impl FnOnce(&mut Shared) -> R) -> Result<R, String> {
+    let mut g = SHARED.lock().map_err(|_| "poisoned")?;
+    if g.is_none() {
+        let dev = MTLCreateSystemDefaultDevice().ok_or("no device")?;
+        let set = dev.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()).map_err(|e| e.localizedDescription().to_string())?;
+        let opts = MTLResourceOptions::StorageModeShared;
+        let table = dev.newBufferWithLength_options(8 * SLOTS + 64 * SLOTS, opts).ok_or("no table")?;
+        // shortcut: 65536 instances' contributions at most; bigger structures read past it.
+        let contributions = dev.newBufferWithLength_options(4 * 65536, opts).ok_or("no contributions")?;
+        set.addAllocation(ProtocolObject::from_ref(&*table));
+        set.addAllocation(ProtocolObject::from_ref(&*contributions));
+        set.commit();
+        *g = Some(Shared { set, table, contributions, slots: [0; SLOTS], queues: Vec::new() });
+    }
+    Ok(f(g.as_mut().ok_or("no shared state")?))
+}
+
+/// The GPU addresses the ray programs' root arguments take: the table, then each slot's header.
+pub fn binding_addresses() -> Option<[u64; 1 + SLOTS]> {
+    shared(|s| {
+        let base = s.table.gpuAddress();
+        let mut a = [base; 1 + SLOTS];
+        for (k, x) in a.iter_mut().skip(1).enumerate() {
+            *x = base + 8 * SLOTS as u64 + 64 * k as u64;
+        }
+        a
+    })
+    .ok()
+}
+
+/// The structure kept for `at` in `map` if it holds `size` bytes, else a new one, made resident.
+fn structure_for(dev: &ProtocolObject<dyn MTLDevice>, map: &Mutex<Option<Kept>>, at: u64, size: usize) -> Result<(Structure, bool), String> {
+    let kept = map.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.0.get(&at).map(|k| k.0.clone())));
+    if let Some(s) = kept.filter(|s| s.size() >= size) {
+        return Ok((s, false));
+    }
+    let s = dev.newAccelerationStructureWithSize(size).ok_or("no structure")?;
+    // shortcut: a structure outgrown stays in the set (and memory); it is rare after the first builds.
+    shared(|sh| {
+        sh.set.addAllocation(ProtocolObject::from_ref(&*s));
+        sh.set.commit();
+    })?;
+    Ok((s, true))
+}
+
+/// Attaches the structures' residency set to the queue of `cb` (once per queue).
+fn attach(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), String> {
+    let q = cb.commandQueue();
+    let key = Retained::as_ptr(&q) as *const u8 as usize;
+    shared(|sh| {
+        if !sh.queues.contains(&key) {
+            q.addResidencySet(&sh.set);
+            sh.queues.push(key);
+        }
+    })
+}
+
+/// Puts the top-level structure `s` for the console structure `at` into its slot (the first free
+/// one when it has none): its address in the table, its header.
+fn publish(at: u64, s: &Structure) -> Result<(), String> {
+    shared(|sh| {
+        let k = match sh.slots.iter().position(|&x| x == at) {
+            Some(k) => k,
+            None => {
+                let Some(k) = sh.slots.iter().position(|&x| x == 0) else {
+                    return Err("all structure slots taken".to_string());
+                };
+                k
+            }
+        };
+        let base = sh.table.contents().as_ptr().cast::<u64>();
+        // SAFETY: the table holds SLOTS addresses and SLOTS 64-byte headers.
+        unsafe {
+            let header = base.add(SLOTS + 8 * k);
+            header.write(super::resource_id(s.gpuResourceID()));
+            header.add(1).write(sh.contributions.gpuAddress());
+            base.add(k).write(at);
+        }
+        sh.slots[k] = at;
+        Ok(())
+    })?
+}
 /// Top-level structures by console address, with the instance descriptors they were built from.
 static TOP: Mutex<Option<Kept>> = Mutex::new(None);
 static TOP_BUILT: AtomicU64 = AtomicU64::new(0);
@@ -141,7 +242,8 @@ impl Metal {
         let desc = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
         desc.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&descs)));
         let sizes = self.dev.accelerationStructureSizesWithDescriptor(&desc);
-        let s = self.dev.newAccelerationStructureWithSize(sizes.accelerationStructureSize).ok_or("no structure")?;
+        attach(cb)?;
+        let (s, _) = structure_for(&self.dev, &KEPT, b.structure, sizes.accelerationStructureSize)?;
         let scratch = self
             .dev
             .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
@@ -244,7 +346,11 @@ impl Metal {
         unsafe { desc.setInstanceDescriptorStride(72) };
         desc.setInstanceCount(count as usize);
         let sizes = self.dev.accelerationStructureSizesWithDescriptor(&desc);
-        let s = self.dev.newAccelerationStructureWithSize(sizes.accelerationStructureSize).ok_or("no structure")?;
+        attach(cb)?;
+        let (s, new) = structure_for(&self.dev, &TOP, structure, sizes.accelerationStructureSize)?;
+        if new {
+            publish(structure, &s)?;
+        }
         let scratch = self
             .dev
             .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)

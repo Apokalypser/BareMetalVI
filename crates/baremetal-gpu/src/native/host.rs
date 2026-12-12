@@ -5934,6 +5934,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
+    /// Native ray tracing's root arguments: the structure table, then each slot's header (all in
+    /// the structures' residency set).
+    fn rt_args(p: &mut Prep<B>) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let a = baremetal_metal::gfx::rt_build::binding_addresses().ok_or("no ray-tracing table")?;
+            p.untracked_resources = true;
+            for x in a {
+                p.root = std::mem::take(&mut p.root).address(x);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = p;
+            Err("native ray tracing needs Metal".into())
+        }
+    }
+
     fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
         let locks = self.lock_words()?;
         let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
@@ -7208,6 +7227,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                     }
+                    if b.rt_structures {
+                        Self::rt_args(p)?;
+                    }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
                     #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
@@ -7282,6 +7304,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if b.atomic_locks {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+                        }
+                        if b.rt_structures {
+                            Self::rt_args(p)?;
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());

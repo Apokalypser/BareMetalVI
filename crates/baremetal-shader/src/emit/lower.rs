@@ -103,6 +103,7 @@ pub(crate) struct Lowered {
     pub memory_writes: bool,
     /// Reads buffer views' addresses or texture views' sizes from
     /// descriptors (the view addresses).
+    pub rt_structures: bool,
     pub view_addresses: bool,
     /// Reads sampler descriptors' console words as data (`t3` in [`MEMORY_SPACE`]).
     pub sampler_words: bool,
@@ -2880,6 +2881,7 @@ impl<'a> Lower<'a> {
         let memory_writes = self.s.memory_dirty.is_some();
         let view_addresses = self.s.view_addresses.is_some();
         let sampler_words = self.s.sampler_words.is_some();
+        let rt_structures = self.s.rt.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         let splits = self
             .split_inputs
@@ -2931,6 +2933,7 @@ impl<'a> Lower<'a> {
             memory_writes,
             view_addresses,
             sampler_words,
+            rt_structures,
             heap: self.heap[0],
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),

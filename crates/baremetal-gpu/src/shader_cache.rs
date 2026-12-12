@@ -370,6 +370,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         pixel_reads: None,
         // Companion sampler-words table (`t3, space 2`) is enabled for #11 sampler-dword reads.
         sampler_words: true,
+        native_rt: false,
     };
     let translate =
         |c: &[u8]| baremetal_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
@@ -506,6 +507,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         memory_writes,
         view_addresses,
         sampler_words,
+        rt_structures,
         heap,
         heap_writes,
         view_marks,
@@ -561,7 +563,8 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5
-            | u32::from(*sampler_words) << 6,
+            | u32::from(*sampler_words) << 6
+            | u32::from(*rt_structures) << 7,
     );
     word(&mut out, splits.len() as u32);
     for &(a, b) in splits {
@@ -670,6 +673,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         memory_writes: memory & 2 != 0,
         view_addresses: memory & 4 != 0,
         sampler_words: memory & 64 != 0,
+        rt_structures: memory & 128 != 0,
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
@@ -706,6 +710,7 @@ mod tests {
             memory_writes: true,
             view_addresses: true,
             sampler_words: true,
+            rt_structures: false,
             heap: true,
             heap_writes: true,
             view_marks: true,

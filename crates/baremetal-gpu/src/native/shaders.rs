@@ -73,6 +73,7 @@ pub fn options() -> Options {
         volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
+        native_rt: builder_runs() && super::rt_native::on(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
@@ -465,6 +466,7 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
         memory_writes,
         view_addresses,
         sampler_words,
+        rt_structures,
         heap,
         heap_writes,
         view_marks,
@@ -473,7 +475,7 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
     } = shader;
     let mut h = blake3::Hasher::new();
     h.update(dxil);
-    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {rt_structures} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -765,7 +767,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let vs_layout = vs_binding.layout();
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let ps_binding = ps_full
-            .filter(|b| b.memory || b.view_addresses || b.sampler_words || b.atomic_locks || b.dwords > 0 || !b.views.is_empty());
+            .filter(|b| b.memory || b.view_addresses || b.sampler_words || b.atomic_locks || b.rt_structures || b.dwords > 0 || !b.views.is_empty());
         let more_dxil: Vec<Vec<u8>> = more.iter().map(|pass| pass.dxil.clone()).collect();
         let desc = RenderPipelineDesc {
             vs: if mesh { &[] } else { &vs.dxil },

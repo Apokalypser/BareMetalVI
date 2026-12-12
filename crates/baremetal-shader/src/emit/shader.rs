@@ -48,6 +48,12 @@ pub const VIEW_MARKS: u32 = 2;
 /// The sampler-words table's register: `t3` (a raw root SRV) in
 /// [`MEMORY_SPACE`]: four dwords per sampler-heap index (#11).
 pub const SAMPLER_WORDS_REG: u32 = 3;
+/// Native ray tracing: the table of top-level structures' console addresses (`t16` in
+/// [`MEMORY_SPACE`], a raw buffer of [`RT_SLOTS`] `u64`s), and the structures themselves
+/// (`t17`.. in [`MEMORY_SPACE`], one root SRV each, in the table's order).
+pub const RT_TABLE_REG: u32 = 16;
+pub const RT_STRUCTURE_REG: u32 = 17;
+pub const RT_SLOTS: u32 = 8;
 /// The written-pages bitmap of buffer views: `u1` (a raw root UAV) in
 /// [`MEMORY_SPACE`].
 pub const VIEW_WRITES: u32 = 1;
@@ -151,6 +157,8 @@ pub(crate) struct Shader {
     pub memory_dirty: Option<V>,
     /// The view addresses' handle, once a descriptor's address is read.
     pub view_addresses: Option<V>,
+    /// Native ray tracing: the table handle and one handle per structure slot.
+    pub rt: Option<(V, Vec<V>)>,
     /// The sampler-words table's handle (`t3` in [`MEMORY_SPACE`]), once a
     /// sampler descriptor's words are read as data.
     pub sampler_words: Option<V>,
@@ -235,6 +243,7 @@ impl Shader {
             memory: None,
             memory_dirty: None,
             view_addresses: None,
+            rt: None,
             sampler_words: None,
             view_marks: None,
             view_writes: None,
@@ -541,6 +550,26 @@ impl Shader {
 
     /// A raw buffer bound at `register` in [`MEMORY_SPACE`] (`uav`: `u`,
     /// else `t`), made in the entry block.
+    /// The handles of native ray tracing's table and structures, made in the entry block.
+    pub fn rt_handles(&mut self) -> (V, Vec<V>) {
+        if let Some(h) = &self.rt {
+            return h.clone();
+        }
+        let table = self.memory_space_handle(RT_TABLE_REG, false);
+        let mut structures = Vec::new();
+        for k in 0..RT_SLOTS {
+            let r = self.m.i32(RT_STRUCTURE_REG + k);
+            let bind = [r, r, self.m.i32(MEMORY_SPACE), self.m.i8(0)];
+            let bind = self.m.aggregate(self.t.bind, &bind);
+            let f = self.m.bool(false);
+            let block = self.entry;
+            let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+            structures.push(self.annotate(block, h, 16, 0));
+        }
+        self.rt = Some((table, structures.clone()));
+        (table, structures)
+    }
+
     fn memory_space_handle(&mut self, register: u32, uav: bool) -> V {
         let r = self.m.i32(register);
         let bind = [r, r, self.m.i32(MEMORY_SPACE), self.m.i8(u8::from(uav))];
@@ -698,6 +727,7 @@ impl Shader {
             || self.sampler_words.is_some()
             || self.view_marks.is_some()
             || self.view_writes.is_some()
+            || self.rt.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -757,6 +787,7 @@ impl Shader {
                 || self.view_addresses.is_some()
                 || self.view_marks.is_some()
                 || self.sampler_words.is_some()
+                || self.rt.is_some()
             {
                 let ty = self
                     .m
@@ -772,7 +803,9 @@ impl Shader {
                     .chain(self.view_addresses.map(|_| (MEMORY_SPACE, 1)))
                     .chain(self.view_marks.map(|_| (MEMORY_SPACE, VIEW_MARKS)))
                     .chain(self.sampler_words.map(|_| (MEMORY_SPACE, SAMPLER_WORDS_REG)))
+                    .chain(self.rt.as_ref().map(|_| (MEMORY_SPACE, RT_TABLE_REG)))
                     .collect();
+                let raw = all.len();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
@@ -792,6 +825,26 @@ impl Shader {
                         register: slot,
                         dxil_kind: 11,
                     });
+                }
+                if self.rt.is_some() {
+                    let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    for k in 0..RT_SLOTS {
+                        let ops = vec![
+                            Some(i32c(&mut self, raw as u32 + k)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, MEMORY_SPACE)),
+                            Some(i32c(&mut self, RT_STRUCTURE_REG + k)),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 16)),
+                            Some(i32c(&mut self, 0)),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding { kind: 4, space: MEMORY_SPACE, register: RT_STRUCTURE_REG + k, dxil_kind: 16 });
+                    }
                 }
                 srvs = Some(self.m.md_node(list));
             }

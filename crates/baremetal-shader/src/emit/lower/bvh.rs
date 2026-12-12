@@ -101,6 +101,9 @@ impl Lower<'_> {
                 .ok_or("a BVH intersection operand")?;
             l.i32_of(v)
         };
+        if crate::emit::rt_patch::is_marker(&self.x.native.code, inst.machine.offset) {
+            return self.bvh_query(inst, b, i, &regs);
+        }
         let node = word(self, 0)?;
         if self.x.bvh_no_hit {
             let Operand::Vector { reg: out, .. } = *data else {
@@ -214,6 +217,70 @@ impl Lower<'_> {
         let zero = self.s.m.i32(0);
         let r = self.end_guarded(at, &r.map(|x| (x, zero)));
         for (k, &x) in r.iter().enumerate() {
+            self.write(inst, Reg::V(out + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    /// Native ray tracing: the marker `rt_patch` left of a whole walk. The ray (the node test's
+    /// extent, origin and direction) is traced through the Metal structure built for the console
+    /// structure the descriptor names (its address over 256; the table holds the structures the
+    /// host binds); the result is written as hit status (1 or 0), distance (the extent on a miss),
+    /// 0, 0.
+    fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize, regs: &[u8]) -> Result<(), Why> {
+        let Fields::Image { data, rsrc, .. } = &inst.fields else { unreachable!() };
+        let (Operand::Vector { reg: out, .. }, Operand::Scalar { code, .. }) = (*data, *rsrc) else {
+            return Err("a ray query's registers");
+        };
+        let mut f = Vec::new();
+        for k in 1..8 {
+            let v = regs.get(k).and_then(|&r| inst.read(Reg::V(r))).ok_or("a ray query's ray")?;
+            let v = self.i32_of(v)?;
+            f.push(self.as_float(v));
+        }
+        let (extent, origin, dir) = (f[0], [f[1], f[2], f[3]], [f[4], f[5], f[6]]);
+        let mut d = Vec::new();
+        for k in 0..2 {
+            let v = inst.read(Reg::S(code + k)).ok_or("a ray query's structure")?;
+            d.push(self.i32_of(v)?);
+        }
+        let guard = self.guard(b, i)?;
+        let c = self.cur;
+        let ff = self.s.m.i32(0xff);
+        // The descriptor holds the address over 256 (dword 1's low byte its bits 40-47).
+        let (k8, k24) = (self.s.m.i32(8), self.s.m.i32(24));
+        let top = self.s.m.bin(c, Bin::And, d[1], ff);
+        let top = self.s.m.bin(c, Bin::Shl, top, k8);
+        let lo = self.s.m.bin(c, Bin::Shl, d[0], k8);
+        let hi = self.s.m.bin(c, Bin::LShr, d[0], k24);
+        let hi = self.s.m.bin(c, Bin::Or, hi, top);
+        let d = [lo, hi];
+        let (table, structures) = self.s.rt_handles();
+        let zero = self.s.m.i32(0);
+        let (mut status, mut t) = (zero, extent);
+        for (k, h) in structures.into_iter().enumerate() {
+            let c = self.cur;
+            let at = self.s.m.i32(8 * k as u32);
+            let lo_k = self.raw_dword(table, at);
+            let at = self.s.m.i32(8 * k as u32 + 4);
+            let hi_k = self.raw_dword(table, at);
+            let same_lo = self.s.m.cmp(c, pred::EQ, lo_k, d[0]);
+            let same_hi = self.s.m.cmp(c, pred::EQ, hi_k, hi);
+            let mut take = self.s.m.bin(c, Bin::And, same_lo, same_hi);
+            if let Some(g) = guard {
+                take = self.s.m.bin(c, Bin::And, take, g);
+            }
+            let at = self.begin_guarded(Some(take));
+            let t_min = self.s.m.f32(0);
+            let q = self.s.ray_query_opaque(self.cur, h, super::super::ray_query::RAY_FIRST_HIT | super::super::ray_query::RAY_CULL_BACK, ff, origin, t_min, dir, extent);
+            let r = self.end_guarded(at, &[(q.status, zero), (q.t, extent)]);
+            let c = self.cur;
+            let hit = self.s.m.cmp(c, pred::NE, r[0], zero);
+            status = self.s.m.select(c, hit, r[0], status);
+            t = self.s.m.select(c, hit, r[1], t);
+        }
+        let t = self.as_int(t);
+        for (k, x) in [status, t, zero, zero].into_iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
         Ok(())
