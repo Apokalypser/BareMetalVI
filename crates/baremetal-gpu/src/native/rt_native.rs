@@ -258,7 +258,9 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
         let Some(Some(super::list::Root::Constants(c))) = args.first() else { return };
         if c.len() >= 5 && c[4] > 0 {
             let (structure, records) = (u64::from(c[0]) | u64::from(c[1]) << 32, u64::from(c[2]) | u64::from(c[3]) << 32);
-            l.list.cmds.push(super::list::Cmd::RtBuild { structure, geometries: Rc::new(Vec::new()), instances: Some((records, c[4])) });
+            let count = c[4];
+            super::rt_decode::before_top(l, records, count);
+            l.list.cmds.push(super::list::Cmd::RtBuild { structure, geometries: Rc::new(Vec::new()), instances: Some((records, count)) });
             // Diagnostics: the title's own tree of an earlier frame's build at the same address.
             static TOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = TOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -284,6 +286,7 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
         .filter(|(g, ix)| g.vertex_format == 6 && !ix.is_empty())
         .map(|(g, ix)| (g.vertices, g.stride, ix.iter().max().map_or(0, |m| m + 1), Rc::new(ix)))
         .collect::<Vec<_>>();
+    super::rt_decode::reader_built(b.structure);
     l.list.cmds.push(super::list::Cmd::RtBuild { structure: b.structure, geometries: Rc::new(geometries), instances: None });
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2000 == 0 {
