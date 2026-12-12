@@ -156,7 +156,9 @@ kernel void convert(device const uint *rec [[buffer(0)]], device uint *out [[buf
     o[12] = 4 | ((r[13] >> 24) & 3);         // opaque; the record's culling off, front counter-clockwise
     o[13] = found ? (r[12] >> 24) : 0;       // mask
     o[14] = 0;                               // intersection function table offset
-    o[15] = r[12] & 0xffffff;                // user ID
+    // shortcut: the user ID is the hit group contribution (the walks read that, not the
+    // instance ID); a walk that reads the ID needs the record's +48 another way.
+    o[15] = r[13] & 0xffffff;                // user ID
     o[16] = uint(id); o[17] = uint(id >> 32);
 }
 "#;

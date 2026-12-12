@@ -22,6 +22,8 @@ pub(crate) struct Committed {
     pub primitive: V,
     pub geometry: V,
     pub instance_index: V,
+    /// The instance's own ID (`InstanceID()`, Metal's user ID).
+    pub instance_id: V,
 }
 
 impl Shader {
@@ -56,8 +58,9 @@ impl Shader {
         let primitive = scalar_i(self, 210);
         let geometry = scalar_i(self, 209);
         let instance_index = scalar_i(self, 207);
+        let instance_id = scalar_i(self, 208);
         let t = self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32, 200, &[rq]);
-        Committed { status, t, primitive, geometry, instance_index }
+        Committed { status, t, primitive, geometry, instance_index, instance_id }
     }
 }
 

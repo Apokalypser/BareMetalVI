@@ -258,7 +258,7 @@ impl Lower<'_> {
         let ray_mask = self.s.m.i32(u32::from(mask));
         let (table, structures) = self.s.rt_handles();
         let zero = self.s.m.i32(0);
-        let (mut status, mut t) = (zero, extent);
+        let (mut status, mut t, mut group) = (zero, extent, zero);
         for (k, h) in structures.into_iter().enumerate() {
             let c = self.cur;
             let at = self.s.m.i32(8 * k as u32);
@@ -274,14 +274,18 @@ impl Lower<'_> {
             let at = self.begin_guarded(Some(take));
             let t_min = self.s.m.f32(0);
             let q = self.s.ray_query_opaque(self.cur, h, super::super::ray_query::RAY_FIRST_HIT | super::super::ray_query::RAY_CULL_BACK, ray_mask, origin, t_min, dir, extent);
-            let r = self.end_guarded(at, &[(q.status, zero), (q.t, extent)]);
+            // The structures' instances carry the hit group contribution as their ID (`rt_build`).
+            let c = self.cur;
+            let g = self.s.m.bin(c, Bin::Add, q.instance_id, q.geometry);
+            let r = self.end_guarded(at, &[(q.status, zero), (q.t, extent), (g, zero)]);
             let c = self.cur;
             let hit = self.s.m.cmp(c, pred::NE, r[0], zero);
             status = self.s.m.select(c, hit, r[0], status);
             t = self.s.m.select(c, hit, r[1], t);
+            group = self.s.m.select(c, hit, r[2], group);
         }
         let t = self.as_int(t);
-        for (k, x) in [status, t, zero, zero].into_iter().enumerate() {
+        for (k, x) in [status, t, group, zero].into_iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
         Ok(())
