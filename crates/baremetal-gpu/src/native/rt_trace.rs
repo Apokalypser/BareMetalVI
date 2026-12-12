@@ -27,6 +27,7 @@ pub(super) fn after(l: &MetalList) {
     }
     let Some((stages, _)) = crate::pipeline::native_stages(l.pipeline as This) else { return };
     let Some(hash) = stages.first().map(|(_, s)| s.hash.clone()) else { return };
+    super::rt_native::trace(l, &hash);
     let n = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let map = seen.get_or_insert_with(Default::default);

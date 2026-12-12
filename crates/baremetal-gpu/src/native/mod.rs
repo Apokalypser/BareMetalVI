@@ -54,6 +54,7 @@ pub(crate) mod ambient;
 pub(crate) mod bvh_copy_trace;
 #[cfg(target_os = "macos")]
 pub(crate) mod rt_trace;
+pub(crate) mod rt_native;
 #[cfg(target_os = "macos")]
 mod dispatch_how;
 #[cfg(target_os = "macos")]
