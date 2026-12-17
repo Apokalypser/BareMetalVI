@@ -291,7 +291,8 @@ pub(crate) fn record(l: &mut super::glue::MetalList) {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2000 == 0 {
         let (kept, built, triangles, top, top_built) = baremetal_metal::gfx::rt_build::counts();
-        tracing::info!(kept, built, triangles, top, top_built, "rt: structures");
+        let refits = baremetal_metal::gfx::rt_build::refits();
+        tracing::info!(kept, built, refits, triangles, top, top_built, "rt: structures");
     }
 }
 

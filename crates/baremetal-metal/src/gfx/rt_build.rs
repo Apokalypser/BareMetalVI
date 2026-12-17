@@ -171,11 +171,23 @@ struct Convert(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 unsafe impl Send for Convert {}
 static CONVERTER: Mutex<Option<Result<Convert, String>>> = Mutex::new(None);
 static BUILT: AtomicU64 = AtomicU64::new(0);
+static REFITTED: AtomicU64 = AtomicU64::new(0);
+/// Per bottom-level structure (console address): each geometry's index count when it was last
+/// fully built, and the refits since. A build with the same triangles refits it instead.
+static REFIT: Mutex<Option<HashMap<u64, (Vec<usize>, u32)>>> = Mutex::new(None);
+/// Refits in a row before a full build again: a refit keeps the tree of the old positions, which
+/// traces slower the more the geometry has moved since (the hits are exact either way).
+const REFITS_MAX: u32 = 30;
 static TRIANGLES: AtomicU64 = AtomicU64::new(0);
 
 /// The bottom-level structure built for the console structure at `at`, if any.
 pub fn structure_at(at: u64) -> Option<Structure> {
     KEPT.lock().ok()?.as_ref()?.0.get(&at).map(|k| k.0.clone())
+}
+
+/// Bottom-level refits made (builds with the triangles of the structure's last full build).
+pub fn refits() -> u64 {
+    REFITTED.load(Relaxed)
 }
 
 /// Structures kept, builds made, triangles built; top-level structures kept and built.
@@ -215,17 +227,27 @@ impl Metal {
             return Err("no triangles".into());
         }
         // One index buffer for the build: each geometry's triangles at its own offset.
-        // Copied a geometry at a time, not a byte at a time: dozens of builds a frame come through here.
-        let index = self.dev.newBufferWithLength_options(4 * total, MTLResourceOptions::StorageModeShared).ok_or("no index buffer")?;
-        let mut to = index.contents().as_ptr().cast::<u32>();
-        for g in &b.geometries {
-            // SAFETY: the buffer holds `total` indices, the sum of the geometries'; the target is
-            // little-endian, as the index type wants.
-            unsafe {
-                std::ptr::copy_nonoverlapping(g.indices.as_ptr(), to, g.indices.len());
-                to = to.add(g.indices.len());
+        let counts: Vec<usize> = b.geometries.iter().map(|g| g.indices.len()).collect();
+        // The title rebuilds most structures each frame from the same triangles (moved vertices):
+        // those are refitted in place, with the index buffer they were built from.
+        let reuse = self.refittable(b, &counts, total);
+        let index = match &reuse {
+            Some((_, index)) => index.clone(),
+            None => {
+                // Copied a geometry at a time, not a byte at a time: dozens of builds a frame come through here.
+                let index = self.dev.newBufferWithLength_options(4 * total, MTLResourceOptions::StorageModeShared).ok_or("no index buffer")?;
+                let mut to = index.contents().as_ptr().cast::<u32>();
+                for g in &b.geometries {
+                    // SAFETY: the buffer holds `total` indices, the sum of the geometries'; the target is
+                    // little-endian, as the index type wants.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(g.indices.as_ptr(), to, g.indices.len());
+                        to = to.add(g.indices.len());
+                    }
+                }
+                index
             }
-        }
+        };
         let mut descs = Vec::new();
         let mut at = 0usize;
         for g in &b.geometries {
@@ -248,8 +270,38 @@ impl Metal {
         }
         let desc = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
         desc.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&descs)));
+        desc.setUsage(MTLAccelerationStructureUsage::Refit);
         let sizes = self.dev.accelerationStructureSizesWithDescriptor(&desc);
         attach(cb)?;
+        if let Some((s, _)) = reuse {
+            let scratch = self
+                .dev
+                .newBufferWithLength_options(sizes.refitScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
+                .ok_or("no scratch")?;
+            let enc = cb.accelerationStructureCommandEncoder().ok_or("no encoder")?;
+            if let Some(o) = order {
+                o.wait_accel(&enc);
+            }
+            for g in &b.geometries {
+                enc.useResource_usage(ProtocolObject::from_ref(&*g.vertices.buf), MTLResourceUsage::Read);
+            }
+            // SAFETY: `s` was built from this descriptor's triangles with refit usage; the refit is in
+            // place and the scratch buffer has the size Metal asked for.
+            unsafe {
+                enc.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(&s, &desc, None, Some(&scratch), 0);
+            }
+            if let Some(o) = order {
+                o.update_accel(&enc);
+            }
+            enc.endEncoding();
+            REFITTED.fetch_add(1, Relaxed);
+            if let Ok(mut r) = REFIT.lock()
+                && let Some(e) = r.get_or_insert_with(HashMap::new).get_mut(&b.structure)
+            {
+                e.1 += 1;
+            }
+            return Ok(());
+        }
         let (s, _) = structure_for(&self.dev, &KEPT, b.structure, sizes.accelerationStructureSize)?;
         let scratch = self
             .dev
@@ -271,7 +323,34 @@ impl Metal {
         TRIANGLES.fetch_add(total as u64 / 3, Relaxed);
         let mut kept = KEPT.lock().map_err(|_| "poisoned")?;
         kept.get_or_insert_with(|| Kept(HashMap::new())).0.insert(b.structure, (s, index));
+        if let Ok(mut r) = REFIT.lock() {
+            r.get_or_insert_with(HashMap::new).insert(b.structure, (counts, 0));
+        }
         Ok(())
+    }
+
+    /// The structure kept for `b` and its index buffer, when `b` has the triangles it was last fully
+    /// built from (same geometries, same index counts and indices) and it has not been refitted
+    /// [`REFITS_MAX`] times since.
+    fn refittable(&self, b: &RtBuild<Rc<Buffer>>, counts: &[usize], total: usize) -> Option<(Structure, Retained<ProtocolObject<dyn MTLBuffer>>)> {
+        let fits = REFIT.lock().ok()?.as_ref()?.get(&b.structure).is_some_and(|(c, n)| c == counts && *n < REFITS_MAX);
+        if !fits {
+            return None;
+        }
+        let (s, index) = KEPT.lock().ok()?.as_ref()?.0.get(&b.structure).cloned()?;
+        if index.length() != 4 * total {
+            return None;
+        }
+        // SAFETY: the buffer is shared memory of `total` indices, written once before its build and only read since.
+        let old = unsafe { std::slice::from_raw_parts(index.contents().as_ptr().cast::<u32>(), total) };
+        let mut at = 0;
+        for g in &b.geometries {
+            if old[at..at + g.indices.len()] != g.indices[..] {
+                return None;
+            }
+            at += g.indices.len();
+        }
+        Some((s, index))
     }
 }
 
