@@ -215,16 +215,17 @@ impl Metal {
             return Err("no triangles".into());
         }
         // One index buffer for the build: each geometry's triangles at its own offset.
-        let bytes: Vec<u8> = b.geometries.iter().flat_map(|g| g.indices.iter().flat_map(|i| i.to_le_bytes())).collect();
-        // SAFETY: `bytes` outlives the call, which copies it.
-        let index = unsafe {
-            self.dev.newBufferWithBytes_length_options(
-                std::ptr::NonNull::new(bytes.as_ptr().cast_mut().cast()).ok_or("no bytes")?,
-                bytes.len(),
-                MTLResourceOptions::StorageModeShared,
-            )
+        // Copied a geometry at a time, not a byte at a time: dozens of builds a frame come through here.
+        let index = self.dev.newBufferWithLength_options(4 * total, MTLResourceOptions::StorageModeShared).ok_or("no index buffer")?;
+        let mut to = index.contents().as_ptr().cast::<u32>();
+        for g in &b.geometries {
+            // SAFETY: the buffer holds `total` indices, the sum of the geometries'; the target is
+            // little-endian, as the index type wants.
+            unsafe {
+                std::ptr::copy_nonoverlapping(g.indices.as_ptr(), to, g.indices.len());
+                to = to.add(g.indices.len());
+            }
         }
-        .ok_or("no index buffer")?;
         let mut descs = Vec::new();
         let mut at = 0usize;
         for g in &b.geometries {
