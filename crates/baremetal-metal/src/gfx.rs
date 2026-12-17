@@ -3416,6 +3416,7 @@ impl GraphicsBackend for Metal {
             ops.iter()
                 .filter_map(|op| match op {
                     BlitOp::Fill { dst, len, value } => Some(BlitOp::Fill { dst: *dst, len: *len, value: *value }),
+                    BlitOp::Timestamp { dst, cpu } => Some(BlitOp::Timestamp { dst: *dst, cpu: *cpu }),
                     _ => None,
                 })
                 .collect()
@@ -4451,9 +4452,7 @@ impl Owed {
                     // shortcut: copies are not replayed (one may have partly run and its source
                     // may have changed since), when a title needs a failed copy's data upgrade
                     // to a replay that checks the source is unchanged.
-                    if let BlitOp::Fill { dst, len, value } = op {
-                        fills.push((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value));
-                    }
+                    fills.extend(cpu_fills(op));
                 }
             }
         }
@@ -4478,15 +4477,7 @@ impl Owed {
         refund: Vec<BlitOp<'_, Metal>>,
         events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     ) {
-        let fills = refund
-            .iter()
-            .filter_map(|op| match op {
-                BlitOp::Fill { dst, len, value } => {
-                    Some((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let fills = refund.iter().flat_map(cpu_fills).collect::<Vec<_>>();
         if fills.is_empty() && events.is_empty() {
             return;
         }
@@ -5162,6 +5153,7 @@ impl Metal {
     ) -> Result<(), String> {
         let nonzero = |op: &BlitOp<'_, Metal>| match op {
             BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
+            BlitOp::Timestamp { .. } => true,
             BlitOp::CopyTexture { size, .. } => !size.contains(&0),
             BlitOp::CopyBufferToTexture { len, size, .. }
             | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
@@ -5169,6 +5161,9 @@ impl Metal {
         };
         if !ops.iter().any(nonzero) {
             return Ok(());
+        }
+        if let [BlitOp::Timestamp { dst, cpu }] = ops {
+            return self.encode_timestamp(cb, *dst, *cpu, order);
         }
         #[cfg(test)]
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
@@ -5225,6 +5220,7 @@ fn encode_blit_core(
 ) -> Result<(), String> {
     let nonzero = |op: &BlitOp<'_, Metal>| match op {
         BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
+        BlitOp::Timestamp { .. } => true,
         BlitOp::CopyTexture { size, .. } => !size.contains(&0),
         BlitOp::CopyBufferToTexture { len, size, .. }
         | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
@@ -5339,6 +5335,12 @@ fn encode_blit_core(
                         *len,
                     )
                 };
+            }
+            BlitOp::Timestamp { dst, cpu } => {
+                // Among other ops (a refused pass's re-encoded fills): the CPU word.
+                for (i, b) in cpu.to_le_bytes().into_iter().enumerate() {
+                    e.fillBuffer_range_value(&dst.0.buf, NSRange::new(off(dst.0, dst.1) + i, 1), b);
+                }
             }
             BlitOp::Fill { dst, len, value } => {
                 let o = off(dst.0, dst.1);
@@ -5584,6 +5586,84 @@ fn encode_blit_core(
 }
 
 impl Metal {
+}
+
+impl Metal {
+    /// A title's timestamp write alone in its pass: the CPU word `cpu`, then, once the command
+    /// buffer is done, the GPU clock (ns) at the end of the pass, which is ordered after the work
+    /// before it. A reader between the GPU's fence signal and the completion handler sees the CPU
+    /// word, as without the clock.
+    /// shortcut: the GPU word lands after the fence signal, use Metal 4 counter heaps resolved on the GPU when a title reads its timestamps at once.
+    fn encode_timestamp(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dst: (&Buffer, *const u8),
+        cpu: u64,
+        order: Ordering<'_>,
+    ) -> Result<(), String> {
+        let at = dst.1 as usize - dst.0.base as usize;
+        let clock = self.clock.get_or_init(|| crate::pass_timing::Clock::new(&self.dev));
+        let Some(clock) = clock else {
+            let fills: Vec<_> = cpu
+                .to_le_bytes()
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| BlitOp::Fill { dst: (dst.0, dst.1.wrapping_add(i)), len: 1, value })
+                .collect();
+            return self.encode_blit(cb, &fills, order);
+        };
+        let (i, d) = clock.blit();
+        let e = Encoding(cb.blitCommandEncoderWithDescriptor(&d).ok_or("no timestamp encoder")?);
+        if let Some(o) = order {
+            o.barrier();
+            o.wait_blit(&e);
+        }
+        for (n, b) in cpu.to_le_bytes().into_iter().enumerate() {
+            e.fillBuffer_range_value(&dst.0.buf, NSRange::new(at + n, 1), b);
+        }
+        if let Some(o) = order {
+            o.update_blit(&e);
+            o.barrier();
+        }
+        e.end();
+        let (samples, buf) = (clock.buf.clone(), dst.0.buf.clone());
+        let land = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the live command buffer.
+            if unsafe { done.as_ref() }.error().is_some() {
+                return;
+            }
+            // SAFETY: sample `i` is inside the buffer, taken by the completed command buffer.
+            let Some(data) = (unsafe { samples.resolveCounterRange(NSRange::new(i, 1)) }) else { return };
+            let mut word = [0u8; 8];
+            if data.len() < 8 {
+                return;
+            }
+            // SAFETY: `word` takes the 8 bytes, checked present.
+            unsafe { data.getBytes_length(NonNull::from(&mut word).cast(), 8) };
+            let gpu = u64::from_le_bytes(word);
+            if gpu != 0 && gpu != MTLCounterErrorValue {
+                // SAFETY: `at..at + 8` lies inside the buffer (the host resolved 8 bytes there);
+                // unified memory, which the title reads after the GPU wrote it.
+                unsafe { buf.contents().as_ptr().cast::<u8>().add(at).cast::<u64>().write_unaligned(gpu) };
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { cb.addCompletedHandler(&*land as *const _ as *mut _) };
+        Ok(())
+    }
+}
+
+/// The byte fills that pay `op` on the CPU (buffer, offset, length, byte): a fill's own, or a
+/// timestamp's CPU word byte by byte.
+fn cpu_fills(op: &BlitOp<'_, Metal>) -> Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)> {
+    let at = |dst: &(&Buffer, *const u8)| (dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize);
+    match op {
+        BlitOp::Fill { dst, len, value } => vec![(at(dst).0, at(dst).1, *len, *value)],
+        BlitOp::Timestamp { dst, cpu } => {
+            cpu.to_le_bytes().iter().enumerate().map(|(i, b)| (at(dst).0, at(dst).1 + i, 1, *b)).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Words of the `BAREMETAL_TRACE_GATE` buffer: groups, pipeline and the three record words of the
@@ -7844,6 +7924,44 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 2)] }).unwrap();
         assert_eq!(m.command_buffers() - before, 1);
         assert!(m.wait(&fence, 2, 5000));
+    }
+
+    #[test]
+    fn a_timestamp_is_the_gpu_clock_after_the_work_before_it() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let _ = m.clock.set(crate::pass_timing::Clock::make(&m.dev));
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let uptime = || {
+            unsafe extern "C" {
+                fn clock_gettime_nsec_np(clock: u32) -> u64;
+            }
+            // SAFETY: CLOCK_UPTIME_RAW (8) is a valid clock id.
+            unsafe { clock_gettime_nsec_np(8) }
+        };
+        let passes = [
+            Pass::Blit(vec![BlitOp::Timestamp { dst: (&buf, at(0)), cpu: 1 }]),
+            Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(64)), len: 4096, value: 3 }]),
+            Pass::Blit(vec![BlitOp::Timestamp { dst: (&buf, at(8)), cpu: 2 }]),
+        ];
+        let before = uptime();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] }).unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        // SAFETY: inside the region; the GPU is done with it.
+        let word = |o: usize| unsafe { region.ptr.add(o).cast::<u64>().read_volatile() };
+        // The GPU words land in the completion handlers, after the fence.
+        let start = std::time::Instant::now();
+        while (word(0) == 1 || word(8) == 2) && start.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        let after = uptime();
+        let (a, b) = (word(0), word(8));
+        assert!(before <= a && a <= b && b <= after, "{before} <= {a} <= {b} <= {after}");
     }
 
     /// A piece of a split submission that cannot start (the queue gives no command buffer) loses

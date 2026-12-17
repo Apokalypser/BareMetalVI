@@ -619,6 +619,9 @@ impl Lower<'_> {
             ]
         };
         let [a, b, cc] = p.map(|v| sheared(self, v));
+        // `p.x q.y - p.y q.x`: a front face has a positive denominator. The opposite sign made the
+        // probe tracer (3592426e) count front faces as back faces: the cell's light sagged every
+        // ~20 frames. (The shadow tracer it was flipped for now runs as a native walk.)
         let edge = |l: &mut Self, p: [V; 3], q: [V; 3]| {
             let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
             let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);

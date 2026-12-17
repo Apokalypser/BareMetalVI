@@ -90,6 +90,8 @@ pub struct Metal {
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
     pub(crate) samples: std::cell::RefCell<Option<crate::pass_timing::Samples>>,
+    /// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): the GPU clock for title timestamps, made at first use.
+    pub(crate) clock: std::cell::OnceCell<Option<crate::pass_timing::Clock>>,
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
@@ -724,6 +726,7 @@ impl Metal {
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
+            clock: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate,

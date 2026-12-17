@@ -8672,6 +8672,11 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
     with_plain_list(this, |l| l.list.write_value(address, value, bytes)).is_some()
 }
 
+/// A bottom-of-pipe GPU timestamp write (`BAREMETAL_GPU_TIMESTAMPS`, on unless `0`).
+pub(crate) fn write_timestamp(this: This, address: u64) -> bool {
+    with_plain_list(this, |l| l.list.write_timestamp(address)).is_some()
+}
+
 /// A wait for a memory value, recorded at the current position of the list.
 pub(crate) fn wait_value(this: This, w: Wait) {
     if env_set!("BAREMETAL_TRACE_WRITES") {

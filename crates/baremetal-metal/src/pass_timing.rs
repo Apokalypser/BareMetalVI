@@ -176,6 +176,76 @@ impl PassTiming {
     }
 }
 
+/// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): the GPU clock for a title's timestamp writes, sampled
+/// at the end of a blit pass and resolved on the CPU when its command buffer completes
+/// (`Metal::encode_timestamp`; a blit pass's `resolveCounters` writes only zeros on Apple GPUs).
+/// Samples go round a ring; a sample is resolved long before the ring comes back.
+pub(crate) struct Clock {
+    pub(crate) buf: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
+    next: std::cell::Cell<usize>,
+}
+
+const CLOCK_SAMPLES: usize = 4096;
+
+impl Clock {
+    /// The clock if the switch is on and the GPU can sample timestamps at stage boundaries.
+    pub(crate) fn new(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Clock> {
+        if !crate::gpu_timestamps_on() {
+            return None;
+        }
+        Self::make(dev)
+    }
+
+    /// [`Self::new`] whatever the switch says.
+    pub(crate) fn make(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Clock> {
+        let made = (|| {
+            if !dev.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
+                return Err("no counter sampling at stage boundaries".to_string());
+            }
+            // SAFETY: a static string of the framework.
+            let wanted = unsafe { MTLCommonCounterSetTimestamp }.to_string();
+            let sets = dev.counterSets().ok_or("no counter sets")?;
+            let set = (0..sets.count())
+                .map(|i| sets.objectAtIndex(i))
+                .find(|s| s.name().to_string() == wanted)
+                .ok_or("no timestamp counter set")?;
+            let d = MTLCounterSampleBufferDescriptor::new();
+            d.setCounterSet(Some(&set));
+            d.setStorageMode(MTLStorageMode::Shared);
+            // SAFETY: Metal checks the count against its own limit.
+            unsafe { d.setSampleCount(CLOCK_SAMPLES) };
+            let buf = dev.newCounterSampleBufferWithDescriptor_error(&d).map_err(|e| e.localizedDescription().to_string())?;
+            Ok::<_, String>(Clock { buf, next: std::cell::Cell::new(0) })
+        })();
+        match made {
+            Ok(c) => {
+                tracing::info!("GPU timestamps: on (BAREMETAL_GPU_TIMESTAMPS)");
+                Some(c)
+            }
+            Err(e) => {
+                tracing::warn!("GPU timestamps: off, {e}; timestamps are the CPU clock when recorded");
+                None
+            }
+        }
+    }
+
+    /// The sample index of the next timestamp and a blit pass descriptor that takes it at its end.
+    pub(crate) fn blit(&self) -> (usize, Retained<MTLBlitPassDescriptor>) {
+        // A start sample too: without one Apple GPUs take only the first end sample of a buffer.
+        let i = self.next.get();
+        self.next.set((i + 2) % CLOCK_SAMPLES);
+        let d = MTLBlitPassDescriptor::blitPassDescriptor();
+        // SAFETY: index 0 of the attachment array always exists; `i + 1` is inside the buffer.
+        unsafe {
+            let s = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            s.setSampleBuffer(Some(&self.buf));
+            s.setStartOfEncoderSampleIndex(i + 1);
+            s.setEndOfEncoderSampleIndex(i);
+        }
+        (i, d)
+    }
+}
+
 /// The samples of one command buffer's passes, in order.
 pub(crate) struct Samples {
     buf: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,

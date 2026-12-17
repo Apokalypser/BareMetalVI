@@ -932,6 +932,12 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         len: usize,
         value: u8,
     },
+    /// The GPU clock in nanoseconds when the work before it is done, 8 bytes at `dst`; `cpu`
+    /// is the CPU clock's word for a backend that cannot sample it there.
+    Timestamp {
+        dst: (&'a B::Buffer, *const u8),
+        cpu: u64,
+    },
     CopyTexture {
         src: &'a B::Texture,
         src_mip: usize,

@@ -1898,6 +1898,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut paid = 0usize;
         let trailing = super::value_writes::materialize_value_writes(lists);
         for c in lists.iter().flat_map(|l| &l.cmds).chain(&trailing) {
+            if let Cmd::Timestamp { dst } = c {
+                match self.resolve_or_alias(*dst, 8) {
+                    Ok((_, ptr)) => {
+                        crate::queue::Written::GpuTimestamp.write(ptr.cast_mut(), 8);
+                        paid += 1;
+                    }
+                    Err(e) => lost_fill(c, &e),
+                }
+                continue;
+            }
             let Cmd::Fill { dst, len, value } = c else { continue };
             match self.resolve_or_alias(*dst, *len as u64) {
                 Ok((_, ptr)) => {
@@ -6852,7 +6862,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::RtBuild { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Timestamp { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -6975,7 +6985,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::RtBuild { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Timestamp { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -7393,6 +7403,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 blit_slab.push(self.resolve_or_alias(*src, *len as u64)?);
                 blit_slab.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
+            Cmd::Timestamp { dst } => blit_slab.push(self.resolve_or_alias(*dst, 8)?),
             Cmd::Fill { dst, len, .. } => {
                 let r = self.resolve_or_alias(*dst, *len as u64)?;
                 if self.backend.traces_fills() {
@@ -7676,6 +7687,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Draw { .. } => "draw",
                             Cmd::Copy { .. } => "copy",
                             Cmd::Fill { .. } => "fill",
+                            Cmd::Timestamp { .. } => "timestamp",
                             Cmd::CopyTexture { .. } => "texture copy",
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
@@ -7762,7 +7774,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     | Cmd::Fill { .. }
                     | Cmd::CopyTexture { .. }
                     | Cmd::CopyBufferToTexture { .. }
-                    | Cmd::CopyTextureToBuffer { .. } => Group::Blit(i, j),
+                    | Cmd::CopyTextureToBuffer { .. }
+                | Cmd::Timestamp { .. } => Group::Blit(i, j),
                     Cmd::Draw { .. } => Group::Render(i, j),
                     Cmd::Clear { .. } => {
                         j = i + 1;
@@ -8025,6 +8038,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     src: (&*p[0].0, p[0].1),
                                     dst: (&*p[1].0, p[1].1),
                                     len: *len,
+                                }
+                            }
+                            Cmd::Timestamp { .. } => {
+                                let p = &prep_blit[preps[slots[k].prep].blit.0];
+                                BlitOp::Timestamp {
+                                    dst: (&*p.0, p.1),
+                                    cpu: crate::queue::Written::GpuTimestamp.value(),
                                 }
                             }
                             Cmd::Fill { len, value, .. } => {
@@ -8345,6 +8365,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for cmd in &cmds[*a..*b] {
                     if let Cmd::Fill { dst, len, value } = cmd {
                         fills.push((*dst, *len, *value));
+                    }
+                    // Held on the CPU: the CPU clock's word, byte by byte.
+                    if let Cmd::Timestamp { dst } = cmd {
+                        let word = crate::queue::Written::GpuTimestamp.value().to_le_bytes();
+                        fills.extend((0..8u64).map(|i| (dst + i, 1, word[i as usize])));
                     }
                 }
             }

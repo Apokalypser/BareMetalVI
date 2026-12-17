@@ -1616,7 +1616,15 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     #[cfg(target_os = "macos")]
-    // shortcut: native timestamps are sampled while recording, use calibrated Metal counter samples for GPU completion timing.
+    if matches!(what, Written::GpuTimestamp)
+        && bytes == 8
+        && crate::queue::gpu_timestamps()
+        && crate::native::glue::write_timestamp(this, address)
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    // shortcut: with BAREMETAL_GPU_TIMESTAMPS=0 timestamps are sampled while recording; on, the GPU clock is sampled.
     if crate::native::glue::write_value(this, address, what.value(), bytes) {
         return;
     }

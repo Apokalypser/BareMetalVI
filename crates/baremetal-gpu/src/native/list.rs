@@ -2213,10 +2213,17 @@ fn scan_dxil_info(
                             // or-ed with a constant below `1 << k` (#230).
                             let mut terms = vec![offset];
                             let (mut base, mut byte_offset, mut stride) = (None, 0u32, 0u32);
-                            let lane = |v: u32| -> Option<u32> {
+                            let shl = |v: u32| -> Option<u32> {
                                 let Node::Shl(x, k) = node_of(v)? else { return None };
                                 let k = constant(k)?;
                                 (constant(x).is_none() && (2..=8).contains(&k)).then_some(1 << k)
+                            };
+                            // A slot term the paths into a block compute alike (`slot << k` in each).
+                            let lane = |v: u32| -> Option<u32> {
+                                let Node::Phi(start, len) = node_of(v)? else { return shl(v) };
+                                let mut args = phi_args.iter().skip(start as usize).take(usize::from(len));
+                                let first = shl(*args.next()?)?;
+                                args.all(|&a| shl(a) == Some(first)).then_some(first)
                             };
                             for _ in 0..32 {
                                 let Some(t) = terms.pop() else { break };
@@ -2479,6 +2486,11 @@ pub enum Cmd<B: GraphicsBackend> {
         len: usize,
         value: u8,
     },
+    /// `BAREMETAL_GPU_TIMESTAMPS` (on unless `0`): the GPU clock written to 8 bytes at `dst` when
+    /// the work before it is done ([`crate::queue::Written::GpuTimestamp`]).
+    Timestamp {
+        dst: u64,
+    },
     CopyTexture {
         src: Rc<B::Texture>,
         src_mip: usize,
@@ -2612,6 +2624,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 len: *len,
                 value: *value,
             },
+            Cmd::Timestamp { dst } => Cmd::Timestamp { dst: *dst },
             Cmd::CopyTexture {
                 src,
                 src_mip,
@@ -3193,6 +3206,11 @@ impl<B: GraphicsBackend> NativeList<B> {
             value_writes: self.value_writes.clone(),
             ..NativeList::default()
         }
+    }
+
+    /// A GPU timestamp written to 8 bytes at `at` ([`Cmd::Timestamp`]).
+    pub fn write_timestamp(&mut self, at: u64) {
+        self.cmds.push(Cmd::Timestamp { dst: at });
     }
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
