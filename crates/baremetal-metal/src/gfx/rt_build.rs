@@ -278,7 +278,7 @@ impl Metal {
                 .dev
                 .newBufferWithLength_options(sizes.refitScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
                 .ok_or("no scratch")?;
-            let enc = cb.accelerationStructureCommandEncoder().ok_or("no encoder")?;
+            let enc = self.accel_encoder(cb, "refit")?;
             if let Some(o) = order {
                 o.wait_accel(&enc);
             }
@@ -307,7 +307,7 @@ impl Metal {
             .dev
             .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
             .ok_or("no scratch")?;
-        let enc = cb.accelerationStructureCommandEncoder().ok_or("no encoder")?;
+        let enc = self.accel_encoder(cb, "build")?;
         if let Some(o) = order {
             o.wait_accel(&enc);
         }
@@ -355,6 +355,20 @@ impl Metal {
 }
 
 impl Metal {
+    /// An acceleration structure encoder on `cb`, its pass sampled when pass timing is on.
+    fn accel_encoder(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        what: &str,
+    ) -> Result<Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>, String> {
+        let timed = self.samples.borrow_mut().as_mut().and_then(|s| s.accel(crate::pass_timing::key("accel", what, 1, &[])));
+        match timed {
+            Some(d) => Some(cb.accelerationStructureCommandEncoderWithDescriptor(&d)),
+            None => cb.accelerationStructureCommandEncoder(),
+        }
+        .ok_or_else(|| "no encoder".to_string())
+    }
+
     fn converter(&self) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let mut c = CONVERTER.lock().map_err(|_| "poisoned")?;
         let c = c.get_or_insert_with(|| {
@@ -440,7 +454,7 @@ impl Metal {
             .dev
             .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
             .ok_or("no scratch")?;
-        let enc = cb.accelerationStructureCommandEncoder().ok_or("no encoder")?;
+        let enc = self.accel_encoder(cb, "tlas")?;
         enc.waitForFence(&local);
         if let Some(o) = order {
             o.wait_accel(&enc);

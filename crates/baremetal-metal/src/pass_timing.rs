@@ -283,6 +283,20 @@ impl Samples {
         Some(d)
     }
 
+    /// An acceleration structure pass descriptor that samples the next pass.
+    pub(crate) fn accel(&mut self, key: Key) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
+        let (a, b) = self.next(key)?;
+        let d = MTLAccelerationStructurePassDescriptor::accelerationStructurePassDescriptor();
+        // SAFETY: as for `compute`.
+        unsafe {
+            let s = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            s.setSampleBuffer(Some(&self.buf));
+            s.setStartOfEncoderSampleIndex(a);
+            s.setEndOfEncoderSampleIndex(b);
+        }
+        Some(d)
+    }
+
     /// A blit pass descriptor that samples the next pass.
     pub(crate) fn blit(&mut self, key: Key) -> Option<Retained<MTLBlitPassDescriptor>> {
         let (a, b) = self.next(key)?;
