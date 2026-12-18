@@ -205,7 +205,46 @@ impl Metal {
         b: &RtBuild<Rc<Buffer>>,
         order: Option<&Order<'_>>,
     ) {
-        if let Err(e) = self.try_rt_build(cb, b, order) {
+        self.encode_rt_build_into(cb, b, order, None);
+    }
+
+    /// Encodes the bottom-level builds `bs` into one encoder on `cb` (no encoder open on it),
+    /// ordered after the passes before: an encoder of its own costs a build 150-190 µs of GPU time
+    /// whatever its size, and builds of distinct structures may run side by side in one. No two of
+    /// `bs` build the same structure.
+    pub(super) fn encode_rt_builds(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        bs: &[&RtBuild<Rc<Buffer>>],
+        order: Option<&Order<'_>>,
+    ) {
+        if let [b] = bs {
+            return self.encode_rt_build(cb, b, order);
+        }
+        let enc = match attach(cb).and_then(|()| self.accel_encoder(cb, "group")) {
+            Ok(e) => e,
+            Err(e) => return tracing::warn!(error = %e, "rt: structure builds were left out"),
+        };
+        if let Some(o) = order {
+            o.wait_accel(&enc);
+        }
+        for b in bs {
+            self.encode_rt_build_into(cb, b, order, Some(&enc));
+        }
+        if let Some(o) = order {
+            o.update_accel(&enc);
+        }
+        enc.endEncoding();
+    }
+
+    fn encode_rt_build_into(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        b: &RtBuild<Rc<Buffer>>,
+        order: Option<&Order<'_>>,
+        shared: Option<&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>,
+    ) {
+        if let Err(e) = self.try_rt_build(cb, b, order, shared) {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 8 {
                 tracing::warn!(structure = format_args!("{:#x}", b.structure), error = %e, "rt: a structure build was left out");
@@ -218,6 +257,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         b: &RtBuild<Rc<Buffer>>,
         order: Option<&Order<'_>>,
+        shared: Option<&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>,
     ) -> Result<(), String> {
         if let Some((records, at, count)) = &b.instances {
             return self.try_tlas_build(cb, b.structure, records, *at, *count, order);
@@ -278,9 +318,11 @@ impl Metal {
                 .dev
                 .newBufferWithLength_options(sizes.refitScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
                 .ok_or("no scratch")?;
-            let enc = self.accel_encoder(cb, "refit")?;
-            if let Some(o) = order {
-                o.wait_accel(&enc);
+            // In `shared`, the group's encoder is ordered instead.
+            let own = if shared.is_some() { None } else { Some(self.accel_encoder(cb, "refit")?) };
+            let enc = shared.or(own.as_deref()).ok_or("no encoder")?;
+            if let (Some(o), Some(_)) = (order, &own) {
+                o.wait_accel(enc);
             }
             for g in &b.geometries {
                 enc.useResource_usage(ProtocolObject::from_ref(&*g.vertices.buf), MTLResourceUsage::Read);
@@ -290,10 +332,12 @@ impl Metal {
             unsafe {
                 enc.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(&s, &desc, None, Some(&scratch), 0);
             }
-            if let Some(o) = order {
-                o.update_accel(&enc);
+            if let (Some(o), Some(_)) = (order, &own) {
+                o.update_accel(enc);
             }
-            enc.endEncoding();
+            if own.is_some() {
+                enc.endEncoding();
+            }
             REFITTED.fetch_add(1, Relaxed);
             if let Ok(mut r) = REFIT.lock()
                 && let Some(e) = r.get_or_insert_with(HashMap::new).get_mut(&b.structure)
@@ -307,18 +351,22 @@ impl Metal {
             .dev
             .newBufferWithLength_options(sizes.buildScratchBufferSize.max(16), MTLResourceOptions::StorageModePrivate)
             .ok_or("no scratch")?;
-        let enc = self.accel_encoder(cb, "build")?;
-        if let Some(o) = order {
-            o.wait_accel(&enc);
+        // In `shared`, the group's encoder is ordered instead.
+        let own = if shared.is_some() { None } else { Some(self.accel_encoder(cb, "build")?) };
+        let enc = shared.or(own.as_deref()).ok_or("no encoder")?;
+        if let (Some(o), Some(_)) = (order, &own) {
+            o.wait_accel(enc);
         }
         for g in &b.geometries {
             enc.useResource_usage(ProtocolObject::from_ref(&*g.vertices.buf), MTLResourceUsage::Read);
         }
         enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&s, &desc, &scratch, 0);
-        if let Some(o) = order {
-            o.update_accel(&enc);
+        if let (Some(o), Some(_)) = (order, &own) {
+            o.update_accel(enc);
         }
-        enc.endEncoding();
+        if own.is_some() {
+            enc.endEncoding();
+        }
         BUILT.fetch_add(1, Relaxed);
         TRIANGLES.fetch_add(total as u64 / 3, Relaxed);
         let mut kept = KEPT.lock().map_err(|_| "poisoned")?;

@@ -3442,8 +3442,42 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        // Bottom-level builds wait for the next top-level build (or the submission's end), to go
+        // there in one encoder (`encode_rt_builds`). Each reads only the vertices it names, and
+        // in the house scene none of 21 924 builds read vertices that another structure's build
+        // before the same top-level build had read. BAREMETAL_RT_DEFER_BLAS=0: one encoder each.
+        static DEFER_BLAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let defer_blas = *DEFER_BLAS.get_or_init(|| std::env::var("BAREMETAL_RT_DEFER_BLAS").as_deref() != Ok("0"));
+        let mut deferred: Vec<&baremetal_backend::resources::RtBuild<Rc<Buffer>>> = Vec::new();
         for (n, pass) in work.passes.iter().enumerate() {
-            compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            if let Pass::RtBuild(b) = pass
+                && defer_blas
+                && pieces.is_none()
+            {
+                if b.instances.is_none() {
+                    // A structure built twice before its top-level build: the group so far goes
+                    // first, so the second build follows the first on the GPU.
+                    if deferred.iter().any(|d| d.structure == b.structure) {
+                        self.encode_rt_builds(&cb, &deferred, order);
+                        deferred.clear();
+                        if let Some(order) = order {
+                            order.barrier();
+                        }
+                    }
+                    deferred.push(b);
+                    continue;
+                }
+                compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+                if !deferred.is_empty() {
+                    self.encode_rt_builds(&cb, &deferred, order);
+                    deferred.clear();
+                    if let Some(order) = order {
+                        order.barrier();
+                    }
+                }
+            } else {
+                compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            }
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -3578,6 +3612,16 @@ impl GraphicsBackend for Metal {
                     let piece = format!("{label} piece {}", piece + 1);
                     cb.setLabel(Some(&objc2_foundation::NSString::from_str(&piece)));
                 }
+            }
+        }
+        // Bottom-level builds no top-level build followed in this submission.
+        if !deferred.is_empty() {
+            if let Some(order) = order {
+                order.barrier();
+            }
+            self.encode_rt_builds(&cb, &deferred, order);
+            if let Some(order) = order {
+                order.barrier();
             }
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
