@@ -249,7 +249,7 @@ mod tests {
             (&ENSURE_MEMO, "1"), (&BAKE_HELD_ONCE, "1"), (&QUICK_RUN, "1"),
             (&ENTRIES_PAGE_LIVE, "1"), (&NOTE_WRITTEN_MEMO, "1"), (&FAST_HASH, "1"),
             (&NAMES_ONCE_A_FRAME, "1"), (&TEXTURE_BACK, "water"), (&UNORDERED_NOW_KB, "1024"),
-            (&SHADER_OPT, "1024"),
+            (&SHADER_OPT, "1728"),
         ];
         for (s, on) in valued {
             assert_eq!((s.rule, s.default), (Rule::Value, on), "{}", s.name);

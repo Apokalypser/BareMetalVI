@@ -1,4 +1,4 @@
-//! `BAREMETAL_SHADER_OPT`: exact translator speed-ups, off by default (an experiment and a
+//! `BAREMETAL_SHADER_OPT`: exact translator speed-ups, all on by default (1728; an experiment and a
 //! translation switch, so part of the shader cache key). A bitmask, decimal or `0x` hex:
 //!
 //! - **64, wide loads** (64bitMango `759c4d6b`, carried by the Halfwave fork line,
