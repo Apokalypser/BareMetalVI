@@ -3733,20 +3733,9 @@ impl<'a> Lower<'a> {
                 self.s.inputs.len() - 1
             }
         };
-        let loaded = self.load_input(id, col);
-        // Hardware `POS_W_FLOAT` (`SPI_PS_INPUT_ADDR` bit 11) holds `1 / W` (console shaders
-        // invert it with `v_rcp_f32` to obtain HLSL `SV_Position.w`), whereas DXIL `SV_Position.w`
-        // is `W`.
-        if kind == 3 && col == 3
-            && let Val::I32(w_bits) = loaded
-        {
-            let (entry, i32t, f32t) = (self.s.entry, self.s.t.i32, self.s.t.f32);
-            let w = self.s.m.cast(entry, Cast::Bitcast, w_bits, f32t);
-            let one = self.s.m.f32(1.0f32.to_bits());
-            let rcp_w = self.s.m.bin(entry, Bin::SDiv, one, w);
-            return Val::I32(self.s.m.cast(entry, Cast::Bitcast, rcp_w, i32t));
-        }
-        loaded
+        // `POS_W_FLOAT` (`SPI_PS_INPUT_ADDR` bit 11) is `W`, as DXIL's `SV_Position.w`: the title's
+        // pixel programs use it as the view distance, also where they divide by it (`|z - w| / w`, #1175).
+        self.load_input(id, col)
     }
 
     /// A component of a compute thread or group id, read in the entry block.
