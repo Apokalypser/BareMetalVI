@@ -31,7 +31,7 @@ use super::super::memory::PoolTable;
 use super::{DEPTH_STENCIL, RENDER_TARGET, TextureInfo, Title, UNORDERED_ACCESS, is_placed_key, switch, unmapped_leading_mips};
 
 #[cfg(target_os = "macos")]
-use baremetal_metal::{frame_time::{Metric, count}, gfx::{Why, because}};
+use baremetal_metal::{frame_time::{Metric, count, lap}, gfx::{Why, because}};
 
 pub(in crate::native) fn on() -> bool {
     switch::on(switch::SHOWN_LEVELS)
@@ -118,7 +118,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.note_placed_size(address, info.size as u64);
         if !known {
             count(Metric::ShownUnseen, 1);
+            lap(Metric::PlacedTables);
             self.texture_created(key, info);
+            lap(Metric::PlacedMade);
         }
     }
 
@@ -142,7 +144,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Makes what entries asked for since the last sync, which loads it: textures not made yet, and
     /// textures with finer levels.
     pub(super) fn grow_shown(&mut self) {
+        #[cfg(target_os = "macos")]
+        let _grow = baremetal_metal::frame_time::stream_timer(Metric::StreamGrow);
         for (key, first) in self.host.take_finer() {
+            if !is_placed_key(key) {
+                if self.pending.contains_key(&key) && self.realize(key) {
+                    #[cfg(target_os = "macos")]
+                    count(Metric::PendingNamed, 1);
+                }
+                continue;
+            }
             if let Some(info) = self.pending.get(&key).cloned() {
                 self.seen(info.memory as u64, key);
                 if !self.alias_placed(info.memory as u64, key, &info) {
@@ -156,6 +167,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let mut info = t.info.clone();
             info.cut_to(first as usize);
             let dropped = unmapped_leading_mips(&info, &self.host.memory());
+            #[cfg(target_os = "macos")]
+            let _remake = super::late_batch::timer(Metric::GrownRemakeTime);
             if self.remake(owner, first as usize, dropped) {
                 self.grown.insert(owner);
                 #[cfg(target_os = "macos")]
@@ -167,6 +180,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The entries of textures made with finer levels show them from now on, if they are loaded.
     /// Returns how many asks there are: those after them come from the work about to be encoded.
     pub(in crate::native) fn show_grown(&mut self) -> usize {
+        #[cfg(target_os = "macos")]
+        self.show_filled();
         let mut loaded = Vec::new();
         for owner in std::mem::take(&mut self.grown) {
             if self.textures.get(&owner).is_some_and(|t| t.last.is_none() && !t.kept_from_memory()) || self.reads_empty(owner) {
@@ -178,6 +193,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let (slots, _why) = (self.make_grown_resident(&loaded), because(Why::Grown));
         for owner in loaded {
+            #[cfg(target_os = "macos")]
+            let _mirror = super::late_batch::timer(Metric::GrownMirrorTime);
             self.show_texture(owner);
         }
         #[cfg(target_os = "macos")]
@@ -344,6 +361,26 @@ mod tests {
         assert_eq!(f.title.uploads_of(key), 1, "read again, with its level 0");
         f.title.texture_released(object);
         f.title.host.release_resource(object);
+    }
+
+    /// A view makes the texture of its object. One that waits still, though an entry names it, is made at the
+    /// next sync, and the entry shows it then.
+    #[test]
+    fn an_object_left_waiting_is_made_once_an_entry_names_it() {
+        let mut f = CoveredCopies::new();
+        let (_, _, info) = f.placed(0, 64, 1);
+        let object = 0x1000;
+        f.title.texture_created(object, info);
+        for on in [false, true] {
+            let _switch = if on { switch::force(switch::CREATIONS_FIRST) } else { switch::force_off(switch::CREATIONS_FIRST) };
+            assert!(!f.show_from(object, 0, 1).shows_texture(object));
+            f.title.sync_dirty();
+            assert_eq!((f.title.host.knows(object), f.title.uploads_of(object)), (on, u64::from(on)));
+        }
+        f.show(object);
+        f.title.texture_released(object);
+        f.title.host.release_resource(object);
+        crate::descriptor::forget(object);
     }
 
     /// A copy given up is made again of what its view shows then.
