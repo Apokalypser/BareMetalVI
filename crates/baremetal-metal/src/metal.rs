@@ -21,20 +21,61 @@ pub(crate) fn evicted_gen() -> u64 {
 /// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
 /// Dropping the owning resource marks it dead and bumps `EVICTED_GEN` so heaps reclaim it.
 #[derive(Clone)]
-pub(crate) struct Alive(std::rc::Rc<std::cell::Cell<bool>>);
+pub(crate) struct Alive(std::rc::Rc<Life>);
+
+type Watch = (std::rc::Weak<std::cell::RefCell<Vec<u32>>>, u32);
+
+#[derive(Default)]
+struct Life {
+    dead: std::cell::Cell<bool>,
+    heaps: std::cell::RefCell<Vec<Watch>>,
+}
+
+// An off phase still collects deaths. It drains the queue with the normal walk, so
+// resuming the list needs no rescan and a death either side of a turn is covered.
+static WALK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn dead_list() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::RESIDENCY_DEAD_LIST.value().as_str() {
+        "1" => Some(false),
+        "verify" => Some(true),
+        _ => None,
+    })
+}
+
+pub fn set_residency_walk(walk: bool) { WALK.store(walk, Ordering::Relaxed); }
+
+pub(crate) fn residency_walk() -> bool { WALK.load(Ordering::Relaxed) }
 
 impl Alive {
     pub(crate) fn new() -> Self {
-        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+        Self(Default::default())
     }
 
     #[inline]
     pub(crate) fn is_alive(&self) -> bool {
-        self.0.get()
+        !self.0.dead.get()
+    }
+
+    pub(crate) fn watch(&self, queue: &crate::dense::Deaths, id: u32) {
+        if !self.is_alive() {
+            queue.borrow_mut().push(id);
+            return;
+        }
+        let weak = std::rc::Rc::downgrade(queue);
+        let mut heaps = self.0.heaps.borrow_mut();
+        heaps.retain(|(q, _)| q.strong_count() != 0);
+        if !heaps.iter().any(|(q, i)| *i == id && q.ptr_eq(&weak)) {
+            heaps.push((weak, id));
+        }
     }
 
     pub(crate) fn mark_dead(&self) {
-        if self.0.replace(false) {
+        if !self.0.dead.replace(true) {
+            for (heap, id) in self.0.heaps.take() {
+                if let Some(queue) = heap.upgrade() { queue.borrow_mut().push(id); }
+            }
             EVICTED_GEN.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -48,6 +89,8 @@ pub struct Metal {
     pub(crate) msc: Result<std::sync::Arc<Msc>, String>,
     /// Heap residency by `MTLResidencySet` (macOS 15+); off = `useResource` per encoder.
     pub(crate) residency_sets: bool,
+    /// What each pass of the next submission waits for (`gfx/exact_fences.rs`).
+    pub(crate) exact: std::cell::Cell<Option<crate::gfx::exact_fences::Waits>>,
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
@@ -783,7 +826,7 @@ impl Metal {
         let _ = gates.set(pre_gates);
         let ambient = crate::gfx::ambient::Ambient::precompile(&dev);
         crate::detile::precompile(&dev);
-        let gate_ring_opts = if trace_fails {
+        let gate_ring_opts = crate::gfx::exact_fences::tracking(pool_sets) | if trace_fails {
             MTLResourceOptions::StorageModeShared
         } else {
             MTLResourceOptions::StorageModePrivate
@@ -792,6 +835,7 @@ impl Metal {
             dev,
             msc,
             residency_sets,
+            exact: Default::default(),
             pool_sets,
             top_refits: crate::gfx::structures::top_refits(),
             pool_set: Default::default(),
@@ -1477,7 +1521,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    MTLResourceOptions::StorageModeShared | crate::gfx::exact_fences::tracking(self.pool_sets),
                     None,
                 )
         }

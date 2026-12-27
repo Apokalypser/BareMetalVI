@@ -186,7 +186,7 @@ if [[ -n "$hardware_rays" ]]; then
     # Textures. The first three belong together: they keep only the levels that are shown, under a limit.
     BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$texture_budget
     BAREMETAL_UNSEEN_WAITS=1
-    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 BAREMETAL_TEXTURE_HASH_REUSE=1
+    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2
     # A table entry keeps what the GPU still reads through it: else things are black or missing for one picture.
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_LOADED_BATCH=1
     # A texture made while the views are taken comes before its view: else it was never made (the small letters of the menus).
@@ -207,7 +207,15 @@ if [[ -n "$hardware_rays" ]]; then
     # The CPU's work for a frame.
     BAREMETAL_ENCODE_THREAD=1 BAREMETAL_ENCODE_DRAWS=1 BAREMETAL_FRAME_PACE_TARGET=24 BAREMETAL_TITLE_QOS=fixed
     BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_SPAN_INDEX=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
-    BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1 BAREMETAL_TEXTURE_SPLIT=1
+    BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1
+    # Whole passes on the encode thread; lists in place of walks for memory that is gone and for placed textures.
+    BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1
+    # A film's texture is looked at with one read of its last page, not hashed.
+    BAREMETAL_FILMS_FAST_LOOK=1
+    # The sound clock keeps its beat, and the title's mixer goes ahead of its other jobs: else the sound is choppy.
+    BAREMETAL_SOUND_THREADS=2
+    # Made pictures on a queue of their own. Without frame generation it does nothing.
+    BAREMETAL_PRESENT_BESIDE=2
     # The screen: a picture waits for the next refresh, so none is torn. The controls answer about 16 ms later.
     BAREMETAL_DISPLAY_SYNC=1
   )
@@ -222,7 +230,8 @@ if [[ -n "$hardware_rays" ]]; then
     settings+=(BAREMETAL_SLOT_PIECES=1)
     settings+=(BAREMETAL_BLANK_SHARE=1) # as from 24 GB on
     # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
-    settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256)
+    # They go there bit by bit, the least important first: else a wall in front of a player who stands still blurs again and again.
+    settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64)
     # More that goes back when nothing uses it, and guest stacks in pages of their own.
     settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
     # After a slow picture the updates in place stop for 5 s at first, not for 60.

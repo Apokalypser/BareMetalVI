@@ -13,6 +13,7 @@ containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
+`BAREMETAL_FILMS_FAST_LOOK`,
 `BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, `BAREMETAL_ENCODE_DRAWS`, `BAREMETAL_ENCODE_DISPATCHES`,
 `BAREMETAL_ENCODE_LET_GO`, `BAREMETAL_ENCODE_PASSES`,
 `BAREMETAL_HIT_SKIP`, `BAREMETAL_BVH_SKIP`, `BAREMETAL_RAY_QUERIES`, `BAREMETAL_SHADER_OPT_B`,
@@ -21,14 +22,14 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_SUBMIT_LEAD`, `BAREMETAL_HELD_ARRIVE`,
 `BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`, `BAREMETAL_SLOT_COPIES`, `BAREMETAL_SLOT_NAMED`, `BAREMETAL_SLOT_THREADS`, `BAREMETAL_SPAN_INDEX`, `BAREMETAL_KEEP_COVER`, `BAREMETAL_KEEP_COVER_WIDE`, `BAREMETAL_MIRROR_CACHE_KEEP`, `BAREMETAL_LOADED_ENTRIES`, `BAREMETAL_GROWN_RESIDENT`, `BAREMETAL_ONE_ADDRESS`, `BAREMETAL_OWN_RANGE`, `BAREMETAL_PLACED_SIZES`, `BAREMETAL_TYPED_ONCE`, `BAREMETAL_KEEP_TYPED_VIEWS`, `BAREMETAL_TEXELS_STAY`, `BAREMETAL_TABLE_PAGES`, `BAREMETAL_TEXTURE_AT_USE_FAST` (`0` to `3`), `BAREMETAL_LOADED_RESIDENT`,
 `BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
-`BAREMETAL_VERTEX_STRIDE`, `BAREMETAL_PASS_TIMING_BY_PROGRAM`, `BAREMETAL_CHECK_EARLY`, `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`, `BAREMETAL_RENDER_FOLD_CLEARS`, `BAREMETAL_QUEUE_FENCE`, `BAREMETAL_LIGHT_LAYERS`, `BAREMETAL_WHOLE_WIRES`,
+`BAREMETAL_VERTEX_STRIDE`, `BAREMETAL_PASS_TIMING_BY_PROGRAM`, `BAREMETAL_CHECK_EARLY`, `BAREMETAL_EXACT_ORDER`, `BAREMETAL_EXACT_FENCES`, `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`, `BAREMETAL_RENDER_FOLD_CLEARS`, `BAREMETAL_QUEUE_FENCE`, `BAREMETAL_LIGHT_LAYERS`, `BAREMETAL_WHOLE_WIRES`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
 `BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, `BAREMETAL_TITLE_ASYNC`,
 `BAREMETAL_SUN_SHADOW_CHECKER`,
-`BAREMETAL_PLACED_LET_GO`, `BAREMETAL_LOADED_BATCH`, `BAREMETAL_KEEP_COVER_LOCAL`, `BAREMETAL_TEXTURE_HASH_REUSE`,
+`BAREMETAL_PLACED_LET_GO`, `BAREMETAL_LOADED_BATCH`, `BAREMETAL_KEEP_COVER_LOCAL`, `BAREMETAL_COVER_AGAIN`, `BAREMETAL_TEXTURE_HASH_REUSE`,
 `BAREMETAL_TEXTURE_SPLIT`, `BAREMETAL_PLACED_INDEX`,
 `BAREMETAL_FRAME_PACE_TARGET`, `BAREMETAL_PRESENT_INTERPOLATION`, `BAREMETAL_WRITTEN_BEFORE_SYNC`, `BAREMETAL_DISPLAY_SYNC`,
-`BAREMETAL_PRESENT_LOWER_EDGE`, and `BAREMETAL_PRESENT_ROAD_EDGE`. Started helpers wait idle while off.
+`BAREMETAL_RESIDENCY_DEAD_LIST`, `BAREMETAL_PRESENT_BESIDE`, `BAREMETAL_PRESENT_LOWER_EDGE`, and `BAREMETAL_PRESENT_ROAD_EDGE`. Started helpers wait idle while off.
 `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
 default one.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
@@ -87,6 +88,12 @@ real picture was drawn on its drawable. The first two frames of a phase with `1`
 the pictures came up; a line ends with the phase. `BAREMETAL_PRESENT_LOWER_EDGE` must be `1` at launch too:
 `interp_edge_px` on the `frame time:` line counts the pixels it changed, and `interp_gpu` has its price.
 The same goes for `BAREMETAL_PRESENT_ROAD_EDGE` with `interp_road_px`; where both are `1` it is the one drawn.
+`BAREMETAL_PRESENT_BESIDE` takes `0` to `2` in turns and works from `0` at launch too: `interp_beside` counts the pictures
+made from a copy of the title's depth (`1`) or on a queue of their own (`2`), `interp_waits` those made the usual way all the
+same, `interp_held` our command buffers on the title's queue that found the last made picture not done. `interp_shared` is
+the part of `interp_gpu` in which command buffers of the title's ran too, also with `0`: the wait that is saved. There is no
+`verify`: MetalFX keeps a history, so the other way would need a second interpolator fed with every picture, and its time
+would hide what is measured. The tests of `present_interp.rs` and `present.rs` compare the pictures byte by byte instead.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are
