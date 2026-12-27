@@ -13,7 +13,7 @@
 use super::super::compute_hazards::PlannedPass;
 use super::super::*;
 use super::encode_draws::{Live, Mode, compare};
-use super::encode_passes::PASSES;
+use super::encode_passes;
 use super::{Buf, CommandBuffer, ComputeEncoder, Encoder, Recorder, noted, recorder_of};
 use crate::encode_parallel::{INLINE_TABLE, encode_gate_core, encode_gates_core};
 use baremetal_core::switches;
@@ -171,7 +171,7 @@ impl Metal {
     /// None: the submitting thread makes the calls, as without the switch.
     fn way<'a>(&self, cb: &'a CommandBuffer, reader: Option<&Arc<()>>) -> Option<Way<'a>> {
         let mode = match DISPATCHES.mode() {
-            Mode::Off => PASSES.mode(),
+            Mode::Off => encode_passes::mode(),
             mode => mode,
         };
         // The traces of failed command buffers and of gates are kept by that thread.
@@ -265,7 +265,7 @@ impl Metal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::encode_draws::{
         DRAWS,
         tests::{Reader, Switched, target, triangle},
@@ -287,7 +287,7 @@ mod tests {
             root.out[at] = root.out[at] * 3 + uint(root.n);
         }";
 
-    fn step(metal: &Metal) -> Pipeline {
+    pub(in crate::gfx::rec) fn step(metal: &Metal) -> Pipeline {
         let source = NSString::from_str(STEP);
         let library = metal.dev.newLibraryWithSource_options_error(&source, None);
         let function = library
@@ -300,7 +300,7 @@ mod tests {
     }
 
     /// `out[at] = out[at] * 3 + n`, after everything before it.
-    fn dispatch<'a>(
+    pub(in crate::gfx::rec) fn dispatch<'a>(
         metal: &Metal,
         pipeline: &'a Pipeline,
         (out, at): (&'a Buffer, *mut u8),
@@ -394,6 +394,8 @@ mod tests {
     /// would have made, and lets go of them before the GPU is done.
     #[test]
     fn dispatches_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         /// More records behind one barrier than a table that goes inline has.
         const MANY: usize = 150;
         // With `verify` in the environment the loop would stay with the submitting thread.
@@ -456,6 +458,8 @@ mod tests {
     /// The same of the gates of a render pass, whose draws stay here.
     #[test]
     fn gates_of_draws_are_made_by_the_encode_thread() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);

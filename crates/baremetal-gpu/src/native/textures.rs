@@ -31,7 +31,7 @@ use std::sync::Arc;
 use baremetal_backend::resources::*;
 use baremetal_formats::texture::{Dimension, Layout};
 #[cfg(target_os = "macos")]
-use baremetal_metal::{frame_time::{Metric, lap}, gfx::{Why, because}};
+use baremetal_metal::{frame_time::{Metric, lap, sync_prepare}, gfx::{Why, because}};
 
 /// `D3D12_RESOURCE_FLAGS`.
 const RENDER_TARGET: u32 = 1;
@@ -40,6 +40,8 @@ const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
 mod attachments;
+#[cfg(target_os = "macos")]
+pub(super) mod films;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
 #[cfg(target_os = "macos")]
@@ -1776,6 +1778,8 @@ fn start_scanner() {
 
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
+    // Dropping this invalidates the cached film samples before a move, ownership or probe change.
+    film_token: Option<Rc<()>>,
     #[cfg(target_os = "macos")]
     write_watch: write_watch::TextureState,
     pub texture: Rc<B::Texture>,
@@ -1840,6 +1844,14 @@ pub struct Tracked<B: ResourceBackend> {
 }
 
 impl<B: ResourceBackend> Tracked<B> {
+    fn replace_probe(&mut self, probe: super::content_hash::Hash) -> Option<super::content_hash::Hash> {
+        let old = self.probe.replace(probe);
+        if self.film_token.is_some() && old != Some(probe) {
+            self.film_token = None;
+        }
+        old
+    }
+
     /// Whether this texture is a glyph cache (#229): a single-mip 2D non-target non-UAV texture of
     /// at most `PROBE_WHOLE` bytes not kept from memory, and either rewritten in place
     /// (`partial_rewrites >= GLYPH_CACHE_REWRITES`) or an uploaded `A8_UNORM` atlas
@@ -2876,6 +2888,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Tracked {
                 #[cfg(target_os = "macos")]
                 write_watch: Default::default(),
+                film_token: None,
                 texture: tex,
                 info,
                 serial,
@@ -3035,6 +3048,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut first = false;
         if let Some(t) = self.textures.get_mut(&key) {
             first = !t.gpu_written;
+            t.film_token = None;
             t.gpu_written = true;
             (t.hot_until, t.blank) = (0, false);
             if t.kept_from_memory() {
@@ -3099,6 +3113,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut first = false;
         if let Some(t) = self.textures.get_mut(&target) {
             first = !t.gpu_written;
+            t.film_token = None;
             t.gpu_written = true;
             t.barrier_owned = true;
             (t.hot_until, t.blank) = (0, false);
@@ -3129,6 +3144,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.barrier_owned = false;
         if unmapped {
             t.gpu_written = false;
+            t.film_token = None;
             (t.last, t.probe) = (None, None);
             // The host texture holds what the GPU wrote, so no level is known to be zero there:
             // a level that reads zero now is uploaded as zeros (#489, as in `follow_memory`).
@@ -3173,6 +3189,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let mut tiled = vec![0u8; t.info.size];
             t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
             let hash = crate::native::content_hash::hash(&tiled);
+            t.film_token = None;
             (t.gpu_written, t.last, t.probe) = (false, Some(hash), None);
             let entry = (t.info.memory as usize, t.info.size, true, t.serial);
             let partial = t.partial;
@@ -3257,6 +3274,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         *d = (*d).max(due);
         if let Some(t) = self.textures.get_mut(&view) {
+            t.film_token = None;
             t.gpu_written = true;
         }
         static PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3332,6 +3350,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         { t.write_watch = Default::default(); }
+        t.film_token = None;
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
         t.partial = dropped > t.info.dropped_levels();
@@ -3461,6 +3480,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut tiled = vec![0u8; t.info.size];
         t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
         let hash = crate::native::content_hash::hash(&tiled);
+        t.film_token = None;
         (t.gpu_written, t.last, t.probe) = (false, Some(hash), None);
         // Every level holds texels: a level that reads zero later is uploaded as zeros.
         (t.uploads, t.uploaded_mips) = (t.uploads.max(1), u32::MAX);
@@ -3563,6 +3583,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.grown.insert(first);
                 }
                 let mut t = t;
+                t.film_token = None;
                 t.info = info;
                 let pools = self.host.memory();
                 t.pool_origin = t.info.pool_origin(&pools);
@@ -3608,6 +3629,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let (_, placed, info) = heirs.remove(0);
                 self.budget.forget_layout(placed);
                 let mut t = t;
+                t.film_token = None;
                 t.info = info;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(target_os = "macos")]
@@ -4557,6 +4579,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !switch::on(switch::FILMS_EACH_SUBMISSION) {
             return;
         }
+        let mode = films::mode();
+        if mode != super::command_verify::PrepMode::Off {
+            films::look(self, dirty, mode);
+            return;
+        }
+        self.film_samples.clear();
         use baremetal_metal::frame_time::{Metric, count};
         let memory = self.host.memory();
         let Title { textures, film_keys, probe_buf, .. } = self;
@@ -4950,7 +4978,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 // Content unchanged since last upload.
                 if let Some(t) = self.textures.get_mut(&key) {
                     t.skipped = 0;
-                    t.probe.replace(probe);
+                    let _ = t.replace_probe(probe);
                     if t.sampled_sees_writes {
                         t.unchanged_whole = t.unchanged_whole.saturating_add(1);
                     } else {
@@ -5058,7 +5086,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.partial = false;
         t.skipped = 0;
         let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
-        let sampled = t.probe.replace(probe);
+        let sampled = t.replace_probe(probe);
         t.unchanged_whole = 0;
         if let Some(sampled) = sampled {
             t.sampled_sees_writes = sampled != probe;
@@ -5141,6 +5169,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         out
     }
 
+    /// The job for `key` of a submission that took the marks just before the scanner, which had read
+    /// `hash` there, marked it.
+    #[cfg(test)]
+    pub(super) fn job_marked_late(&mut self, key: usize, hash: crate::native::content_hash::Hash) -> Vec<Job> {
+        let _taken = self.begin_sync();
+        watch(|w| {
+            w.saw(key, hash);
+            w.dirty.insert(key);
+        });
+        self.jobs(vec![key])
+    }
+
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
         let Title {
@@ -5187,7 +5227,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.first += u64::from(t.last.is_none());
             // What a probe of this memory reads: the next one reports a write since, not this
             // content again (a texture's first probe used to, and that was a whole read wasted).
-            let sampled = t.probe.replace(r.probe);
+            let sampled = t.replace_probe(r.probe);
             // `last` again: a copy back into title memory may have moved it meanwhile.
             let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
                 // Nothing changed since the last upload: if its previous write missed the samples,
@@ -5416,7 +5456,7 @@ fn apply_uploaded_metadata(
     t.skipped = 0;
     let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
     cost.first += u64::from(t.last.is_none());
-    let sampled = t.probe.replace(args.r_probe);
+    let sampled = t.replace_probe(args.r_probe);
     let covered = args.comparison.filter(|_| args.detiled.is_ok()).is_some_and(|comparison| {
         write_audit.compared(t.uploads > 0, comparison.covered);
         let covered = write_watch::TextureState::apply(t, comparison, args.hash, args.blank);
@@ -5535,7 +5575,7 @@ impl Title<baremetal_metal::metal::Metal> {
                 t.skipped = 0;
                 let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
                 cost.first += u64::from(t.last.is_none());
-                t.probe.replace(r.probe);
+                let _ = t.replace_probe(r.probe);
                 if t.sampled_sees_writes {
                     t.unchanged_whole = t.unchanged_whole.saturating_add(1);
                 } else {
@@ -5662,6 +5702,7 @@ impl Title<baremetal_metal::metal::Metal> {
 pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
     let uploads = &pending.uploads;
     let bytes: usize = uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
+    sync_prepare::uploading(uploads.len(), bytes);
     // Waking the helpers costs more than a few small copies.
     if uploads.len() < 2 || bytes < 256 * 1024 {
         for u in uploads {
@@ -5935,6 +5976,8 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     let slots: Vec<std::sync::OnceLock<Ready>> =
         (0..jobs.len()).map(|_| std::sync::OnceLock::new()).collect();
     let read = |mut own: Option<usize>| {
+        #[cfg(target_os = "macos")]
+        let mut reader = sync_prepare::reader();
         TILED_BUF.with(|buf| {
             let mut tiled = buf.borrow_mut();
             let mut first = true;
@@ -5952,12 +5995,16 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
                     first = false;
                 }
                 let ready = job.read(&mut tiled, batch.as_ref().filter(|_| target == Some(i)));
+                #[cfg(target_os = "macos")]
+                reader.read(ready.bytes);
                 let _ = slots[i].set(ready);
             }
             if tiled.capacity() > MAX_HELPER_TILED_CAP {
                 *tiled = Vec::new();
             }
         });
+        #[cfg(target_os = "macos")]
+        reader.joining();
     };
     let work = || read(None);
     // A nested helpers::run would find the pool busy. For a split job keep it
@@ -5973,6 +6020,8 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
             read(target);
         });
     }
+    #[cfg(target_os = "macos")]
+    sync_prepare::joined(jobs.len(), || jobs.iter().map(|j| j.size).sum());
     let ready = slots
         .into_iter()
         .map(|slot| slot.into_inner().expect("job result written once"))

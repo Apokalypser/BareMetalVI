@@ -4,6 +4,8 @@
 
 mod intervals;
 mod laps;
+pub mod pipeline;
+pub mod sync_prepare;
 
 use self::intervals::{Totals, Tracker, Window};
 pub use self::laps::{Laps, lap, laps, placed_timer};
@@ -47,6 +49,8 @@ fn level() -> Level {
     *LEVEL.get_or_init(|| {
         let trace = &baremetal_core::switches::TRACE_FRAME_TIME;
         let on = trace.on()
+            || pipeline::enabled()
+            || vertex_wait()
             || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
         if !on {
             return Level::Off;
@@ -265,6 +269,18 @@ metrics! {
     StreamGrown => ("stream_grown", Ms),
     StreamGrow => ("stream_grow", Ms),
     StreamSlots => ("stream_slots", Ms),
+    SlotRaw => ("slot_raw", Ms),
+    SlotLookup => ("slot_lookup", Ms),
+    SlotMake => ("slot_make", Ms),
+    SlotWrite => ("slot_write", Ms),
+    SlotBooks => ("slot_books", Ms),
+    SlotSamples => ("slot_samples", Count),
+    SlotClocks => ("slot_clocks", Count),
+    SlotClipped => ("slot_clipped", Count),
+    SlotEmptyBefore => ("slot_empty_before", Count),
+    SlotUnchanged => ("slot_unchanged", Count),
+    SlotChanged => ("slot_changed", Count),
+    SlotNeedView => ("slot_need_view", Count),
     StreamTextureHit => ("stream_texture_hit", Count),
     StreamTextureMiss => ("stream_texture_miss", Count),
     StreamTextureBusy => ("stream_texture_busy", Count),
@@ -276,6 +292,15 @@ metrics! {
     StreamAliases => ("stream_aliases", Ms),
     StreamFinishNames => ("stream_finish_names", Ms),
     StreamPublish => ("stream_publish", Ms),
+    SyncPrepareRead => ("sync_prepare_read", Ms),
+    SyncPrepareReadBytes => ("sync_prepare_read_bytes", Count),
+    SyncPrepareReadTextures => ("sync_prepare_read_textures", Count),
+    SyncPrepareWait => ("sync_prepare_wait", Ms),
+    SyncPrepareWaitBytes => ("sync_prepare_wait_bytes", Count),
+    SyncPrepareWaitTextures => ("sync_prepare_wait_textures", Count),
+    SyncPrepareUpload => ("sync_prepare_upload", Ms),
+    SyncPrepareUploadBytes => ("sync_prepare_upload_bytes", Count),
+    SyncPrepareUploadTextures => ("sync_prepare_upload_textures", Count),
     StreamHolds => ("stream_holds", Count),
     SubmitLockWait => ("submit_lock_wait", Ms),
     // What the thread that writes the line used since the one before: processor time, the kernel's
@@ -303,6 +328,14 @@ metrics! {
     // Due refreshes a sync or submit hold left to the next lock drop (`BAREMETAL_LIST_TARGETS_LOCAL`).
     RefreshesLeft => ("refreshes_left", Count),
     Submits => ("submits", Count),
+    PipeNow => ("pipe_now", Ms),
+    PipeCutSync => ("pipe_cut_sync", Ms),
+    PipeCutSlots => ("pipe_cut_slots", Ms),
+    PipeCutExecute => ("pipe_cut_execute", Ms),
+    PipeBack => ("pipe_back", Ms),
+    PipeBackHeld => ("pipe_back_held", Ms),
+    PipeReady => ("pipe_ready", Count),
+    PipeSubmits => ("pipe_submits", Count),
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
@@ -333,6 +366,10 @@ metrics! {
     // `BAREMETAL_FILMS_EACH_SUBMISSION`: movie planes looked at before a submission's work, and those found written.
     FilmsLooked => ("films_looked", Count),
     FilmsRenewed => ("films_renewed", Count),
+    FilmsFastLooks => ("films_fast_looks", Count),
+    FilmsFastFull => ("films_fast_full", Count),
+    FilmsFastRaced => ("films_fast_raced", Count),
+    FilmsFastDiffers => ("films_fast_differs", Count),
     SyncPrepare => ("sync_prepare", Ms),
     SyncHashReusedBytes => ("sync_hash_reused_bytes", Count),
     SyncHashDiffs => ("sync_hash_diffs", Count),
@@ -471,6 +508,13 @@ metrics! {
     CoverChecked => ("cover_checked", Count),
     // `BAREMETAL_KEEP_COVER`: commands that found a span or a resource made or gone since their slots were read, and readings.
     CoverMade => ("cover_made", Count),
+    // `BAREMETAL_COVER_AGAIN`: readings of the tables of all commands to come, their time (in `slot_time` and `prep_remirror`
+    // too), and the commands these covered; `verify`: those compared with their own scan, and the slots that differ.
+    CoverAgain => ("cover_again", Count),
+    CoverAgainMs => ("cover_again_ms", Ms),
+    CoverAgainUsed => ("cover_again_used", Count),
+    CoverAgainChecked => ("cover_again_checked", Count),
+    CoverAgainDiffers => ("cover_again_differs", Count),
     // KEEP_COVER_LOCAL: commands by first loss, then clean candidates and verification differences.
     LateWritten => ("late_written", Count),
     LateIncomplete => ("late_incomplete", Count),
@@ -610,6 +654,9 @@ metrics! {
     SetAdds => ("set_adds", Count),
     SetRemoves => ("set_removes", Count),
     SetCommit => ("set_commit", Ms),
+    ResidencyDeadListed => ("residency_dead_listed", Count),
+    ResidencyWalkSkipped => ("residency_walk_skipped", Count),
+    ResidencyDeadMismatch => ("residency_dead_mismatch", Count),
     SafeReads => ("safe_reads", Count),
     SafeRead => ("safe_read", Ms),
     PlainReads => ("plain_reads", Count),
@@ -648,6 +695,35 @@ metrics! {
     // that check indirect records ahead of a render pass (#526).
     ClearsFolded => ("clears_folded", Count),
     GateEncoders => ("gate_encoders", Count),
+    // `BAREMETAL_EXACT_ORDER`: ordering the compute passes, and the waits it left out of them.
+    ExactOrder => ("exact_order", Ms),
+    ExactOrderLeft => ("exact_order_left", Count),
+    // `verify`: title barriers not kept, uses the title says there were and the host did not see, and
+    // descriptors that show another address than the one noted for them.
+    ExactOrderMissing => ("exact_order_missing", Count),
+    ExactOrderUnseen => ("exact_order_unseen", Count),
+    ExactOrderStale => ("exact_order_stale", Count),
+    // `BAREMETAL_EXACT_FENCES`: ordering the passes, those that no longer wait for the one before
+    // them, and as above for `verify`.
+    ExactFences => ("exact_fences", Ms),
+    ExactFencesLeft => ("exact_fences_left", Count),
+    ExactFencesMissing => ("exact_fences_missing", Count),
+    ExactFencesUnseen => ("exact_fences_unseen", Count),
+    VertexWaitNeeded => ("vertex_wait_needed", Count),
+    VertexWaitFree => ("vertex_wait_free", Count),
+    VertexWaitUnknown => ("vertex_wait_unknown", Count),
+    VertexWaitFreeDraws => ("vertex_wait_free_draws", Count),
+    VertexWaitFreeCompute => ("vertex_wait_free_compute", Count),
+    VertexWaitFreeRender => ("vertex_wait_free_render", Count),
+    VertexWaitFreeCopy => ("vertex_wait_free_copy", Count),
+    VertexWaitBindlessTextures => ("vertex_wait_bindless_textures", Count),
+    VertexWaitBindlessBuffers => ("vertex_wait_bindless_buffers", Count),
+    VertexWaitPairs => ("vertex_wait_pairs", Count),
+    VertexWaitRootPair => ("vertex_wait_root_pair", Count),
+    VertexWaitTable => ("vertex_wait_table", Count),
+    VertexWaitFixed => ("vertex_wait_fixed", Count),
+    VertexWaitViewAddresses => ("vertex_wait_view_addresses", Count),
+    VertexWaitSamplerWords => ("vertex_wait_sampler_words", Count),
     Dispatches => ("dispatches", Count),
     // `BAREMETAL_HIT_SKIP`: hit-shading dispatches left out; `verify`: records checked on the GPU,
     // and those that asked for groups.
@@ -942,6 +1018,17 @@ metrics! {
     EncodePassesMoved => ("encode_passes_moved", Count),
     EncodePassesChecked => ("encode_passes_checked", Count),
     EncodePassesDiffers => ("encode_passes_differs", Count),
+    // `BAREMETAL_ENCODE_SUBMISSION`: submissions whose passes the encode thread made and encoded, its
+    // time for them (it has the `enc_` ones in it), how long the submitting thread waited because too
+    // many were on their way, those it encoded itself all the same, and those with a pass refused
+    // once it was too late to say so. `verify`: passes compared, and submissions encoded differently.
+    Frozen => ("frozen", Count),
+    FrozenMs => ("frozen_ms", Ms),
+    FrozenWait => ("frozen_wait", Ms),
+    FrozenNot => ("frozen_not", Count),
+    FrozenLate => ("frozen_late", Count),
+    FrozenChecked => ("frozen_checked", Count),
+    FrozenChanged => ("frozen_changed", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
@@ -1030,6 +1117,13 @@ metrics! {
     InterpGpu => ("interp_gpu", Ms),
     // Planes of the title's laid over the first one (`BAREMETAL_INTERFACE_PLANE`).
     PlanesOver => ("planes_over", Count),
+    // `BAREMETAL_PRESENT_BESIDE`: generated pictures made from a copy of the title's depth (1) or on a queue of their own (2),
+    // those made the usual way all the same, and our buffers on the title's queue that found the last made picture not done.
+    InterpBeside => ("interp_beside", Count),
+    InterpWaits => ("interp_waits", Count),
+    InterpHeld => ("interp_held", Count),
+    // Of `interp_gpu`, the time in which buffers of the title's ran too: what they did not wait. With the switch off as well.
+    InterpShared => ("interp_shared", Ms),
     // Pixels at the lower edge of generated pictures that BAREMETAL_PRESENT_LOWER_EDGE changed.
     InterpEdgePx => ("interp_edge_px", Count),
     // The same of BAREMETAL_PRESENT_ROAD_EDGE.
@@ -1058,6 +1152,8 @@ metrics! {
     StreamRefusedPasses => ("stream_refused_passes", Count),
     StreamLevelsOut => ("stream_levels_out_kib", Count),
     StreamOthersOut => ("stream_others_out_kib", Count),
+    // `BAREMETAL_STREAM_SQUEEZE_STEP_MB`: how much more than the floor the levels may keep while they are taken away.
+    StreamLevelsSparedMb => ("stream_levels_spared_mb", Count),
     // `BAREMETAL_POOL_CHUNKS`: pieces of the title's pools made into Metal buffers, and how long that took.
     PieceWrap => ("piece_wrap", Ms),
     PiecesWrapped => ("pieces_wrapped", Count),
@@ -1190,6 +1286,8 @@ impl Metric {
                     | Self::SyncSplitPieces | Self::SyncSplitDiffs
                     | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::SubmitLeadResets | Self::Submits | Self::SubmitReexec | Self::OrderWait
+                    | Self::PipeNow | Self::PipeCutSync | Self::PipeCutSlots | Self::PipeCutExecute
+                    | Self::PipeBack | Self::PipeBackHeld | Self::PipeReady | Self::PipeSubmits
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
                     | Self::BakeHeldScanned | Self::BakeHeldSkipped | Self::BakeHeldKept
@@ -1205,6 +1303,7 @@ impl Metric {
                     | Self::PipeShared | Self::FormsLate | Self::FirstDrive | Self::FilmsFirst
                     | Self::ViewsAhead | Self::CreationsFirst | Self::PendingNamed
                     | Self::FilmsLooked | Self::FilmsRenewed
+                    | Self::FilmsFastLooks | Self::FilmsFastFull | Self::FilmsFastRaced | Self::FilmsFastDiffers
                     | Self::CompileAgainAsked | Self::CompileAgainMade | Self::CompileRefusedOpen
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
@@ -1220,7 +1319,10 @@ impl Metric {
                     | Self::EncodePasses | Self::EncodePassesMoved
                     | Self::EncRender | Self::EncCompute | Self::EncBlit
                     | Self::HeapSets | Self::SetCommit | Self::SetAdds | Self::SetRemoves
+                    | Self::ResidencyDeadListed | Self::ResidencyWalkSkipped | Self::ResidencyDeadMismatch
                     | Self::EncodePassesChecked | Self::EncodePassesDiffers
+                    | Self::Frozen | Self::FrozenMs | Self::FrozenWait | Self::FrozenNot | Self::FrozenLate
+                    | Self::FrozenChecked | Self::FrozenChanged
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
                     | Self::LightLayersPasses | Self::LightLayers | Self::WholeWires
                     | Self::CoveredGone | Self::NotesGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
@@ -1266,7 +1368,7 @@ impl Metric {
                     | Self::SlotThreadsTime | Self::SlotThreadsUsed | Self::SlotThreadsAlone | Self::SlotThreadsDiffer | Self::SlotThreadsByChip
                     | Self::Spans | Self::SpanLooks | Self::SpanDiffers | Self::SpanOther
                     | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
-                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
+                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::CoverAgain | Self::CoverAgainMs | Self::CoverAgainUsed | Self::CoverAgainChecked | Self::CoverAgainDiffers | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
                     | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::CacheEvictions | Self::CacheKept | Self::MirrorIndexTrims | Self::MirrorIndexWrong
@@ -1303,6 +1405,7 @@ impl Metric {
                     | Self::ClearsFolded | Self::GateEncoders
                     | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag
                     | Self::PlanesOver | Self::InterpEdgePx | Self::InterpRoadPx
+                    | Self::InterpBeside | Self::InterpWaits | Self::InterpHeld | Self::InterpShared
                     | Self::OverNeedMb | Self::OverMetalMb
                     | Self::TargetsLetGo | Self::TargetsMadeAgain | Self::TargetsKeptForContents | Self::TargetsLetGoMb | Self::TargetsPickedMb
                     | Self::TargetsLetGoWrong
@@ -1312,9 +1415,29 @@ impl Metric {
                     | Self::TargetsPackReadKb | Self::TargetsPackedMb | Self::TargetsPackSavedMb | Self::TargetsPackWrong
                     | Self::FollowTrimmedKb | Self::RtRoomsMade | Self::RtRoomsFreedKb
                     | Self::LostWraps | Self::LostWrapsKept | Self::LostWrapsUnseen
-                    | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved | Self::PieceWrap | Self::PiecesWrapped
+                    | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved
+                    | Self::StreamPoolStops | Self::StreamPoolBeyond | Self::StreamSqueezeMs | Self::StreamSqueezeLongest
+                    | Self::StreamRefusedPasses | Self::StreamLevelsOut | Self::StreamOthersOut | Self::StreamLevelsSparedMb
+                    | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
                     | Self::FreshPagesMb
+                    | Self::ExactOrder | Self::ExactOrderLeft | Self::ExactOrderMissing | Self::ExactOrderUnseen
+                    | Self::ExactOrderStale
+                    | Self::ExactFences | Self::ExactFencesLeft | Self::ExactFencesMissing | Self::ExactFencesUnseen
+                    | Self::VertexWaitNeeded
+                    | Self::VertexWaitFree
+                    | Self::VertexWaitUnknown
+                    | Self::VertexWaitFreeDraws
+                    | Self::VertexWaitFreeCompute
+                    | Self::VertexWaitFreeRender
+                    | Self::VertexWaitFreeCopy
+                    | Self::VertexWaitBindlessTextures
+                    | Self::VertexWaitBindlessBuffers
+                    | Self::VertexWaitPairs
+                    | Self::VertexWaitRootPair
+                    | Self::VertexWaitTable
+                    | Self::VertexWaitFixed
+                    | Self::VertexWaitViewAddresses | Self::VertexWaitSamplerWords
             )
     }
 
@@ -1361,6 +1484,16 @@ impl Counters {
         self.values[metric as usize].fetch_add(value, Relaxed);
     }
 
+    fn reserve_slot_clocks(&self, reads: u64) -> bool {
+        let used = &self.values[Metric::SlotClocks as usize];
+        if used.fetch_update(Relaxed, Relaxed, |n| n.checked_add(reads).filter(|&sum| sum <= 2048)).is_ok() {
+            true
+        } else {
+            self.add(Metric::SlotClipped, 1);
+            false
+        }
+    }
+
     fn max(&self, metric: Metric, value: u64) {
         self.values[metric as usize].fetch_max(value, Relaxed);
     }
@@ -1390,10 +1523,28 @@ struct Snapshot {
     gpu_span: u64,
 }
 
+pub fn vertex_wait() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::TRACE_VERTEX_WAIT)
+}
+
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
+            if matches!(metric, Metric::PipeNow | Metric::PipeCutSync | Metric::PipeCutSlots
+                | Metric::PipeCutExecute | Metric::PipeBack | Metric::PipeBackHeld | Metric::PipeReady | Metric::PipeSubmits)
+                && !pipeline::enabled()
+            {
+                continue;
+            }
+            if name.starts_with("vertex_wait_") && !vertex_wait() {
+                continue;
+            }
             if streaming_field(*metric) && !streaming() {
+                continue;
+            }
+            if matches!(metric, Metric::ResidencyDeadListed | Metric::ResidencyWalkSkipped | Metric::ResidencyDeadMismatch)
+                && crate::metal::dead_list().is_none()
+            {
                 continue;
             }
             // Left out, not zero: the light level did not measure it.
@@ -1406,7 +1557,9 @@ impl fmt::Display for Snapshot {
                     write!(f, " {name}={:.3}", (value as i64).max(0) as f64 / 1_000_000.0)?;
                 }
                 Unit::Ms if matches!(metric, Metric::StreamSegments | Metric::StreamAliases
-                    | Metric::StreamFinishNames | Metric::StreamPublish) => {
+                    | Metric::StreamFinishNames | Metric::StreamPublish
+                    | Metric::SlotRaw | Metric::SlotLookup | Metric::SlotMake | Metric::SlotWrite | Metric::SlotBooks
+                    | Metric::SyncPrepareRead | Metric::SyncPrepareWait | Metric::SyncPrepareUpload) => {
                     write!(f, " {name}={:.3}", value as f64 / 1_000_000.0)?;
                 }
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
@@ -1508,8 +1661,20 @@ pub(crate) fn streaming() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::TRACE_STREAMING.on())
 }
 
+pub fn streaming_submit() -> bool { SUBMITS.get() && streaming() }
+
+// Allow 48 ns per read within 0.1 ms. Reserve a whole word before any helper
+// starts it so clipping never splits a word. The frame snapshot resets the budget.
+pub fn slot_budget(reads: u64) -> bool {
+    TOTAL.reserve_slot_clocks(reads)
+}
+
+pub fn slot_timer(metric: Metric) -> Option<Timer> {
+    (streaming_submit() && slot_budget(2)).then(|| Timer::new(metric))
+}
+
 pub fn stream_timer(metric: Metric) -> Option<Timer> {
-    (SUBMITS.get() && streaming()).then(|| Timer::new(metric))
+    streaming_submit().then(|| Timer::new(metric))
 }
 
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
@@ -1543,6 +1708,9 @@ impl Timer {
             UNTIL_STEPPED.store(if left == 0 { STEPPED - 1 } else { left - 1 }, Relaxed);
         }
         let on = wants(level, metric);
+        if on && metric == Metric::SyncPrepare && streaming() {
+            sync_prepare::begin();
+        }
         if on && matches!(metric, Metric::SubmitBusy) {
             SUBMITS.set(true);
         }
@@ -1580,10 +1748,16 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(started) = self.started {
             let took = started.elapsed();
+            if matches!(self.metric, Metric::SyncJobs | Metric::Resident) && pipeline::enabled() {
+                pipeline::stage(self.metric, started, took);
+            }
             if self.metric.step() && level() == Level::Light {
                 return self.add_step(took);
             }
             TOTAL.add(self.metric, nanos(took));
+            if self.metric == Metric::SyncPrepare && streaming() {
+                sync_prepare::finish(nanos(took));
+            }
             let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
             if let Some(count) = self.count {
@@ -1604,6 +1778,9 @@ pub struct LockTiming {
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
+    if kind == Metric::HoldSubmit && SUBMITS.get() && pipeline::enabled() {
+        pipeline::submitting();
+    }
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
     if SUBMITS.get() {
         TOTAL.add(Metric::SubmitLockWait, nanos(held.duration_since(waiting)));
@@ -1633,6 +1810,9 @@ pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     TOTAL.add(Metric::LockHeld, ns);
     if SUBMITS.get() {
         TOTAL.add(Metric::SubmitHeld, ns);
+        if pipeline::enabled() {
+            pipeline::released(kind, timing.held, held);
+        }
         if streaming() {
             stream_hold(&TOTAL, kind, ns, drained);
         }
@@ -1799,6 +1979,7 @@ pub(crate) fn completed(
     TOTAL.max(Metric::CbLatencyMax, latency);
     submission.execution(gpu_start, gpu_end);
     if valid_timestamps(gpu_start, gpu_end) {
+        crate::present_aside::title_ran(gpu_start, gpu_end);
         TOTAL.add(Metric::Gpu, ((gpu_end - gpu_start) * 1e9) as u64);
         TOTAL.gpu_range((gpu_start * 1e9) as u64, (gpu_end * 1e9) as u64);
     }
@@ -1902,10 +2083,24 @@ mod tests {
     }
 
     #[test]
+    fn slot_clock_budget_is_per_frame_and_refuses_whole_samples() {
+        let counters = Counters::new();
+        assert!(counters.reserve_slot_clocks(2046));
+        assert!(!counters.reserve_slot_clocks(4));
+        assert!(counters.reserve_slot_clocks(2));
+        let frame = counters.snapshot();
+        assert_eq!(frame.values[Metric::SlotClocks as usize], 2048);
+        assert_eq!(frame.values[Metric::SlotClipped as usize], 1);
+        assert!(counters.reserve_slot_clocks(2048));
+    }
+
+    #[test]
     fn streaming_fields_are_available_in_light_frames_only_when_requested() {
         use Metric::*;
         let counters = Counters::new();
-        let parts = [StreamSegments, StreamAliases, StreamFinishNames, StreamPublish];
+        let parts = [StreamSegments, StreamAliases, StreamFinishNames, StreamPublish,
+            SlotRaw, SlotLookup, SlotMake, SlotWrite, SlotBooks,
+            SyncPrepareRead, SyncPrepareWait, SyncPrepareUpload];
         for metric in parts {
             counters.add(metric, 37_000);
         }
