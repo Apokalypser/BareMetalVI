@@ -237,6 +237,10 @@ metrics! {
     TwinFastMismatch => ("twin_fast_mismatch", Count),
     // Commands whose twins `BAREMETAL_TWIN_BITS` looked up; `twin` is the time.
     TwinBits => ("twin_bits", Count),
+    // Copies between a 16-bit depth texture (a lamp's shadow map) and its twin, with and without `BAREMETAL_LAMP_SHADOWS`;
+    // the store views it made arrays, 0 without it.
+    LampCopies => ("lamp_copies", Count),
+    LampArrays => ("lamp_arrays", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
@@ -1002,6 +1006,16 @@ metrics! {
     CheckEarlyDiffers => ("check_early_differs", Count),
     Commit => ("commit", Ms),
     EncodeReplay => ("encode_replay", Ms),
+    // `BAREMETAL_FSR4`: pictures it made in place of the title's own upscaler, those it was to make and
+    // the title's made, those whose jitter the GPU read otherwise than the processor did, and its time
+    // on the processor and (some frames late) on the GPU.
+    Fsr4 => ("fsr4", Count),
+    Fsr4Fallback => ("fsr4_fallback", Count),
+    Fsr4Late => ("fsr4_late", Count),
+    Fsr4CpuUs => ("fsr4_cpu_us", Count),
+    Fsr4GpuUs => ("fsr4_gpu_us", Count),
+    // Of it, our own passes before and behind the model.
+    Fsr4OwnUs => ("fsr4_own_us", Count),
     EncodeReplays => ("encode_replays", Count),
     // Freeing what finished command buffers held: this thread's time, and the encode thread's
     // (`BAREMETAL_ENCODE_LET_GO`) with the objects it was given.
@@ -1380,7 +1394,7 @@ impl Metric {
                     | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain | Self::TypedBeyond
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
-                    | Self::EveryWayDispatches
+                    | Self::EveryWayDispatches | Self::Fsr4 | Self::Fsr4Fallback | Self::Fsr4Late | Self::Fsr4CpuUs | Self::Fsr4GpuUs | Self::Fsr4OwnUs
                     | Self::CornerDraws | Self::CornerOpen | Self::StridesDiffer | Self::StridesRepaired
                     | Self::DrawTablesSeen | Self::DrawTablesDiffer | Self::DrawTablesChanged
                     | Self::MissDeadView | Self::MissUnregistered | Self::MissUnregisteredAgain
@@ -1400,7 +1414,7 @@ impl Metric {
                     | Self::RtAgainEqual | Self::RtAgainDiffers
                     | Self::RtCopiedMb | Self::RtForced | Self::RtGivenUp | Self::RtMisread | Self::RtOutGone | Self::RtOutLost | Self::RtOutNone
                     | Self::RefreshesLeft | Self::FenceOfflockHits
-                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
+                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::LampCopies | Self::LampArrays | Self::TwinFastMismatch
                     | Self::PassesCompute | Self::PassesRender | Self::PassesBlit | Self::PassesClear
                     | Self::ClearsFolded | Self::GateEncoders
                     | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag
