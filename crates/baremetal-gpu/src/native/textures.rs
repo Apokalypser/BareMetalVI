@@ -1542,6 +1542,9 @@ struct Watch {
     /// Small linear textures whose memory was written again, and the last frame that looked at all of them (`at_use.rs`).
     #[cfg(target_os = "macos")]
     rewritten: FastMap<usize, at_use::Listed>,
+    /// Those of them that no heap entry shows: nothing looks at them until one does.
+    #[cfg(target_os = "macos")]
+    resting: FastMap<usize, at_use::Listed>,
     #[cfg(target_os = "macos")]
     looked: u64,
 }
@@ -1561,6 +1564,8 @@ impl Watch {
         self.epoch.remove(&key);
         #[cfg(target_os = "macos")]
         self.rewritten.remove(&key);
+        #[cfg(target_os = "macos")]
+        self.resting.remove(&key);
     }
 
     /// Texture `key`'s memory was read whole and holds `hash`. What it held the last time.
@@ -4561,10 +4566,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         drop(_budget);
         self.stale_audit();
+        #[cfg(target_os = "macos")]
+        let woken = self.let_rest(at_use::rests());
         let dirty = watch(|w| std::mem::take(&mut w.dirty));
         #[cfg(target_os = "macos")]
         let dirty = {
             let mut dirty = dirty;
+            // One at rest is read whole before the work that an entry shows it to.
+            watch(|w| if !w.resting.is_empty() { dirty.retain(|key| !w.resting.contains_key(key)) });
+            dirty.extend(woken);
             self.collect_texture_writes(&mut dirty);
             self.look_at_films(&mut dirty);
             dirty
