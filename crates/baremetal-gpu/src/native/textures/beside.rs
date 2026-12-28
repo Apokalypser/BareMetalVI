@@ -273,7 +273,6 @@ impl Title<Metal> {
         }
         let failed = done.is_none();
         let mut done = done.unwrap_or_default();
-        let memory = self.host.memory();
         let mut again = HashSet::default();
         for k in &known {
             let t = self.textures.get_mut(&k.key);
@@ -290,12 +289,6 @@ impl Title<Metal> {
         }
         done.uploads.retain(|u| !again.contains(&u.key));
         done.unchanged.retain(|r| !again.contains(&r.key));
-        for u in &done.uploads {
-            let t = &self.textures[&u.key];
-            if super::read_while_written(&memory, t, u.r_probe, &mut self.probe_buf) {
-                self.unloaded.insert(u.key);
-            }
-        }
         let none = self.begin_sync_apply(Prepared { ready: done.unchanged, took: done.took });
         debug_assert!(!none.has_uploads());
         self.finish_sync_apply(PendingSyncApply { uploads: done.uploads, read: Vec::new(), cost: SyncCost::default(), started });
