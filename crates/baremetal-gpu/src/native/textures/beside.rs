@@ -26,7 +26,9 @@ use baremetal_metal::gfx::{UPLOADS_BESIDE, UploadTarget, upload_target};
 use baremetal_metal::metal::Metal;
 
 use super::super::content_hash::Hash;
-use super::{Job, PendingSyncApply, PendingUpload, Prepared, Ready, SyncCost, Title, Tracked, at_use, watch};
+use super::{
+    Job, PendingSyncApply, PendingUpload, Prepared, Ready, SyncCost, Title, Tracked, at_use, watch,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -82,12 +84,18 @@ struct Known {
 
 impl Known {
     fn of<B: ResourceBackend>(key: usize, t: &Tracked<B>) -> Self {
-        Self { key, serial: t.serial, last: t.last, texture: Rc::as_ptr(&t.texture) as usize }
+        Self {
+            key,
+            serial: t.serial,
+            last: t.last,
+            texture: Rc::as_ptr(&t.texture) as usize,
+        }
     }
 
     fn is<B: ResourceBackend>(&self, t: &Tracked<B>) -> bool {
         let now = Self::of(self.key, t);
-        (now.serial, now.last, now.texture) == (self.serial, self.last, self.texture) && !t.kept_from_memory()
+        (now.serial, now.last, now.texture) == (self.serial, self.last, self.texture)
+            && !t.kept_from_memory()
     }
 }
 
@@ -111,14 +119,20 @@ fn thread() -> Option<&'static Sender<Work>> {
                     slot.ready.notify_all();
                 }
             };
-            std::thread::Builder::new().name("baremetal texture sync".into()).spawn(run).ok().map(|_| send)
+            std::thread::Builder::new()
+                .name("baremetal texture sync".into())
+                .spawn(run)
+                .ok()
+                .map(|_| send)
         })
         .as_ref()
 }
 
 fn read(jobs: Vec<Job>, targets: &HashMap<usize, UploadTarget>) -> Done {
     #[cfg(test)]
-    std::thread::sleep(std::time::Duration::from_millis(tests::DELAY.load(Ordering::Relaxed)));
+    std::thread::sleep(std::time::Duration::from_millis(
+        tests::DELAY.load(Ordering::Relaxed),
+    ));
     let mut out = Done::default();
     for batch in super::batches(jobs) {
         let prepared = super::prepare(&batch);
@@ -186,7 +200,10 @@ pub(super) fn leave_out(keys: &mut Vec<usize>) {
 pub(in crate::native) fn check<B: ResourceBackend>(textures: &super::Textures<B>) {
     UNDER_WAY.with_borrow_mut(|(slot, known)| {
         if slot.is_none() {
-            let changed = known.drain(..).filter(|k| textures.get(&k.key).is_none_or(|t| !k.is(t))).count();
+            let changed = known
+                .drain(..)
+                .filter(|k| textures.get(&k.key).is_none_or(|t| !k.is(t)))
+                .count();
             count(Metric::SyncBesideChanged, changed as u64);
         }
     });
@@ -196,7 +213,11 @@ impl Title<Metal> {
     /// `jobs` in those to do before the work and those that can go beside it: not first uploads, nor what is empty, waits to
     /// be shown or is compared again before the work, nor what the GPU writes (`written`: by this submission), nor two of one
     /// host texture. None goes beside while lists are held, which go to the GPU in their own time.
-    pub(in crate::native) fn beside(&self, jobs: Vec<Job>, written: &HashSet<usize>) -> (Vec<Job>, Vec<Job>) {
+    pub(in crate::native) fn beside(
+        &self,
+        jobs: Vec<Job>,
+        written: &HashSet<usize>,
+    ) -> (Vec<Job>, Vec<Job>) {
         if !on() || jobs.is_empty() || self.holds() {
             return (jobs, Vec::new());
         }
@@ -238,7 +259,10 @@ impl Title<Metal> {
             let keys: Vec<usize> = jobs.iter().map(|j| j.key).collect();
             count(Metric::SyncBeside, keys.len() as u64);
             self.sync(jobs);
-            let known = keys.iter().filter_map(|&key| Some(Known::of(key, self.textures.get(&key)?))).collect();
+            let known = keys
+                .iter()
+                .filter_map(|&key| Some(Known::of(key, self.textures.get(&key)?)))
+                .collect();
             UNDER_WAY.set((None, known));
             return;
         }
@@ -251,25 +275,42 @@ impl Title<Metal> {
         if !before.is_empty() {
             self.sync(before);
         }
-        let Some(thread) = thread.filter(|_| !jobs.is_empty()) else { return };
+        let Some(thread) = thread.filter(|_| !jobs.is_empty()) else {
+            return;
+        };
         count(Metric::SyncBeside, jobs.len() as u64);
         let of = |j: &Job| (j.key, &self.textures[&j.key]);
-        let known = jobs.iter().map(of).map(|(key, t)| Known::of(key, t)).collect();
-        let targets = jobs.iter().map(of).map(|(key, t)| (key, upload_target(&t.texture))).collect();
+        let known = jobs
+            .iter()
+            .map(of)
+            .map(|(key, t)| Known::of(key, t))
+            .collect();
+        let targets = jobs
+            .iter()
+            .map(of)
+            .map(|(key, t)| (key, upload_target(&t.texture)))
+            .collect();
         let slot = Arc::new(Slot::default());
         UPLOADS_BESIDE.fetch_add(1, Ordering::AcqRel);
         UNDER_WAY.set((Some(slot.clone()), known));
-        thread.send((slot, jobs, targets)).expect("the thread ends with the process");
+        thread
+            .send((slot, jobs, targets))
+            .expect("the thread ends with the process");
     }
 
     /// Books what the thread read, once the work has gone.
     pub(in crate::native) fn finish_beside(&mut self) {
         wait();
-        let (Some(slot), known) = UNDER_WAY.take() else { return };
+        let (Some(slot), known) = UNDER_WAY.take() else {
+            return;
+        };
         let started = Instant::now();
         let done = slot.done.lock().unwrap_or_else(|e| e.into_inner()).1.take();
         if done.is_none() {
-            tracing::error!(textures = known.len(), "the texture sync beside the work panicked; its textures are read again");
+            tracing::error!(
+                textures = known.len(),
+                "the texture sync beside the work panicked; its textures are read again"
+            );
         }
         let failed = done.is_none();
         let mut done = done.unwrap_or_default();
@@ -289,9 +330,17 @@ impl Title<Metal> {
         }
         done.uploads.retain(|u| !again.contains(&u.key));
         done.unchanged.retain(|r| !again.contains(&r.key));
-        let none = self.begin_sync_apply(Prepared { ready: done.unchanged, took: done.took });
+        let none = self.begin_sync_apply(Prepared {
+            ready: done.unchanged,
+            took: done.took,
+        });
         debug_assert!(!none.has_uploads());
-        self.finish_sync_apply(PendingSyncApply { uploads: done.uploads, read: Vec::new(), cost: SyncCost::default(), started });
+        self.finish_sync_apply(PendingSyncApply {
+            uploads: done.uploads,
+            read: Vec::new(),
+            cost: SyncCost::default(),
+            started,
+        });
     }
 }
 
