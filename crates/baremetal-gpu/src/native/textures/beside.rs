@@ -103,6 +103,7 @@ fn thread() -> Option<&'static Sender<Work>> {
         .get_or_init(|| {
             let (send, take) = channel::<Work>();
             let run = move || {
+                super::helpers::take_own();
                 for (slot, jobs, targets) in take {
                     let done = catch_unwind(AssertUnwindSafe(|| read(jobs, &targets))).ok();
                     UPLOADS_BESIDE.fetch_sub(1, Ordering::AcqRel);
