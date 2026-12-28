@@ -8,9 +8,6 @@ struct Mac: Equatable {
     var gpuCores: Int?
     var memoryGB: Int
 
-    /// A tester's M4 Max stopped with a graphics fault about a minute into the world with ray tracing, and did not
-    /// without it (README, known problems). Delete this when it is cured.
-    var raysHang: Bool { chip == "Apple M4 Max" }
     /// The number after the M; 0 for a name of another form.
     var generation: Int { chip.firstMatch(of: /^Apple M(\d+)/).flatMap { Int($0.1) } ?? 0 }
     var text: String {
@@ -36,6 +33,8 @@ struct ChoiceContext {
     var allowsSeriesX = false
     /// The switches the build knows; empty when its list could not be read.
     var knownSwitches: Set<String> = []
+    /// BAREMETAL_OUTPUT of the build takes 3456x2160.
+    var knowsMacBookSize = false
     var picks: [Choice.ID: String] = [:]
 }
 
@@ -88,7 +87,6 @@ enum Choices {
                          blocked: { context in
                              if !context.hasHardwareRays { return "This build is too old for it. Get a newer one in Settings, Builds." }
                              if context.mac.generation < 3 { return "Needs an M3 or newer: older chips cannot trace rays in hardware." }
-                             if context.mac.raysHang { return "For now the graphics chip of an M4 Max can hang with it." }
                              return context.mac.memoryGB < 16 ? "Needs at least 16 GB of memory." : nil
                          }),
         ]),
@@ -119,6 +117,15 @@ enum Choices {
                  more: "Best with 32 GB of memory or more. " + largeSize,
                  fps: "about 18 fps", measured: "M5 Pro, 48 GB, ray tracing: about 18 fps in and around a house, one short try. Expect less in the city. The graphics chip was at 100 %, and about 20 GB of memory were in use.",
                  blocked: { $0.mac.memoryGB < 24 ? "Needs at least 24 GB of memory." : nil }),
+            size("3456x2160", "0.5", title: "MacBook full screen, no black bars", gives: "Nearly as sharp as 4K, in the shape of a MacBook screen. For full screen.",
+                 more: "Best with 32 GB of memory or more. The map and the texts come out a little narrower. The game draws 1728 × 1080 and enlarges it.",
+                 fps: "not measured", measured: "Not measured.",
+                 blocked: { context in
+                     if context.mac.memoryGB < 24 { return "Needs at least 24 GB of memory." }
+                     // An older version takes the size for a mistake; Series S has no room for it.
+                     if !context.knowsMacBookSize { return "This version does not have it yet." }
+                     return context.picks[.console] == "series-x" ? nil : "Works only with the Series X profile."
+                 }),
         ]),
         Choice(id: .frames, title: "Frame generation", symbol: "square.stack.3d.forward.dottedline", options: [
             ChoiceOption(id: "off", title: "Off", gives: "Every frame you see is a real one.", fps: "23 to 26 fps"),
@@ -301,7 +308,6 @@ enum Preset: String, Codable, CaseIterable, Identifiable {
             return (.speed, "For Macs with less than 24 GB this is a first test version: expect stutters, pauses, and that the game may quit by itself.")
         }
         if mac.generation < 3 { return (.speed, "This chip cannot trace rays in hardware.") }
-        if mac.raysHang { return (.speed, "For now the graphics chip of an M4 Max can hang with ray tracing.") }
         if mac.memoryGB < 32 || (mac.gpuCores ?? 0) < 14 { return (.balanced, "It leaves the graphics chip and the memory more room than Best Picture.") }
         return (.quality, "We test on a Mac like this.")
     }

@@ -160,8 +160,9 @@ if (( ram_bytes < 24 * 1073741824 )); then
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
     # What nothing uses any more goes back.
     BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60
-    # For the tester's report: memory by kind (a stutter of 0.1 to 0.2 s each time) and the time of every picture.
-    BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3
+    # For the tester's report: the time of every picture. BAREMETAL_TRACE_MEMORY=30 adds memory by kind, but each line is a
+    # stutter of 0.1 to 0.2 s, so only when a report asks for it.
+    BAREMETAL_TRACE_FRAME_TIME=3
   )
   preset "below 24 GB" "${settings[@]}"
 fi
@@ -226,6 +227,8 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1
     # Whole passes on the encode thread; lists in place of walks for memory that is gone and for placed textures.
     BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1
+    # Textures that go leave the lists of probes in one walk, not one each: the lists grow for as long as one plays.
+    BAREMETAL_KEY_LISTS=1
     # A film's texture is looked at with one read of its last page, not hashed.
     BAREMETAL_FILMS_FAST_LOOK=1
     # The sound clock keeps its beat, and the title's mixer goes ahead of its other jobs: else the sound is choppy.
@@ -237,10 +240,15 @@ if [[ -n "$hardware_rays" ]]; then
   )
   # The sun's shadow for one pixel of each pair, by the title's own means. Below 24 GB not driven yet.
   (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_SUN_SHADOW_CHECKER=1)
+  # Slots stay as a submission read them while the title maps pages. Fewer slow pictures when driving: over 100 ms 5 a minute,
+  # not 22, with 16 GB; over 66 ms a quarter fewer with 48 GB.
+  settings+=(BAREMETAL_COVER_HOLD=1)
   if (( ram_bytes >= 24 * 1073741824 )); then
     # The map's fade over the whole screen, not half; slots stay read over a submission; a clear is done by the pass that
     # draws next; blank textures share one. Below 24 GB not yet: no drive had them together with the pools in pieces.
     settings+=(BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_KEEP_COVER=1 BAREMETAL_RENDER_FOLD_CLEARS=1 BAREMETAL_BLANK_SHARE=1)
+    # The title's own upscaler in two passes: the same picture, 1.4 ms less at 4K. With FSR 4 it does not run at all.
+    settings+=(BAREMETAL_SPLIT_TAPS=1)
   else
     # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
     settings+=(BAREMETAL_SLOT_PIECES=1)
@@ -254,17 +262,17 @@ if [[ -n "$hardware_rays" ]]; then
     settings+=(BAREMETAL_METAL_RT_REFIT_PAUSE=grow)
     settings+=(BAREMETAL_MIRROR_INDEX_TRIM=1) # that index stays as small as its cache
   fi
-  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
+  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same trace for the
   # tester's report. The pools stay whole and full size: a smaller one costs time.
   # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
   if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
     settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2
-      BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3)
+      BAREMETAL_TRACE_FRAME_TIME=3)
   fi
   preset "--hardware-rays" "${settings[@]}"
 fi
-# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE: no seam at
-# the edges of made pictures at speed.
+# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE
+# counts only where MetalFX makes the pictures (PRESENT_MORE_METALFX=1): no seam at their edges at speed.
 [[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_PRESENT_ROAD_EDGE=1
 # Most 2D parts of the title have fixed sizes, made for 3840x2160: below that the map, the menus and the hints come out twice too
 # large. A plane of their own of that size mends it. The lift bakes it in, so it is set before the lift is looked up; at
