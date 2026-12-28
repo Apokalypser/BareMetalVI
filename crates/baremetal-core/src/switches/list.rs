@@ -588,6 +588,8 @@ super::switches! {
         "1: a typed view read again stays a texel buffer for earlier work; verify: makes each anew too (expires 2027-01-26)";
     TEXTURE_AT_USE: Enum = "off", Gpu, Experimental, Value,
         "1: compares small linear textures the CPU rewrites at each submission; verify: logs old copies read; check: both";
+    TEXTURE_AT_REST: Bool = "off", Gpu, Experimental, Number,
+        "TEXTURE_AT_USE leaves out textures no heap entry shows until one does (expires 2027-01-27)", requires TEXTURE_AT_USE;
     TEXTURE_AT_USE_FAST: Enum = "off", Gpu, Experimental, Value,
         "Cheaper TEXTURE_AT_USE. 1: in pieces; 2: threads share them; 3: those without memory too; verify (expires 2027-01-26)", requires TEXTURE_AT_USE;
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
